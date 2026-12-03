@@ -8,7 +8,7 @@ seulement (`tests/` des modules, `sur_lab_reel()`).
 from __future__ import annotations
 
 import itertools
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 import httpx
 import pytest
@@ -35,6 +35,8 @@ class FauxPve:
         self.pools: set[str] = set()
         self.vnets: dict[str, list[str]] = {}
         self.groupes: dict[str, list[dict]] = {}
+        self.archives: list[dict] = []
+        self.restaurations: list[str] = []
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         corps = {k: x[0] for k, x in parse_qs(req.content.decode()).items()}
@@ -90,6 +92,21 @@ class FauxPve:
             else:
                 self.vnets[vnet].remove(p[5])
             return ok()
+        if p[0] == "nodes" and p[2] == "vzdump":
+            n = len(self.archives)
+            self.archives.append(
+                {"volid": f"pbs:backup/vm/{corps['vmid']}/{n}", "ctime": n, "vmid": corps["vmid"]}
+            )
+            return tache()
+        if p[0] == "nodes" and p[2] == "storage":
+            if req.method == "DELETE":
+                self.archives = [a for a in self.archives if a["volid"] != unquote("/".join(p[5:]))]
+                return ok()
+            vmid = req.url.params.get("vmid")
+            return ok([a for a in self.archives if a["vmid"] == vmid])
+        if p[0] == "nodes" and p[2:] == ["qemu"] and req.method == "POST":
+            self.restaurations.append(corps["archive"])
+            return tache()
         if p == ["cluster", "nextid"]:
             return ok(str(next(self.ids)))
         if p[0] == "nodes" and p[2] == "tasks":
@@ -288,3 +305,19 @@ async def test_facade_asynchrone_et_capacites() -> None:
     with pytest.raises(erreurs.AppError) as e:
         pilote(Cible("vsphere"), v.PiloteVm)
     assert e.value.statut == 422
+
+
+def test_proxmox_sauvegarde_hors_hote() -> None:
+    from dataclasses import replace
+
+    vms, faux = _proxmox()
+    pve = VmProxmox(replace(vms.cfg, stockage_sauvegarde="pbs"), vms._http)
+    vm = pve.creer(v.SpecVm("db", "9000", GABARIT))
+    ref = pve.sauvegarder(vm.id, "nuit")
+    assert ref.startswith("pbs:backup/vm/") and pve.instantane_utilisable(vm.id, ref)
+    pve.restaurer(vm.id, ref)
+    assert faux.restaurations == [ref] and pve.statut(vm.id) == v.StatutVm.en_marche
+    pve.supprimer_instantane(vm.id, ref)
+    assert not pve.instantane_utilisable(vm.id, ref)
+    # Sans stockage de sauvegarde : un instantané, et le dire n'est pas mentir sur le 3-2-1.
+    assert ":" not in vms.sauvegarder(vm.id, "x")

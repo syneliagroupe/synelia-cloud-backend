@@ -61,6 +61,9 @@ class VmSimulee:
     def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
         self._vm(vm_id)["gabarit"] = gabarit
 
+    def sauvegarder(self, vm_id: str, nom: str) -> str:
+        return self.instantane(vm_id, nom)  # image hors de l'hyperviseur (Glance) / simulé
+
     def instantane(self, vm_id: str, nom: str) -> str:
         self._vm(vm_id)
         ref = f"snap-{nouvel_id()[:8]}"

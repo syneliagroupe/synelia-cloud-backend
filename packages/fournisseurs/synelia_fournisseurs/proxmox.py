@@ -55,7 +55,10 @@ class ConfigProxmox:
     pont: str = "vmbr0"  # pont ou VNet SDN par défaut quand la spec ne donne pas de réseau
     disque: str = "scsi0"
     pool: str | None = None  # pool Proxmox de l'Espace : la frontière de tenance (ACL)
-    zone_sdn: str = "synelia"  # zone SDN « simple » (SNAT, dnsmasq) où naissent les VNets
+    zone_sdn: str = "synelia"
+    stockage_sauvegarde: str | None = (
+        None  # PBS ou stockage `backup` : vzdump hors de l'hôte  # zone SDN « simple » (SNAT, dnsmasq) où naissent les VNets
+    )
     gabarits: tuple[v.Gabarit, ...] = field(default_factory=tuple)
 
 
@@ -113,6 +116,13 @@ class _Pve:
         if not vmid.isdigit():
             raise erreurs.introuvable("Machine virtuelle", vm_id)
         return f"/nodes/{noeud}/qemu/{vmid}"
+
+    def _tolerer_404(self, f) -> None:
+        try:
+            f()
+        except erreurs.AppError as exc:
+            if exc.statut != 404:
+                raise
 
     def _appliquer_sdn(self) -> None:
         self._attendre(self._api("PUT", "/cluster/sdn"))
@@ -259,10 +269,65 @@ class VmProxmox(_Pve):
         self._attendre(self._api("POST", self._qemu(vm_id) + "/snapshot", snapname=ref))
         return ref
 
+    # Une sauvegarde n'est pas un instantané : l'instantané vit sur le disque qu'il protège.
+    # Avec `stockage_sauvegarde`, la sauvegarde est une archive vzdump (PBS) ; sa référence est
+    # son volid (`pbs:backup/vm/100/…`), reconnaissable au `:` qu'un nom d'instantané n'a pas.
+    def sauvegarder(self, vm_id: str, nom: str) -> str:
+        st = self.cfg.stockage_sauvegarde
+        if not st:
+            return self.instantane(vm_id, nom)
+        vmid = vm_id.partition("/")[2]
+        self._attendre(
+            self._api(
+                "POST",
+                f"/nodes/{self.cfg.noeud}/vzdump",
+                vmid=vmid,
+                storage=st,
+                mode="snapshot",
+                **{"notes-template": nom[:100]},
+            )
+        )
+        archives = self._archives(vmid)
+        if not archives:
+            raise erreurs.amont_indisponible("proxmox", "vzdump terminé sans archive visible.")
+        return max(archives, key=lambda a: a.get("ctime", 0))["volid"]
+
+    def _archives(self, vmid: str) -> list[dict]:
+        st = self.cfg.stockage_sauvegarde
+        return (
+            self._api(
+                "GET", f"/nodes/{self.cfg.noeud}/storage/{st}/content", content="backup", vmid=vmid
+            )
+            or []
+        )
+
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
-        self._attendre(self._api("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback"))
+        if ":" not in instantane_id:
+            self._attendre(
+                self._api("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback")
+            )
+            return
+        noeud, _, vmid = vm_id.partition("/")
+        if self.statut(vm_id) != v.StatutVm.arretee:
+            self._attendre(self._api("POST", self._qemu(vm_id) + "/status/stop"))
+        self._attendre(
+            self._api(
+                "POST",
+                f"/nodes/{noeud}/qemu",
+                vmid=vmid,
+                archive=instantane_id,
+                force=1,
+                storage=self.cfg.stockage,
+                pool=self.cfg.pool,
+            )
+        )
+        self._attendre(self._api("POST", self._qemu(vm_id) + "/status/start"))
 
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
+        if ":" in instantane_id:
+            return any(
+                a.get("volid") == instantane_id for a in self._archives(vm_id.partition("/")[2])
+            )
         try:
             snaps = self._api("GET", self._qemu(vm_id) + "/snapshot") or []
         except erreurs.AppError as exc:
@@ -272,6 +337,15 @@ class VmProxmox(_Pve):
         return any(s.get("name") == instantane_id for s in snaps)
 
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
+        if ":" in instantane_id:
+            st = instantane_id.partition(":")[0]
+            self._tolerer_404(
+                lambda: self._api(
+                    "DELETE",
+                    f"/nodes/{self.cfg.noeud}/storage/{st}/content/{quote(instantane_id, safe='')}",
+                )
+            )
+            return
         try:
             self._attendre(
                 self._api("DELETE", self._qemu(vm_id) + f"/snapshot/{quote(instantane_id)}")

@@ -130,7 +130,7 @@ class ExecuteurSauvegarde(Executeur):
                 nom_image = f"backup-{plan.nom}-{nouvel_id()[:8]}"
                 p = await pilote_vm(ctx, vm.espaceId)
                 p.exiger(v_port.INSTANTANE, "Sauvegarde par instantané")
-                image_id = await p.instantane(sid, nom_image)
+                image_id = await p.sauvegarder(sid, nom_image)
                 taille_go = round(2.4 + plan.ressourcesProtegees * 0.6, 1)
                 travail.contexte = {
                     **dict(travail.contexte),

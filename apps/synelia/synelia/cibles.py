@@ -74,6 +74,7 @@ def config_proxmox(secrets: dict[str, str], pool: str | None = None) -> ConfigPr
         stockage=secrets.get("stockage") or "local-lvm",
         pont=secrets.get("pont") or "vmbr0",
         pool=pool or secrets.get("pool") or None,
+        stockage_sauvegarde=secrets.get("stockage_sauvegarde") or None,
         gabarits=_CATALOGUE,
     )
 
