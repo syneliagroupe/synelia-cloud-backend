@@ -19,6 +19,7 @@ from typing import Any
 from synelia_kernel import erreurs
 
 from synelia_fournisseurs import vm as v
+from synelia_fournisseurs.espace import PiloteEspace
 
 
 @dataclass(frozen=True)
@@ -48,10 +49,31 @@ def _vm_simulee() -> v.PiloteVm:
     return VmSimulee()
 
 
+def _espace_openstack(_c: Cible) -> PiloteEspace:
+    from synelia_fournisseurs.openstack import EspaceOpenStack
+
+    return EspaceOpenStack()
+
+
+def _espace_proxmox(c: Cible) -> PiloteEspace:
+    from synelia_fournisseurs.proxmox import EspaceProxmox
+
+    return EspaceProxmox(c.config)
+
+
+def _espace_simule(_c: Cible) -> PiloteEspace:
+    from synelia_fournisseurs.simule import EspaceSimule
+
+    return EspaceSimule()
+
+
 PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     ("simule", v.PiloteVm): lambda _c: _vm_simulee(),
     ("openstack", v.PiloteVm): _vm_openstack,
     ("proxmox", v.PiloteVm): _vm_proxmox,
+    ("simule", PiloteEspace): _espace_simule,
+    ("openstack", PiloteEspace): _espace_openstack,
+    ("proxmox", PiloteEspace): _espace_proxmox,
 }
 
 

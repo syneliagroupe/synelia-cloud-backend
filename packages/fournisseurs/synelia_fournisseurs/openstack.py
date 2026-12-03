@@ -10,9 +10,11 @@ from __future__ import annotations
 from typing import Any
 
 from synelia_openstack.compute import ComputeOpenStack
+from synelia_openstack.identite import IdentiteOpenStack
 
 from synelia_fournisseurs import cloudinit
 from synelia_fournisseurs import vm as v
+from synelia_fournisseurs.espace import VPN, SpecEspace
 
 # Statuts publics de Nova (`Server.status`) vers le port. Ce qui n'est pas listé est transitoire.
 _STATUTS = {
@@ -104,3 +106,47 @@ class VmOpenStack:
 
     def migrer(self, vm_id: str) -> str:
         return self._nova.migrer(vm_id)
+
+
+class EspaceOpenStack:
+    """Projet Keystone + quotas + réseau routé + application credential (`identite.py`)."""
+
+    type = "openstack"
+    est_reel = True
+    capacites = frozenset({VPN})
+
+    def __init__(self) -> None:
+        self._id = IdentiteOpenStack()
+
+    def creer(self, spec: SpecEspace) -> dict[str, str]:
+        a = self._id
+        domaine = a.creer_domaine(f"org-{spec.org_id}")
+        projet = a.creer_projet(
+            domaine, f"espace-{spec.code}", "RegionOne" if spec.site == "ABJ" else "GBM"
+        )
+        try:
+            a.poser_quotas(projet, spec.vcpu, spec.ram_go, spec.stockage_to)
+            r = a.creer_reseau(projet, f"{spec.code}-net", spec.cidr)
+            ac = a.creer_application_credential(projet, domaine)
+        except Exception:
+            try:
+                a.supprimer_projet(projet)
+            except Exception:  # noqa: BLE001, S110 — best effort, l'erreur d'origine prime
+                pass
+            raise
+        return {
+            "projet_id": projet,
+            "reseau_id": r["reseau_id"],
+            "routeur_id": r["routeur_id"],
+            "application_credential_id": ac["id"],
+            "application_credential_secret": ac["secret"],
+        }
+
+    def supprimer(self, secrets: dict[str, str]) -> None:
+        pid = secrets.get("projet_id")
+        if not pid:
+            return
+        rid, rtid = secrets.get("reseau_id"), secrets.get("routeur_id")
+        if rid and rtid:
+            self._id.supprimer_reseau(rid, rtid)
+        self._id.supprimer_projet(pid)

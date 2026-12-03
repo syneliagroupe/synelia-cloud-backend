@@ -6,6 +6,8 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from synelia_contract import modeles as m
 from synelia_db.modeles import Ressource, Travail
+from synelia_fournisseurs import PiloteEspace, SpecEspace
+from synelia_fournisseurs.espace import VPN
 from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
 from synelia_kernel.journal import journal
@@ -13,6 +15,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.fabrique import connexion, connexion_avec
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 
+from synelia.cibles import pilote_espace
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, demarrer_travail, executeur
@@ -232,52 +235,36 @@ class ExecuteurEspaceCreate(Executeur):
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         e = await depot.obtenir(ctx, travail.cible_id or "")
-        a = amont()
         c = dict(travail.contexte)
         if index == 0:
             return f"Quota réservé : {e.quota.vcpu} vCPU, {e.quota.ramGo} Go RAM"
+        p = await pilote_espace(ctx, e.id, PiloteEspace)
         if index == 1:
-            # `a.xxx(...)` (openstacksdk, synchrone) est déchargé via `asyncio.to_thread` : même
-            # garde que `vms.service`, sans quoi un appel amont lent gèlerait la boucle asyncio
-            # — donc l'API entière, tous tenants confondus.
-            c["domaine_id"] = c.get("domaine_id") or await asyncio.to_thread(
-                a.creer_domaine, f"org-{e.orgId}"
+            # Toute la frontière de tenance en un appel : projet Keystone + quotas + réseau +
+            # application credential sur OpenStack, pool + ACL + VNet sur Proxmox. Le pilote
+            # défait lui-même ce qu'il a commencé s'il échoue en route.
+            secrets = await p.creer(
+                SpecEspace(
+                    code=e.code,
+                    org_id=e.orgId,
+                    site=e.site,
+                    cidr=e.cidr,
+                    vcpu=e.quota.vcpu,
+                    ram_go=e.quota.ramGo,
+                    stockage_to=e.quota.stockageTo,
+                )
             )
-            c["projet_id"] = await asyncio.to_thread(
-                a.creer_projet,
-                c["domaine_id"],
-                f"espace-{e.code}",
-                "RegionOne" if e.site == "ABJ" else "GBM",
-            )
-            await asyncio.to_thread(
-                a.poser_quotas, c["projet_id"], e.quota.vcpu, e.quota.ramGo, e.quota.stockageTo
-            )
-        elif index == 2:
-            c.update(
-                await asyncio.to_thread(a.creer_reseau, c["projet_id"], f"{e.code}-net", e.cidr)
-            )
-            await depot.definir_secrets(
-                ctx,
-                e.id,
-                {
-                    "projet_id": c["projet_id"],
-                    "reseau_id": c["reseau_id"],
-                    "routeur_id": c["routeur_id"],
-                },
-            )
-        elif index == 3:
-            ac = await asyncio.to_thread(
-                a.creer_application_credential, c["projet_id"], c.get("domaine_id")
-            )
-            await depot.definir_secrets(
-                ctx,
-                e.id,
-                {
-                    "application_credential_id": ac["id"],
-                    "application_credential_secret": ac["secret"],
-                },
-            )
-        elif index == 4:
+            await depot.definir_secrets(ctx, e.id, secrets)
+            c.update(secrets)
+            travail.contexte = c
+            return f"Tenance posée sur {p.type}"
+        if index == 2:
+            return f"Réseau {e.cidr} prêt"
+        if index == 3:
+            return "Identifiants de l'Espace rangés"
+        if index == 4:
+            if VPN not in p.capacites:
+                return "Passerelle VPN non disponible sur ce backend"
             from synelia.modules.espaces import openvpn
 
             secrets = await depot.secrets(ctx, e.id)
@@ -288,41 +275,33 @@ class ExecuteurEspaceCreate(Executeur):
                 e.id,
                 {k: str(v) for k, v in vpn.items() if k.startswith("vpn_")},
             )
+            travail.contexte = c
             return f"Passerelle OpenVPN : {vpn.get('vpn_endpoint', 'simulée')}"
-        travail.contexte = c
         return None
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
-        from synelia.modules.espaces import openvpn
-
-        ctx_vpn = {**travail.contexte, **(await depot.secrets(ctx, travail.cible_id or ""))}
-        if ctx_vpn.get("vpn_serveur_id") or ctx_vpn.get("vpn_tunnel_id"):
-            await openvpn.supprimer_passerelle_openvpn(ctx, ctx_vpn)
-        pid = travail.contexte.get("projet_id")
-        if pid:
-            await asyncio.to_thread(amont().supprimer_projet, pid)
+        await _defaire_tenance(ctx, travail.cible_id or "", dict(travail.contexte))
         await depot.definir_statut(ctx, travail.cible_id or "", "suspendue")
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         await depot.definir_statut(ctx, travail.cible_id or "", "active")
 
 
+async def _defaire_tenance(ctx: Contexte, espace_id: str, contexte: dict) -> None:
+    from synelia.modules.espaces import openvpn
+
+    secrets = {**contexte, **(await depot.secrets(ctx, espace_id))}
+    if secrets.get("vpn_serveur_id") or secrets.get("vpn_tunnel_id"):
+        await openvpn.supprimer_passerelle_openvpn(ctx, secrets)
+    await (await pilote_espace(ctx, espace_id, PiloteEspace)).supprimer(secrets)
+
+
 @executeur("espace.delete")
 class ExecuteurEspaceDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        from synelia.modules.espaces import openvpn
-
         # Le projet/réseau amont est posé en secrets par ExecuteurEspaceCreate, pas dans
         # `travail.contexte` (qui n'existe que pour ce job-ci, vide pour un `espace.delete`).
-        secrets = await depot.secrets(ctx, travail.cible_id or "")
-        if secrets.get("vpn_serveur_id") or secrets.get("vpn_tunnel_id"):
-            await openvpn.supprimer_passerelle_openvpn(ctx, secrets)
-        pid = secrets.get("projet_id")
-        if pid:
-            rid, rtid = secrets.get("reseau_id"), secrets.get("routeur_id")
-            if rid and rtid:
-                await asyncio.to_thread(amont().supprimer_reseau, rid, rtid)
-            await asyncio.to_thread(amont().supprimer_projet, pid)
+        await _defaire_tenance(ctx, travail.cible_id or "", {})
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)
 
 

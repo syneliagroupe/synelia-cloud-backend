@@ -22,6 +22,9 @@ clés SSH, l'utilisateur et le réseau passent par les champs cloud-init natifs 
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
+import itertools
 import re
 import time
 from dataclasses import dataclass, field
@@ -33,6 +36,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 
 from synelia_fournisseurs import vm as v
+from synelia_fournisseurs.espace import SpecEspace
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
@@ -50,13 +54,15 @@ class ConfigProxmox:
     pont: str = "vmbr0"  # pont ou VNet SDN par défaut quand la spec ne donne pas de réseau
     disque: str = "scsi0"
     pool: str | None = None  # pool Proxmox de l'Espace : la frontière de tenance (ACL)
+    zone_sdn: str = "synelia"  # zone SDN « simple » (SNAT, dnsmasq) où naissent les VNets
     gabarits: tuple[v.Gabarit, ...] = field(default_factory=tuple)
 
 
-class VmProxmox:
+class _Pve:
+    """Transport commun : jeton d'API, erreurs traduites, tâches UPID attendues."""
+
     type = "proxmox"
     est_reel = True
-    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER})
 
     def __init__(self, config: ConfigProxmox, client: httpx.Client | None = None) -> None:
         self.cfg = config
@@ -100,6 +106,10 @@ class VmProxmox:
                 return
             time.sleep(1)
         raise erreurs.amont_indisponible("proxmox", "Tâche Proxmox non terminée à temps.")
+
+
+class VmProxmox(_Pve):
+    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER})
 
     def _qemu(self, vm_id: str) -> str:
         noeud, _, vmid = vm_id.partition("/")
@@ -166,6 +176,8 @@ class VmProxmox:
                     size=f"{spec.gabarit.disque_go}G",
                 )
             )
+            # Refus par défaut en entrée : seuls les groupes de sécurité ouvrent un flux.
+            self._api("PUT", self._qemu(vm_id) + "/firewall/options", enable=1, policy_in="DROP")
             for groupe in spec.groupes_securite:
                 self._api(
                     "POST",
@@ -276,6 +288,76 @@ class VmProxmox:
     def migrer(self, vm_id: str) -> str:
         # ponytail: placement fixé par la config ; `POST …/migrate` quand le multi-nœud arrive.
         raise erreurs.non_porte("Proxmox : migration entre nœuds non portée (nœud unique).")
+
+
+class EspaceProxmox(_Pve):
+    """Pool + groupe avec ACL sur le pool + VNet SDN et son sous-réseau. Isolation applicative."""
+
+    capacites: frozenset[str] = frozenset()  # pas de VPN : il faudrait une IP publique (phase IP)
+
+    def creer(self, spec: SpecEspace) -> dict[str, str]:
+        pool = f"espace-{_nom_dns(spec.code)}"[:40]
+        vnet = _nom_vnet(spec.code)
+        reseau = ipaddress.ip_network(spec.cidr)
+        hotes = list(itertools.islice(reseau.hosts(), 2, None))
+        if len(hotes) < 4:
+            raise erreurs.validation("Réseau trop petit.", {"cidr": "Au moins un /29."})
+        fait: list[str] = []
+        try:
+            self._api("POST", "/pools", poolid=pool, comment=f"Espace {spec.code} ({spec.org_id})")
+            fait.append("pool")
+            self._api("POST", "/access/groups", groupid=pool, comment=f"Espace {spec.code}")
+            fait.append("groupe")
+            self._api("PUT", "/access/acl", path=f"/pool/{pool}", roles="PVEVMUser", groups=pool)
+            self._api("POST", "/cluster/sdn/vnets", vnet=vnet, zone=self.cfg.zone_sdn, alias=pool)
+            fait.append("vnet")
+            self._api(
+                "POST",
+                f"/cluster/sdn/vnets/{vnet}/subnets",
+                subnet=str(reseau),
+                type="subnet",
+                gateway=str(next(reseau.hosts())),
+                snat=1,
+                **{"dhcp-range": f"start-address={hotes[0]},end-address={hotes[-1]}"},
+            )
+            self._attendre(self._api("PUT", "/cluster/sdn"))
+        except Exception:
+            self._defaire(pool, vnet, fait)
+            raise
+        return {"proxmox_pool": pool, "reseau_id": vnet, "proxmox_zone": self.cfg.zone_sdn}
+
+    def supprimer(self, secrets: dict[str, str]) -> None:
+        pool, vnet = secrets.get("proxmox_pool"), secrets.get("reseau_id")
+        if pool and vnet:
+            self._defaire(pool, vnet, ["pool", "groupe", "vnet"], strict=True)
+
+    def _defaire(self, pool: str, vnet: str, fait: list[str], strict: bool = False) -> None:
+        etapes = []
+        if "vnet" in fait:
+            etapes += [
+                lambda: [
+                    self._api("DELETE", f"/cluster/sdn/vnets/{vnet}/subnets/{s['subnet']}")
+                    for s in self._api("GET", f"/cluster/sdn/vnets/{vnet}/subnets") or []
+                ],
+                lambda: self._api("DELETE", f"/cluster/sdn/vnets/{vnet}"),
+                lambda: self._attendre(self._api("PUT", "/cluster/sdn")),
+            ]
+        if "groupe" in fait:
+            etapes.append(lambda: self._api("DELETE", f"/access/groups/{pool}"))
+        if "pool" in fait:
+            # Proxmox refuse de supprimer un pool qui contient encore des VM : voulu.
+            etapes.append(lambda: self._api("DELETE", "/pools", poolid=pool))
+        for etape in etapes:
+            try:
+                etape()
+            except erreurs.AppError as exc:
+                if strict and exc.statut != 404:
+                    raise
+
+
+def _nom_vnet(code: str) -> str:
+    """Un VNet Proxmox : 8 caractères au plus, une lettre d'abord. Dérivé du code : stable."""
+    return "e" + hashlib.sha1(code.encode(), usedforsecurity=False).hexdigest()[:7]
 
 
 def _json(r: httpx.Response) -> bool:

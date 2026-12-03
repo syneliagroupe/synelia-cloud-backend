@@ -13,9 +13,10 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 from synelia_fournisseurs import vm as v
-from synelia_fournisseurs.proxmox import ConfigProxmox, VmProxmox
+from synelia_fournisseurs.espace import PiloteEspace, SpecEspace
+from synelia_fournisseurs.proxmox import ConfigProxmox, EspaceProxmox, VmProxmox
 from synelia_fournisseurs.registre import Cible, pilote
-from synelia_fournisseurs.simule import VmSimulee
+from synelia_fournisseurs.simule import EspaceSimule, VmSimulee
 from synelia_kernel import erreurs
 
 GABARIT = v.Gabarit("g1.medium", "G1 Medium", 2, 4, 40)
@@ -30,6 +31,8 @@ class FauxPve:
         self.ids = itertools.count(100)
         self.taches = itertools.count(1)
         self.appels: list[tuple[str, str, dict]] = []
+        self.pools: set[str] = set()
+        self.vnets: dict[str, list[str]] = {}
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         corps = {k: x[0] for k, x in parse_qs(req.content.decode()).items()}
@@ -43,6 +46,29 @@ class FauxPve:
         def tache():
             return ok(f"UPID:pve:0000:{next(self.taches)}:qmclone::root@pam:")
 
+        if p[0] == "pools":
+            poolid = corps.get("poolid") or req.url.params.get("poolid")
+            (self.pools.add if req.method == "POST" else self.pools.discard)(poolid)
+            return ok()
+        if p[0] == "access":
+            return ok()
+        if p[:2] == ["cluster", "sdn"]:
+            if p[2:] == []:
+                return tache()
+            vnet = corps.get("vnet") or p[3]
+            if req.method != "POST" and vnet not in self.vnets:
+                return httpx.Response(500, json={"message": f"vnet '{vnet}' does not exist"})
+            if req.method == "POST" and len(p) == 3:
+                self.vnets[vnet] = []
+            elif req.method == "POST":
+                self.vnets[vnet].append(f"{vnet}-{corps['subnet'].replace('/', '-')}")
+            elif req.method == "GET":
+                return ok([{"subnet": x} for x in self.vnets.get(vnet, [])])
+            elif len(p) == 4:
+                del self.vnets[vnet]
+            else:
+                self.vnets[vnet].remove(p[5])
+            return ok()
         if p == ["cluster", "nextid"]:
             return ok(str(next(self.ids)))
         if p[0] == "nodes" and p[2] == "tasks":
@@ -60,7 +86,7 @@ class FauxPve:
                 "snaps": set(),
             }
             return tache()
-        if reste in (["config"], ["resize"], ["firewall", "rules"]):
+        if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
             vm.setdefault("config", {}).update(corps)
             return tache() if reste == ["resize"] else ok()
         if reste == ["status", "current"]:
@@ -147,6 +173,34 @@ def test_proxmox_pose_taille_et_cle() -> None:
     assert cfg["cores"] == "2" and cfg["memory"] == "4096" and cfg["size"] == "40G"
     assert cfg["sshkeys"] == "ssh-ed25519%20AAAA%20x%40y"  # encodé dans la valeur, exigence PVE
     assert cfg["action"] == "web" and cfg["type"] == "group"
+    assert cfg["policy_in"] == "DROP"  # refus par défaut en entrée
+
+
+@pytest.mark.parametrize("nom", ["simule", "proxmox"])
+def test_cycle_espace(nom: str) -> None:
+    spec = SpecEspace("prod", "org-1", "ABJ", "10.20.0.0/24", 8, 16, 1.0)
+    if nom == "simule":
+        pil, faux = EspaceSimule(), None
+    else:
+        vm, faux = _proxmox()
+        pil = EspaceProxmox(vm.cfg, vm._http)
+    assert isinstance(pil, PiloteEspace)
+    secrets = pil.creer(spec)
+    assert secrets["reseau_id"]
+    if faux:
+        assert secrets["proxmox_pool"] in faux.pools and faux.vnets[secrets["reseau_id"]]
+    pil.supprimer(secrets)
+    pil.supprimer(secrets)  # idempotent
+    if faux:
+        assert not faux.pools and not faux.vnets
+
+
+def test_espace_proxmox_defait_ce_qu_il_a_fait() -> None:
+    vm, faux = _proxmox()
+    pil = EspaceProxmox(vm.cfg, vm._http)
+    with pytest.raises(erreurs.AppError):
+        pil.creer(SpecEspace("x", "o", "ABJ", "10.0.0.0/30", 1, 1, 1.0))  # trop petit
+    assert not faux.pools and not faux.vnets
 
 
 def test_proxmox_refuse_ce_qu_il_ne_porte_pas() -> None:

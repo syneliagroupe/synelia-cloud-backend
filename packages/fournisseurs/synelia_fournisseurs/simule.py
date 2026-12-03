@@ -7,11 +7,14 @@ une VM supprimée devient `absente` — pour que la réconciliation à la lectur
 
 from __future__ import annotations
 
+import ipaddress
+
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 from synelia_openstack.compute import GABARITS, IMAGES
 
 from synelia_fournisseurs import vm as v
+from synelia_fournisseurs.espace import SpecEspace
 
 
 class VmSimulee:
@@ -84,3 +87,22 @@ class VmSimulee:
     def migrer(self, vm_id: str) -> str:
         self._vm(vm_id)
         return "hote-simule-2"
+
+
+class EspaceSimule:
+    type = "simule"
+    est_reel = False
+    capacites = frozenset({"espace.vpn"})
+
+    def creer(self, spec: SpecEspace) -> dict[str, str]:
+        ipaddress.ip_network(spec.cidr)
+        return {
+            "projet_id": f"proj-{nouvel_id()[:8]}",
+            "reseau_id": f"net-{nouvel_id()[:8]}",
+            "routeur_id": f"rtr-{nouvel_id()[:8]}",
+            "application_credential_id": f"ac-{nouvel_id()[:8]}",
+            "application_credential_secret": nouvel_id(),
+        }
+
+    def supprimer(self, secrets: dict[str, str]) -> None:
+        return None
