@@ -97,7 +97,9 @@ async def lister_socles_disponibles(
         if site and b.site != site:
             continue
         plages = await cibles.depot_plage_ip.tous(ctx, parent_id=b.id)
-        libres = sum(p.total - (await cibles.plage_avec_usage(ctx, p)).attribuees for p in plages)
+        libres = 0
+        for p in plages:
+            libres += p.total - (await cibles.plage_avec_usage(ctx, p)).attribuees
         socles.append(
             m.SocleDisponible(
                 id=b.id,
