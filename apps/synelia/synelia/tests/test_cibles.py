@@ -82,12 +82,14 @@ async def test_socle_declare_affecte_et_plages(client_org):
             "jetonId": "synelia@pve!portail",
             "jetonSecret": "ne-sort-jamais",
             "noeud": "pve1",
+            "stockageSauvegarde": "pbs",
         },
     }
     r = await c.post("/v1/admin/backends", json=corps)
     assert r.status_code == 201, r.text
     b = r.json()
     assert "ne-sort-jamais" not in r.text and b["connexion"]["noeud"] == "pve1"
+    assert b["connexion"]["stockageSauvegarde"] == "pbs"
     assert b["isolation"] == "applicative" and "vm.console" not in b["capacites"]
     assert (await c.post("/v1/admin/backends", json=corps)).status_code == 409
 

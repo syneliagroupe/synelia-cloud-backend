@@ -851,6 +851,12 @@ class ConnexionBackend(BaseModel):
     definiLe: Annotated[AwareDatetime | None, Field(description="Date de dépôt du secret.")] = None
     noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
     stockage: str | None = None
+    stockageSauvegarde: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : stockage PBS ou de sauvegarde où écrit vzdump. Absent, une sauvegarde reste un instantané sur le même disque."
+        ),
+    ] = None
     pont: str | None = None
     pool: str | None = None
     verifierTls: bool | None = None
@@ -862,6 +868,12 @@ class ConnexionBackendSaisie(BaseModel):
     jetonSecret: Annotated[str, Field(description="Accepté en écriture, chiffré, jamais renvoyé.")]
     noeud: str | None = None
     stockage: str | None = None
+    stockageSauvegarde: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : stockage PBS ou de sauvegarde où écrit vzdump. Absent, une sauvegarde reste un instantané sur le même disque."
+        ),
+    ] = None
     pont: str | None = None
     pool: str | None = None
     verifierTls: bool | None = None
@@ -4321,19 +4333,6 @@ class ZoneDns(BaseModel):
     enregistrements: list[EnregistrementDns]
 
 
-class WebDriveDriveIdIdentifiantsAdminGetResponse(BaseModel):
-    """
-    Compte administrateur Nextcloud provisionné à l'activation du drive.
-    """
-
-    utilisateur: Annotated[str, Field(examples=["admin"])]
-    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l'activation.")]
-    url: Annotated[
-        AnyUrl,
-        Field(description="URL de connexion Nextcloud (écran de login, pas de SSO portail)."),
-    ]
-
-
 class AdminAuditGetResponse(BaseModel):
     donnees: list[EvenementAudit]
     pagination: Pagination
@@ -5885,6 +5884,19 @@ class WebDriveDriveIdPatchRequest(BaseModel):
     partage: Partage1 | None = None
     versionsFichiers: VersionsFichiers1 | None = None
     corbeille: Corbeille1 | None = None
+
+
+class WebDriveDriveIdIdentifiantsAdminGetResponse(BaseModel):
+    """
+    Compte administrateur Nextcloud provisionné à l'activation du drive.
+    """
+
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l'activation.")]
+    url: Annotated[
+        AnyUrl,
+        Field(description="URL de connexion Nextcloud (écran de login, pas de SSO portail)."),
+    ]
 
 
 class WebEmailsGetResponse(BaseModel):

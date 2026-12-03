@@ -35122,6 +35122,89 @@
         }
       }
     },
+    "/web/drive/{driveId}/identifiants-admin": {
+      "get": {
+        "tags": [
+          "Web Cloud — drive"
+        ],
+        "operationId": "obtenirIdentifiantsAdminDrive",
+        "summary": "Identifiants administrateur Nextcloud",
+        "description": "Compte admin posé à l'activation du drive (instance Nextcloud sur le VPS d'hébergement). Réservé aux administrateurs du service.",
+        "x-rbac": "service.admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "driveId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du drive.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "drive-dba-africa"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Compte administrateur Nextcloud provisionné à l'activation du drive.",
+                  "properties": {
+                    "utilisateur": {
+                      "type": "string",
+                      "example": "admin"
+                    },
+                    "motDePasse": {
+                      "type": "string",
+                      "description": "Mot de passe initial généré à l'activation."
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "URL de connexion Nextcloud (écran de login, pas de SSO portail).",
+                      "format": "uri"
+                    }
+                  },
+                  "required": [
+                    "utilisateur",
+                    "motDePasse",
+                    "url"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/web/drive/{driveId}/ouverture": {
       "post": {
         "tags": [
@@ -40188,68 +40271,6 @@
           }
         }
       }
-    },
-    "/web/drive/{driveId}/identifiants-admin": {
-      "get": {
-        "tags": [
-          "Web Cloud — drive"
-        ],
-        "operationId": "obtenirIdentifiantsAdminDrive",
-        "summary": "Identifiants administrateur Nextcloud",
-        "description": "Compte admin posé à l'activation du drive (instance Nextcloud sur le VPS d'hébergement). Réservé aux administrateurs du service.",
-        "x-rbac": "service.admin",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "driveId",
-            "in": "path",
-            "required": true,
-            "description": "Identifiant du drive.",
-            "schema": {
-              "type": "string"
-            },
-            "example": "drive-dba-africa"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Succès.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WebDriveDriveIdIdentifiantsAdminGetResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "404": {
-            "$ref": "#/components/responses/Introuvable"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflit"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
     }
   },
   "components": {
@@ -43836,6 +43857,10 @@
           "stockage": {
             "type": "string"
           },
+          "stockageSauvegarde": {
+            "type": "string",
+            "description": "Proxmox : stockage PBS ou de sauvegarde où écrit vzdump. Absent, une sauvegarde reste un instantané sur le même disque."
+          },
           "pont": {
             "type": "string"
           },
@@ -43869,6 +43894,10 @@
           },
           "stockage": {
             "type": "string"
+          },
+          "stockageSauvegarde": {
+            "type": "string",
+            "description": "Proxmox : stockage PBS ou de sauvegarde où écrit vzdump. Absent, une sauvegarde reste un instantané sur le même disque."
           },
           "pont": {
             "type": "string"
@@ -55564,30 +55593,6 @@
           "dnssec",
           "ns",
           "enregistrements"
-        ]
-      },
-      "WebDriveDriveIdIdentifiantsAdminGetResponse": {
-        "type": "object",
-        "description": "Compte administrateur Nextcloud provisionné à l'activation du drive.",
-        "properties": {
-          "utilisateur": {
-            "type": "string",
-            "example": "admin"
-          },
-          "motDePasse": {
-            "type": "string",
-            "description": "Mot de passe initial généré à l'activation."
-          },
-          "url": {
-            "type": "string",
-            "format": "uri",
-            "description": "URL de connexion Nextcloud (écran de login, pas de SSO portail)."
-          }
-        },
-        "required": [
-          "utilisateur",
-          "motDePasse",
-          "url"
         ]
       }
     }
