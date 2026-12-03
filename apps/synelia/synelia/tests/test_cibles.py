@@ -48,3 +48,90 @@ async def test_espace_place_sur_proxmox(client):
     moitie = [{**pl, "percent": 50}, {**pl, "id": "y", "backendId": b0["id"], "percent": 50}]
     r = await client.put("/v1/admin/placements", json={"placements": moitie})
     assert r.status_code == 422, r.text
+
+
+class _Deux:
+    """Une seule application, deux sessions : le super admin et l'organisation cliente."""
+
+    def __init__(self, c) -> None:
+        self.c, self.org = c, dict(c.headers)
+
+    async def admin(self):
+        jeton = self.c.headers.get("Authorization")
+        self.c.headers.pop("X-Organisation-Id", None)
+        await self.c.connecter()
+        self.admin_h, self.c.headers["Authorization"] = dict(self.c.headers), jeton
+        return self
+
+    def __getattr__(self, verbe):
+        async def appel(chemin, qui="admin", **kw):
+            h = self.admin_h if qui == "admin" else self.org
+            return await getattr(self.c, verbe)(chemin, headers=h, **kw)
+
+        return appel
+
+
+async def test_socle_declare_affecte_et_plages(client_org):
+    c = await _Deux(client_org).admin()
+    corps = {
+        "code": "pve-lab",
+        "type": "proxmox",
+        "site": "ABJ",
+        "connexion": {
+            "url": "https://pve:8006/api2/json",
+            "jetonId": "synelia@pve!portail",
+            "jetonSecret": "ne-sort-jamais",
+            "noeud": "pve1",
+        },
+    }
+    r = await c.post("/v1/admin/backends", json=corps)
+    assert r.status_code == 201, r.text
+    b = r.json()
+    assert "ne-sort-jamais" not in r.text and b["connexion"]["noeud"] == "pve1"
+    assert b["isolation"] == "applicative" and "vm.console" not in b["capacites"]
+    assert (await c.post("/v1/admin/backends", json=corps)).status_code == 409
+
+    # Déclaré fermé à tous : l'organisation ne le voit pas, puis le voit une fois ouvert.
+    r = await c.get("/v1/catalogue/socles", qui="org")
+    assert r.status_code == 200, r.text
+    assert all(s["id"] != b["id"] for s in r.json())
+    r = await c.put(f"/v1/admin/backends/{b['id']}/affectation", json={"mode": "toutes"})
+    assert r.status_code == 200, r.text
+    r = await c.patch(
+        f"/v1/admin/backends/{b['id']}", json={"capacitesDesactivees": ["vm.instantane"]}
+    )
+    assert r.status_code == 200, r.text
+
+    r = await c.post(f"/v1/admin/backends/{b['id']}/plages-ip", json={"cidr": "196.201.10.0/28"})
+    assert r.status_code == 201 and r.json()["total"] == 16, r.text
+    plage = r.json()["id"]
+    r = await c.post(f"/v1/admin/backends/{b['id']}/plages-ip", json={"cidr": "196.201.10.8/29"})
+    assert r.status_code == 409
+
+    socles = {s["id"]: s for s in (await c.get("/v1/catalogue/socles", qui="org")).json()}
+    s = socles[b["id"]]
+    assert s["ipPubliquesLibres"] == 16 and "vm.instantane" not in s["capacites"]
+
+    # Un Espace créé sur ce socle porte son type et son isolation.
+    r = await c.post(
+        "/v1/espaces",
+        qui="org",
+        json={
+            "code": "sur-pve",
+            "offerId": "x",
+            "site": "ABJ",
+            "cidr": "10.40.0.0/24",
+            "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},
+            "backendId": b["id"],
+        },
+    )
+    assert r.status_code == 202, r.text
+    espaces = (await c.get("/v1/espaces", qui="org")).json()["donnees"]
+    e = next(x for x in espaces if x["code"] == "sur-pve")
+    assert e["backendType"] == "proxmox" and e["isolation"] == "applicative"
+
+    r = await c.delete(
+        f"/v1/admin/backends/{b['id']}/plages-ip/{plage}",
+        params={"confirmation": "196.201.10.0/28"},
+    )
+    assert r.status_code == 204, r.text

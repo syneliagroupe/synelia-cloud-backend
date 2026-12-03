@@ -28,6 +28,7 @@ class Cible:
     type: str  # "openstack" | "proxmox" | "simule"
     config: Any = None  # ConfigProxmox… ; rien pour OpenStack (réglages du processus)
     identifiants: dict[str, Any] = field(default_factory=dict)
+    desactivees: frozenset[str] = frozenset()  # éteintes par le super admin sur ce backend
 
 
 def _vm_openstack(c: Cible) -> v.PiloteVm:
@@ -92,8 +93,9 @@ class Asynchrone[P]:
 
     Les attributs (`type`, `est_reel`, `capacites`) restent lus tels quels."""
 
-    def __init__(self, pilote: P) -> None:
+    def __init__(self, pilote: P, desactivees: frozenset[str] = frozenset()) -> None:
         self.synchrone = pilote
+        self.capacites = frozenset(pilote.capacites) - desactivees  # type: ignore[attr-defined]
 
     def __getattr__(self, nom: str) -> Any:
         attr = getattr(self.synchrone, nom)
@@ -107,8 +109,8 @@ class Asynchrone[P]:
 
     def exiger(self, capacite: str, libelle: str) -> None:
         """`422 non_porte` quand ce cloud ne sait pas faire — jamais un succès creux."""
-        if capacite not in self.synchrone.capacites:  # type: ignore[attr-defined]
-            raise erreurs.non_porte(f"{libelle} : non disponible sur ce site.")
+        if capacite not in self.capacites:
+            raise erreurs.non_porte(f"{libelle} : non disponible sur ce socle.", capacite)
 
 
 def pilote[P](cible: Cible, port: type[P]) -> Any:
@@ -118,7 +120,7 @@ def pilote[P](cible: Cible, port: type[P]) -> Any:
         raise erreurs.non_porte(
             f"Le backend « {cible.type} » ne porte pas {port.__name__}."
         ) from None
-    return Asynchrone(fabrique(cible))
+    return Asynchrone(fabrique(cible), cible.desactivees)
 
 
 def cible_par_defaut(identifiants: dict[str, Any] | None = None) -> Cible:
@@ -126,3 +128,28 @@ def cible_par_defaut(identifiants: dict[str, Any] | None = None) -> Cible:
     from synelia_openstack.fabrique import mode
 
     return Cible(mode(), identifiants=identifiants or {})
+
+
+# Ce que chaque type de backend sait faire hors des ports pilotés ici (Kubernetes, volumes…) :
+# ce sont encore les modules OpenStack historiques. Proxmox dimensionne librement (pas de flavor).
+_HORS_PORTS = {
+    "openstack": frozenset({"k8s", "volume_detache"}),
+    "proxmox": frozenset({"taille_libre"}),
+    "simule": frozenset({"k8s", "volume_detache"}),
+}
+
+
+def capacites_du_type(type_: str) -> frozenset[str]:
+    """L'union des capacités des pilotes d'un type : ce que ce socle sait faire."""
+    from synelia_fournisseurs import openstack as o
+    from synelia_fournisseurs import proxmox as px
+    from synelia_fournisseurs import simule as si
+
+    classes = {
+        "openstack": (o.VmOpenStack, o.EspaceOpenStack, o.ReseauOpenStack),
+        "proxmox": (px.VmProxmox, px.EspaceProxmox, px.ReseauProxmox),
+        "simule": (si.VmSimulee, si.EspaceSimule, si.ReseauSimule),
+    }
+    return frozenset().union(
+        _HORS_PORTS.get(type_, ()), *(c.capacites for c in classes.get(type_, ()))
+    )

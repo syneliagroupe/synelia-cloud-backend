@@ -13,6 +13,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import depuis_iso, iso, maintenant
 from synelia_kernel.ids import nouvel_id
 
+from synelia import cibles
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige_admin, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
@@ -159,7 +160,7 @@ async def lister_backends(  # noqa: PLR0917
     backends = await service.amacer_backends(ctx)
     usage = await service.usage_plateforme(ctx)
     items = [
-        _backend_usage(b, usage)
+        await cibles.presenter_backend(ctx, _backend_usage(b, usage))
         for b in backends
         if (not type or b.type == type)
         and (not site or b.site == site)
@@ -174,7 +175,89 @@ async def obtenir_backend(
     backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
 ) -> Any:  # noqa: N803
     b = await depot_backend.obtenir(ctx, backendId)
-    return _backend_usage(b, await service.usage_plateforme(ctx))
+    return await cibles.presenter_backend(
+        ctx, _backend_usage(b, await service.usage_plateforme(ctx))
+    )
+
+
+@router.post(
+    "/backends",
+    response_model=m.Backend,
+    status_code=status.HTTP_201_CREATED,
+    response_model_exclude_none=True,
+)
+async def declarer_backend(
+    corps: m.BackendCreation, ctx: Contexte = Depends(exige_admin("capacity.manage"))
+) -> Any:
+    if any(b.code == corps.code for b in await depot_backend.tous(ctx)):
+        raise erreurs.nom_deja_pris(corps.code)
+    b = m.Backend(
+        id=f"backend-{nouvel_id()[:8]}",
+        code=corps.code,
+        type=corps.type,
+        site=corps.site,
+        hosts=0,
+        statut="en_ligne",
+        usage=m.Usage(vcpuPct=0, ramPct=0, stockagePct=0),
+        capacite=m.Quota(vcpu=0, ramGo=0, stockageTo=0),
+        souverain=True,
+        affectation=corps.affectation or m.AffectationBackend(mode="choisies", orgIds=[]),
+    )
+    await depot_backend.creer(ctx, b)
+    await depot_backend.definir_secrets(ctx, b.id, cibles.secrets_connexion(corps.connexion))
+    await journaliser(
+        ctx, action="backend.declaration", cible_type="backend", cible_id=b.id, cible=b.code
+    )
+    return await cibles.presenter_backend(ctx, b)
+
+
+@router.post("/backends/{backendId}/test", response_model=m.AdminBackendsBackendIdTestPostResponse)
+async def tester_backend(
+    backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
+) -> Any:  # noqa: N803
+    return await cibles.tester_backend(ctx, await depot_backend.obtenir(ctx, backendId))
+
+
+@router.put(
+    "/backends/{backendId}/affectation", response_model=m.Backend, response_model_exclude_none=True
+)
+async def affecter_backend(
+    backendId: str,
+    corps: m.AffectationBackend,
+    ctx: Contexte = Depends(exige_admin("capacity.manage")),
+) -> Any:  # noqa: N803
+    b = await depot_backend.obtenir(ctx, backendId)
+    if corps.mode == "choisies":
+        # Une organisation qui a déjà des Espaces sur ce socle ne peut pas en être retirée.
+        places = {p.espaceId for p in await depot_placement.tous(ctx) if p.backendId == b.id}
+        orgs = {
+            r.org_id
+            for r in (
+                await ctx.session.execute(
+                    select(Ressource).where(
+                        Ressource.type == "espace",
+                        Ressource.id.in_(places),
+                        Ressource.supprime_le.is_(None),
+                    )
+                )
+            ).scalars()
+        }
+        retirees = orgs - set(corps.orgIds or [])
+        if retirees:
+            raise erreurs.conflit(
+                f"{len(retirees)} organisation(s) ont encore des Espaces sur ce socle.",
+                code="socle_utilise",
+            )
+    b = await depot_backend.modifier(ctx, backendId, {"affectation": corps.model_dump(mode="json")})
+    await journaliser(
+        ctx,
+        action="backend.affectation",
+        cible_type="backend",
+        cible_id=backendId,
+        cible=b.code,
+        details=corps.model_dump(mode="json", exclude_none=True),
+    )
+    return await cibles.presenter_backend(ctx, b)
 
 
 @router.patch("/backends/{backendId}", response_model=m.Backend, response_model_exclude_none=True)
@@ -183,16 +266,99 @@ async def modifier_backend(
     corps: m.AdminBackendsBackendIdPatchRequest,
     ctx: Contexte = Depends(exige_admin("capacity.manage")),
 ) -> Any:  # noqa: N803
+    # La connexion part dans les secrets chiffrés, jamais dans la fiche lisible.
+    connexion = corps.connexion
+    corps = corps.model_copy(update={"connexion": None})
     b = await depot_backend.modifier(ctx, backendId, corps)
+    if connexion is not None:
+        await depot_backend.definir_secrets(ctx, backendId, cibles.secrets_connexion(connexion))
     await journaliser(
         ctx,
         action="backend.modification",
         cible_type="backend",
         cible_id=backendId,
         cible=b.code,
-        details=corps.model_dump(mode="json", exclude_none=True),
+        details=corps.model_dump(mode="json", exclude_none=True)
+        | ({"connexion": "remplacée"} if connexion else {}),
     )
-    return _backend_usage(b, await service.usage_plateforme(ctx))
+    b = _backend_usage(b, await service.usage_plateforme(ctx))
+    return await cibles.presenter_backend(ctx, b)
+
+
+# ── plages d'IP publiques d'un socle ─────────────────────────────────────────
+async def _plage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
+    # ponytail: l'attribution depuis la plage arrive avec le service d'IP publiques ; d'ici là
+    # aucune adresse n'en sort, `attribuees` reste 0.
+    return p
+
+
+@router.get("/backends/{backendId}/plages-ip", response_model=list[m.PlageIp])
+async def lister_plages_ip(
+    backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
+) -> Any:  # noqa: N803
+    await depot_backend.obtenir(ctx, backendId)
+    return [
+        await _plage(ctx, p) for p in await cibles.depot_plage_ip.tous(ctx, parent_id=backendId)
+    ]
+
+
+@router.post(
+    "/backends/{backendId}/plages-ip",
+    response_model=m.PlageIp,
+    status_code=status.HTTP_201_CREATED,
+)
+async def ajouter_plage_ip(
+    backendId: str,
+    corps: m.AdminBackendsBackendIdPlagesIpPostRequest,
+    ctx: Contexte = Depends(exige_admin("capacity.manage")),
+) -> Any:  # noqa: N803
+    import ipaddress
+
+    await depot_backend.obtenir(ctx, backendId)
+    try:
+        reseau = ipaddress.ip_network(corps.cidr, strict=True)
+    except ValueError:
+        raise erreurs.validation("CIDR invalide.", champs={"cidr": "Ex. 196.201.10.0/28"}) from None
+    for p in await cibles.depot_plage_ip.tous(ctx):
+        if reseau.overlaps(ipaddress.ip_network(p.cidr)):
+            raise erreurs.conflit(f"Chevauche la plage {p.cidr}.", code="plage_chevauchante")
+    plage = m.PlageIp(
+        id=nouvel_id(),
+        backendId=backendId,
+        cidr=str(reseau),
+        total=reseau.num_addresses,
+        attribuees=0,
+    )
+    await cibles.depot_plage_ip.creer(ctx, plage, parent_id=backendId)
+    await journaliser(
+        ctx, action="plage_ip.ajout", cible_type="backend", cible_id=backendId, cible=plage.cidr
+    )
+    return plage
+
+
+@router.delete(
+    "/backends/{backendId}/plages-ip/{plageId}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
+async def retirer_plage_ip(
+    backendId: str,
+    plageId: str,
+    confirmation: str | None = None,
+    ctx: Contexte = Depends(exige_admin("capacity.manage")),
+) -> Any:  # noqa: N803
+    p = await _plage(ctx, await cibles.depot_plage_ip.obtenir(ctx, plageId))
+    exiger_confirmation(p.cidr, confirmation)
+    if p.backendId != backendId:
+        raise erreurs.introuvable("Plage d'IP", plageId)
+    if p.attribuees:
+        raise erreurs.conflit(
+            f"{p.attribuees} adresse(s) encore attribuées.", code="plage_utilisee"
+        )
+    await cibles.depot_plage_ip.supprimer(ctx, plageId)
+    await journaliser(
+        ctx, action="plage_ip.retrait", cible_type="backend", cible_id=backendId, cible=p.cidr
+    )
 
 
 # ── capacite ─────────────────────────────────────────────────────────────────

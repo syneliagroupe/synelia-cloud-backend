@@ -455,6 +455,66 @@
             "$ref": "#/components/responses/Serveur"
           }
         }
+      },
+      "post": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "declarerBackend",
+        "summary": "Déclarer un socle",
+        "description": "Le secret de connexion est chiffré à l’écriture et ne ressort plus. Isolation et fonctions viennent du pilote.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackendCreation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backend"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "424": {
+            "$ref": "#/components/responses/Degrade"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
       }
     },
     "/admin/backends/{backendId}": {
@@ -564,6 +624,29 @@
                         "type": "string"
                       }
                     }
+                  },
+                  "capacitesDesactivees": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "k8s",
+                        "lb",
+                        "ip_dediee",
+                        "publication_ports",
+                        "volume_detache",
+                        "taille_libre",
+                        "vpn",
+                        "vm.instantane",
+                        "vm.redimensionner",
+                        "vm.migrer",
+                        "vm.console",
+                        "vm.journaux"
+                      ]
+                    }
+                  },
+                  "connexion": {
+                    "$ref": "#/components/schemas/ConnexionBackendSaisie"
                   }
                 }
               }
@@ -595,6 +678,347 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/backends/{backendId}/affectation": {
+      "put": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "affecterBackend",
+        "summary": "Ouvrir un socle à toutes les organisations ou à certaines",
+        "description": "Refusé (`409`) tant qu’une organisation retirée garde un espace sur ce socle.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AffectationBackend"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backend"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/backends/{backendId}/plages-ip": {
+      "get": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "listerPlagesIp",
+        "summary": "Lister les plages d’adresses publiques d’un socle",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PlageIp"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "ajouterPlageIp",
+        "summary": "Ajouter une plage d’adresses publiques à un socle",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "cidr": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cidr"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlageIp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/backends/{backendId}/plages-ip/{plageId}": {
+      "delete": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "retirerPlageIp",
+        "summary": "Retirer une plage d’adresses publiques",
+        "description": "Refusé (`409`) tant qu’une adresse de la plage est attribuée. Confirmation par le CIDR.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "$ref": "#/components/parameters/Confirmation"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "plageId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de la plage.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Supprimé. Aucun corps."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/backends/{backendId}/test": {
+      "post": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "testerBackend",
+        "summary": "Tester la connexion à un socle",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "424": {
+            "$ref": "#/components/responses/Degrade"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -3861,13 +4285,56 @@
       }
     },
     "/admin/placements": {
+      "get": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "listerPlacements",
+        "summary": "Lister les règles de placement des espaces",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Placement"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
       "put": {
         "tags": [
           "Super admin — infrastructure"
         ],
         "operationId": "modifierPlacements",
         "summary": "Modifier la règle de placement d’un espace",
-        "description": "La somme des pourcentages d’un espace doit valoir 100.",
+        "description": "Un espace vit sur un seul socle : une ligne à 100 % par espace, `422` sinon. `409 espace_non_vide` si l’espace porte encore des machines.",
         "x-rbac": "capacity.manage",
         "parameters": [
           {
@@ -4293,6 +4760,49 @@
       }
     },
     "/admin/statut/services": {
+      "get": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "listerStatutServices",
+        "summary": "Lister l’état publié des services",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/StatutService"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
       "put": {
         "tags": [
           "Super admin — exploitation"
@@ -7584,6 +8094,15 @@
             }
           },
           {
+            "name": "espaceId",
+            "in": "query",
+            "required": false,
+            "description": "Restreint à un Espace Cloud.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "famille",
             "in": "query",
             "required": false,
@@ -7648,6 +8167,15 @@
                 "ABJ",
                 "GBM"
               ]
+            }
+          },
+          {
+            "name": "espaceId",
+            "in": "query",
+            "required": false,
+            "description": "Restreint à un Espace Cloud.",
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -7956,6 +8484,67 @@
           },
           "404": {
             "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/catalogue/socles": {
+      "get": {
+        "tags": [
+          "Espaces Cloud"
+        ],
+        "operationId": "listerSoclesDisponibles",
+        "summary": "Lister les socles ouverts à l’organisation",
+        "description": "Ce que le client peut choisir à la création d’un espace, avec ce que chaque socle sait faire et ne sait pas faire. Ne montre ni la capacité ni la connexion du socle.",
+        "x-rbac": "org.dashboard.view",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "site",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ABJ",
+                "GBM"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SocleDisponible"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -10833,7 +11422,7 @@
           "Espaces Cloud"
         ],
         "operationId": "listerPlacementsEspace",
-        "summary": "Voir la répartition d’un espace sur les socles",
+        "summary": "Voir le socle d’un espace",
         "description": "Le client voit sur quels socles ses ressources tournent, y compris ceux en sortie : la transition est affichée, pas cachée.",
         "parameters": [
           {
@@ -18281,6 +18870,174 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/moi/cles-ssh": {
+      "get": {
+        "tags": [
+          "Compte & organisation active"
+        ],
+        "operationId": "listerMesClesSsh",
+        "summary": "Lister ses clés SSH",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CleSshCompte"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Compte & organisation active"
+        ],
+        "operationId": "ajouterUneCleSsh",
+        "summary": "Ajouter une clé SSH publique au compte",
+        "description": "Refusé (422) si la ligne n’est pas une clé publique OpenSSH, ou (409) si elle est déjà enregistrée.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nom": {
+                    "type": "string"
+                  },
+                  "publique": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "nom",
+                  "publique"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleSshCompte"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/moi/cles-ssh/{cleId}": {
+      "delete": {
+        "tags": [
+          "Compte & organisation active"
+        ],
+        "operationId": "retirerUneCleSsh",
+        "summary": "Retirer une clé SSH du compte",
+        "description": "Les machines déjà créées gardent la clé : elle est dans leur cloud-init, pas dans le compte.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "cleId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de la clé SSH.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Supprimé. Aucun corps."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -31758,8 +32515,10 @@
             "schema": {
               "type": "string",
               "enum": [
-                "mariadb",
                 "postgresql",
+                "mysql",
+                "mariadb",
+                "mongodb",
                 "redis"
               ]
             }
@@ -34411,68 +35170,6 @@
           },
           "404": {
             "$ref": "#/components/responses/Introuvable"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
-    },
-    "/web/drive/{driveId}/identifiants-admin": {
-      "get": {
-        "tags": [
-          "Web Cloud — drive"
-        ],
-        "operationId": "obtenirIdentifiantsAdminDrive",
-        "summary": "Identifiants administrateur Nextcloud",
-        "description": "Compte admin posé à l'activation du drive (instance Nextcloud sur le VPS d'hébergement). Réservé aux administrateurs du service.",
-        "x-rbac": "service.admin",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "driveId",
-            "in": "path",
-            "required": true,
-            "description": "Identifiant du drive.",
-            "schema": {
-              "type": "string"
-            },
-            "example": "drive-dba-africa"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Succès.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WebDriveDriveIdIdentifiantsAdminGetResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "404": {
-            "$ref": "#/components/responses/Introuvable"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflit"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -39492,19 +40189,31 @@
         }
       }
     },
-    "/moi/cles-ssh": {
+    "/web/drive/{driveId}/identifiants-admin": {
       "get": {
         "tags": [
-          "Compte & organisation active"
+          "Web Cloud — drive"
         ],
-        "operationId": "listerMesClesSsh",
-        "summary": "Lister ses clés SSH",
+        "operationId": "obtenirIdentifiantsAdminDrive",
+        "summary": "Identifiants administrateur Nextcloud",
+        "description": "Compte admin posé à l'activation du drive (instance Nextcloud sur le VPS d'hébergement). Réservé aux administrateurs du service.",
+        "x-rbac": "service.admin",
         "parameters": [
           {
             "$ref": "#/components/parameters/Organisation"
           },
           {
             "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "driveId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du drive.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "drive-dba-africa"
           }
         ],
         "responses": {
@@ -39513,131 +40222,10 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/CleSshCompte"
-                  }
+                  "$ref": "#/components/schemas/WebDriveDriveIdIdentifiantsAdminGetResponse"
                 }
               }
             }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "Compte & organisation active"
-        ],
-        "operationId": "ajouterUneCleSsh",
-        "summary": "Ajouter une clé SSH publique au compte",
-        "description": "Refusé (422) si la ligne n’est pas une clé publique OpenSSH, ou (409) si elle est déjà enregistrée.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "nom": {
-                    "type": "string"
-                  },
-                  "publique": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "nom",
-                  "publique"
-                ]
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Succès.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CleSshCompte"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflit"
-          },
-          "422": {
-            "$ref": "#/components/responses/Invalidee"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
-    },
-    "/moi/cles-ssh/{cleId}": {
-      "delete": {
-        "tags": [
-          "Compte & organisation active"
-        ],
-        "operationId": "retirerUneCleSsh",
-        "summary": "Retirer une clé SSH du compte",
-        "description": "Les machines déjà créées gardent la clé : elle est dans leur cloud-init, pas dans le compte.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "cleId",
-            "in": "path",
-            "required": true,
-            "description": "Identifiant de la clé SSH.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Supprimé. Aucun corps."
           },
           "400": {
             "$ref": "#/components/responses/Invalide"
@@ -39650,6 +40238,9 @@
           },
           "404": {
             "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -39933,6 +40524,29 @@
           "libelle",
           "groupe",
           "perms"
+        ]
+      },
+      "AffectationBackend": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "toutes",
+              "choisies"
+            ],
+            "description": "`toutes` : ouvert par défaut à chaque organisation."
+          },
+          "orgIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Organisations autorisées quand `mode` vaut `choisies`."
+          }
+        },
+        "required": [
+          "mode"
         ]
       },
       "AgentIA": {
@@ -40583,6 +41197,61 @@
                 "maximum": 100
               }
             }
+          },
+          "isolation": {
+            "type": "string",
+            "enum": [
+              "dure",
+              "applicative"
+            ]
+          },
+          "capacites": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "k8s",
+                "lb",
+                "ip_dediee",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux"
+              ]
+            },
+            "description": "Ce que le pilote sait faire. Lecture seule."
+          },
+          "capacitesDesactivees": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "k8s",
+                "lb",
+                "ip_dediee",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux"
+              ]
+            },
+            "description": "Coupées par le super admin sur ce socle (un OpenStack sans Octavia)."
+          },
+          "connexion": {
+            "$ref": "#/components/schemas/ConnexionBackend"
+          },
+          "affectation": {
+            "$ref": "#/components/schemas/AffectationBackend"
           }
         },
         "required": [
@@ -40595,6 +41264,41 @@
           "usage",
           "capacite",
           "souverain"
+        ]
+      },
+      "BackendCreation": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "openstack",
+              "proxmox"
+            ],
+            "description": "Seuls socles qu’un pilote sait conduire."
+          },
+          "site": {
+            "type": "string",
+            "enum": [
+              "ABJ",
+              "GBM"
+            ]
+          },
+          "connexion": {
+            "$ref": "#/components/schemas/ConnexionBackendSaisie"
+          },
+          "affectation": {
+            "$ref": "#/components/schemas/AffectationBackend"
+          }
+        },
+        "required": [
+          "code",
+          "type",
+          "site",
+          "connexion"
         ]
       },
       "BaseConnaissance": {
@@ -40816,8 +41520,11 @@
           "moteur": {
             "type": "string",
             "enum": [
+              "postgresql",
+              "mysql",
               "mariadb",
-              "postgresql"
+              "mongodb",
+              "redis"
             ]
           },
           "version": {
@@ -42400,6 +43107,39 @@
           "motDePasse"
         ]
       },
+      "CleSshCompte": {
+        "type": "object",
+        "description": "Clé SSH publique du compte, injectée dans le cloud-init des nouvelles machines.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "nom": {
+            "type": "string"
+          },
+          "publique": {
+            "type": "string",
+            "description": "Clé publique OpenSSH, une ligne."
+          },
+          "empreinte": {
+            "type": "string",
+            "description": "Empreinte SHA256, comme l’affiche `ssh-keygen -lf`."
+          },
+          "type": {
+            "type": "string"
+          },
+          "ajouteeLe": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "nom",
+          "publique",
+          "empreinte"
+        ]
+      },
       "ClusterK8s": {
         "type": "object",
         "properties": {
@@ -43072,6 +43812,78 @@
         },
         "required": [
           "fragments"
+        ]
+      },
+      "ConnexionBackend": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "jetonId": {
+            "type": "string",
+            "description": "Identifiant du jeton d’API (Proxmox) ou de l’application credential (OpenStack)."
+          },
+          "definiLe": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Date de dépôt du secret."
+          },
+          "noeud": {
+            "type": "string",
+            "description": "Proxmox : nœud d’accueil."
+          },
+          "stockage": {
+            "type": "string"
+          },
+          "pont": {
+            "type": "string"
+          },
+          "pool": {
+            "type": "string"
+          },
+          "verifierTls": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
+      "ConnexionBackendSaisie": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "jetonId": {
+            "type": "string"
+          },
+          "jetonSecret": {
+            "type": "string",
+            "description": "Accepté en écriture, chiffré, jamais renvoyé.",
+            "writeOnly": true
+          },
+          "noeud": {
+            "type": "string"
+          },
+          "stockage": {
+            "type": "string"
+          },
+          "pont": {
+            "type": "string"
+          },
+          "pool": {
+            "type": "string"
+          },
+          "verifierTls": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "url",
+          "jetonId",
+          "jetonSecret"
         ]
       },
       "ConsoleVm": {
@@ -44756,6 +45568,30 @@
           },
           "documentationUrl": {
             "type": "string"
+          },
+          "details": {
+            "type": "object",
+            "description": "Précisions exploitables par l’interface, selon le code.",
+            "properties": {
+              "capacite": {
+                "type": "string",
+                "enum": [
+                  "k8s",
+                  "lb",
+                  "ip_dediee",
+                  "publication_ports",
+                  "volume_detache",
+                  "taille_libre",
+                  "vpn",
+                  "vm.instantane",
+                  "vm.redimensionner",
+                  "vm.migrer",
+                  "vm.console",
+                  "vm.journaux"
+                ],
+                "description": "Fonction absente du socle, sur un `422 non_porte`."
+              }
+            }
           }
         },
         "required": [
@@ -44816,6 +45652,49 @@
           },
           "dnsInterne": {
             "type": "string"
+          },
+          "backendId": {
+            "type": "string",
+            "description": "Socle unique sur lequel vit l’espace."
+          },
+          "backendType": {
+            "type": "string",
+            "enum": [
+              "openstack",
+              "proxmox",
+              "cloudstack",
+              "vsphere",
+              "hyperv"
+            ]
+          },
+          "isolation": {
+            "type": "string",
+            "enum": [
+              "dure",
+              "applicative"
+            ],
+            "description": "`dure` : frontière du socle lui-même. `applicative` : cloisonnement par droits et réseau sur un socle partagé."
+          },
+          "capacites": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "k8s",
+                "lb",
+                "ip_dediee",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux"
+              ]
+            },
+            "description": "Fonctions offertes à cet espace : celles du pilote, moins celles que le super admin a coupées sur le socle."
           }
         },
         "required": [
@@ -44858,9 +45737,9 @@
           "dnsInterne": {
             "type": "string"
           },
-          "backendPrefere": {
+          "backendId": {
             "type": "string",
-            "description": "Laisser vide pour laisser le placement décider."
+            "description": "Un des socles de `GET /catalogue/socles`. Absent : le socle par défaut de l’organisation."
           }
         },
         "required": [
@@ -46535,11 +47414,11 @@
               "portSftp": {
                 "type": "integer",
                 "format": "int32",
-                "description": "Port public SFTP (entrée edge dev01, DNAT vers le conteneur)."
+                "description": "Port public SFTP (edge dev01 → conteneur)."
               },
               "hoteTransfert": {
                 "type": "string",
-                "description": "Hôte à indiquer au client SFTP (souvent l'IP edge du lab)."
+                "description": "Hôte SFTP côté client (souvent l’IP edge du lab)."
               }
             },
             "required": [
@@ -46751,6 +47630,9 @@
       "Impaye": {
         "type": "object",
         "properties": {
+          "id": {
+            "type": "string"
+          },
           "org": {
             "type": "string"
           },
@@ -49116,30 +49998,6 @@
           }
         }
       },
-      "WebDriveDriveIdIdentifiantsAdminGetResponse": {
-        "type": "object",
-        "description": "Compte administrateur Nextcloud provisionné à l'activation du drive.",
-        "properties": {
-          "utilisateur": {
-            "type": "string",
-            "example": "admin"
-          },
-          "motDePasse": {
-            "type": "string",
-            "description": "Mot de passe initial généré à l'activation."
-          },
-          "url": {
-            "type": "string",
-            "format": "uri",
-            "description": "URL de connexion Nextcloud (écran de login, pas de SSO portail)."
-          }
-        },
-        "required": [
-          "utilisateur",
-          "motDePasse",
-          "url"
-        ]
-      },
       "OuvertureService": {
         "type": "object",
         "description": "Le portail ouvre la porte du produit ; il ne réimplémente pas son écran principal.",
@@ -49338,6 +50196,35 @@
           "espaceId",
           "backendId",
           "percent"
+        ]
+      },
+      "PlageIp": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "backendId": {
+            "type": "string"
+          },
+          "cidr": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "attribuees": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "required": [
+          "id",
+          "backendId",
+          "cidr",
+          "total",
+          "attribuees"
         ]
       },
       "PlanPra": {
@@ -50535,11 +51422,11 @@
           "portSftp": {
             "type": "integer",
             "format": "int32",
-            "description": "Port public SFTP (entrée edge dev01, DNAT vers le conteneur)."
+            "description": "Port public SFTP (edge dev01 → conteneur)."
           },
           "hoteTransfert": {
             "type": "string",
-            "description": "Hôte à indiquer au client SFTP (souvent l'IP edge du lab)."
+            "description": "Hôte SFTP côté client (souvent l’IP edge du lab)."
           }
         }
       },
@@ -51474,8 +52361,10 @@
           "moteur": {
             "type": "string",
             "enum": [
-              "mariadb",
               "postgresql",
+              "mysql",
+              "mariadb",
+              "mongodb",
               "redis"
             ]
           },
@@ -52650,6 +53539,78 @@
         "required": [
           "hote",
           "type"
+        ]
+      },
+      "SocleDisponible": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "openstack",
+              "proxmox",
+              "cloudstack",
+              "vsphere",
+              "hyperv"
+            ]
+          },
+          "site": {
+            "type": "string",
+            "enum": [
+              "ABJ",
+              "GBM"
+            ]
+          },
+          "isolation": {
+            "type": "string",
+            "enum": [
+              "dure",
+              "applicative"
+            ]
+          },
+          "capacites": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "k8s",
+                "lb",
+                "ip_dediee",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux"
+              ]
+            }
+          },
+          "ipPubliquesLibres": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Adresses encore libres dans le pool du socle ; 0 s’il n’en a pas."
+          },
+          "parDefaut": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "code",
+          "type",
+          "site",
+          "isolation",
+          "capacites",
+          "ipPubliquesLibres"
         ]
       },
       "SourceConnaissance": {
@@ -54605,37 +55566,28 @@
           "enregistrements"
         ]
       },
-      "CleSshCompte": {
+      "WebDriveDriveIdIdentifiantsAdminGetResponse": {
         "type": "object",
-        "description": "Clé SSH publique du compte, injectée dans le cloud-init des nouvelles machines.",
+        "description": "Compte administrateur Nextcloud provisionné à l'activation du drive.",
         "properties": {
-          "id": {
-            "type": "string"
-          },
-          "nom": {
-            "type": "string"
-          },
-          "publique": {
+          "utilisateur": {
             "type": "string",
-            "description": "Clé publique OpenSSH, une ligne."
+            "example": "admin"
           },
-          "empreinte": {
+          "motDePasse": {
             "type": "string",
-            "description": "Empreinte SHA256, comme l’affiche `ssh-keygen -lf`."
+            "description": "Mot de passe initial généré à l'activation."
           },
-          "type": {
-            "type": "string"
-          },
-          "ajouteeLe": {
+          "url": {
             "type": "string",
-            "format": "date-time"
+            "format": "uri",
+            "description": "URL de connexion Nextcloud (écran de login, pas de SSO portail)."
           }
         },
         "required": [
-          "id",
-          "nom",
-          "publique",
-          "empreinte"
+          "utilisateur",
+          "motDePasse",
+          "url"
         ]
       }
     }

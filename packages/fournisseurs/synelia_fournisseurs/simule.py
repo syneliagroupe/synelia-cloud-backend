@@ -93,7 +93,7 @@ class VmSimulee:
 class EspaceSimule:
     type = "simule"
     est_reel = False
-    capacites = frozenset({"espace.vpn"})
+    capacites = frozenset({"vpn"})
 
     def creer(self, spec: SpecEspace) -> dict[str, str]:
         ipaddress.ip_network(spec.cidr)

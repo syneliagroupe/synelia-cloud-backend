@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-VPN = "espace.vpn"  # passerelle OpenVPN de l'Espace (OpenStack : VM + IP flottante)
+VPN = "vpn"  # passerelle OpenVPN de l'Espace (OpenStack : VM + IP flottante)
 
 
 @dataclass(frozen=True)

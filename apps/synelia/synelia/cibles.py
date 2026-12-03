@@ -15,8 +15,10 @@ from __future__ import annotations
 from synelia_contract import modeles as m
 from synelia_fournisseurs import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.proxmox import ConfigProxmox
-from synelia_fournisseurs.vm import Gabarit
+from synelia_fournisseurs.registre import capacites_du_type
+from synelia_fournisseurs.vm import Gabarit, PiloteVm
 from synelia_kernel import erreurs
+from synelia_kernel.ids import nouvel_id
 from synelia_openstack.compute import GABARITS
 
 from synelia.depot import Depot
@@ -24,6 +26,21 @@ from synelia.deps.contexte import Contexte
 
 depot_backend = Depot("backend", m.Backend, plateforme=True, libelle="Backend", champ_nom="code")
 depot_placement = Depot("placement", m.Placement, plateforme=True, libelle="Placement")
+depot_plage_ip = Depot(
+    "plage_ip", m.PlageIp, plateforme=True, libelle="Plage d'IP", champ_nom="cidr"
+)
+
+BACKEND_PAR_DEFAUT = "backend-abj"  # le lab OpenStack : socle de tout Espace sans placement
+ISOLATION = {"openstack": "dure", "proxmox": "applicative"}
+# Clés de la connexion rangées chiffrées sur la ligne Backend (contrat → secret).
+_CONNEXION = {
+    "url": "url",
+    "jetonId": "jeton_id",
+    "noeud": "noeud",
+    "stockage": "stockage",
+    "pont": "pont",
+    "pool": "pool",
+}
 
 # Le catalogue de gabarits est celui du produit, quel que soit le cloud : Proxmox n'a pas de
 # flavors et dimensionne la VM à ces valeurs.
@@ -61,22 +78,141 @@ def config_proxmox(secrets: dict[str, str], pool: str | None = None) -> ConfigPr
 
 async def cible_espace(ctx: Contexte, espace_id: str | None) -> Cible:
     """La cible des ressources de cet Espace. Sans Espace (catalogue global) : le défaut."""
-    if not espace_id:
-        return cible_par_defaut()
-    from synelia.modules.espaces.service import depot as depot_espaces
+    secrets_espace: dict[str, str] = {}
+    backend = None
+    if espace_id:
+        from synelia.modules.espaces.service import depot as depot_espaces
 
-    try:
-        secrets_espace = await depot_espaces.secrets(ctx, espace_id)
-    except erreurs.AppError:
-        secrets_espace = {}
-    backend = await backend_de_l_espace(ctx, espace_id)
+        try:
+            secrets_espace = await depot_espaces.secrets(ctx, espace_id)
+        except erreurs.AppError:
+            pass
+        backend = await backend_de_l_espace(ctx, espace_id)
+    if backend is None and ctx is not None:
+        backend = await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
+    eteintes = frozenset(backend.capacitesDesactivees or ()) if backend else frozenset()
     if backend is None or backend.type == "openstack":
-        return cible_par_defaut(secrets_espace)
+        c = cible_par_defaut(secrets_espace)
+        return Cible(c.type, c.config, c.identifiants, eteintes)
     if backend.type == "proxmox":
         sec = await depot_backend.secrets(ctx, backend.id)
-        return Cible("proxmox", config_proxmox(sec, secrets_espace.get("proxmox_pool")))
+        conf = config_proxmox(sec, secrets_espace.get("proxmox_pool"))
+        return Cible("proxmox", conf, desactivees=eteintes)
     return Cible(backend.type)  # `pilote()` répondra 422 non_porte : cloud non piloté
+
+
+# ── socles : ce que le super admin déclare, ce qu'une organisation peut choisir ──
+def autorise(b: m.Backend, org_id: str | None) -> bool:
+    a = b.affectation
+    return a is None or a.mode == "toutes" or (org_id is not None and org_id in (a.orgIds or []))
+
+
+def capacites_effectives(b: m.Backend) -> list[str]:
+    return sorted(capacites_du_type(b.type) - set(b.capacitesDesactivees or ()))
+
+
+async def presenter_backend(ctx: Contexte, b: m.Backend) -> m.Backend:
+    """La ligne telle que le contrat la montre : capacités, isolation, connexion sans secret."""
+    try:
+        sec = await depot_backend.secrets(ctx, b.id)
+    except erreurs.AppError:
+        sec = {}
+    connexion = None
+    if sec.get("url"):
+        connexion = m.ConnexionBackend(
+            **{k: sec.get(cle) or None for k, cle in _CONNEXION.items()},
+            definiLe=sec.get("defini_le") or None,
+            verifierTls=sec.get("verifier_tls", "1") not in ("0", "false", "non"),
+        )
+    return b.model_copy(
+        update={
+            "capacites": sorted(capacites_du_type(b.type)),
+            "isolation": ISOLATION.get(b.type),
+            "connexion": connexion,
+        }
+    )
+
+
+def secrets_connexion(c: m.ConnexionBackendSaisie) -> dict[str, str]:
+    from synelia_kernel.dates import iso, maintenant
+
+    sec = {cle: str(getattr(c, k)) for k, cle in _CONNEXION.items() if getattr(c, k)}
+    sec["jeton_secret"] = c.jetonSecret
+    sec["verifier_tls"] = "0" if c.verifierTls is False else "1"
+    sec["defini_le"] = iso(maintenant())
+    return sec
+
+
+async def socles_autorises(ctx: Contexte, org_id: str | None) -> list[m.Backend]:
+    tous = await depot_backend.tous(ctx)
+    return [
+        b for b in tous if b.type in ISOLATION and b.statut == "en_ligne" and autorise(b, org_id)
+    ]
+
+
+async def socle_par_defaut(ctx: Contexte, org_id: str | None) -> m.Backend | None:
+    socles = await socles_autorises(ctx, org_id)
+    return next((b for b in socles if b.id == BACKEND_PAR_DEFAUT), socles[0] if socles else None)
+
+
+async def placer_espace(
+    ctx: Contexte, espace_id: str, org_id: str, backend_id: str | None
+) -> m.Backend | None:
+    """Place un nouvel Espace : le socle demandé s'il est ouvert à l'organisation, sinon le
+    socle par défaut. Un Espace sans socle déclaré reste sur le défaut du processus."""
+    if backend_id:
+        b = await depot_backend.trouver(ctx, backend_id)
+        if b is None or b not in await socles_autorises(ctx, org_id):
+            raise erreurs.validation(
+                "Socle indisponible pour cette organisation.",
+                champs={"backendId": "Choisissez un socle de GET /catalogue/socles."},
+            )
+    else:
+        b = await socle_par_defaut(ctx, org_id)
+    if b is not None:
+        await depot_placement.creer(
+            ctx, m.Placement(id=nouvel_id(), espaceId=espace_id, backendId=b.id, percent=100)
+        )
+    return b
+
+
+async def socle_de_l_espace(ctx: Contexte, e: m.EspaceCloud) -> m.EspaceCloud:
+    b = await backend_de_l_espace(ctx, e.id) or await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
+    if b is None:
+        return e
+    return e.model_copy(
+        update={
+            "backendId": b.id,
+            "backendType": b.type,
+            "isolation": ISOLATION.get(b.type),
+            "capacites": capacites_effectives(b),
+        }
+    )
+
+
+def adresses(cidr: str) -> int:
+    import ipaddress
+
+    return ipaddress.ip_network(cidr).num_addresses
 
 
 async def pilote_espace[P](ctx: Contexte, espace_id: str | None, port: type[P]):
     return pilote(await cible_espace(ctx, espace_id), port)
+
+
+async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
+    """Un appel réel, en lecture, avec la connexion déposée : `424` si l'amont ne répond pas."""
+    import asyncio
+
+    from synelia_fournisseurs.proxmox import VmProxmox
+
+    if b.type == "proxmox":
+        conf = config_proxmox(await depot_backend.secrets(ctx, b.id))
+        v = await asyncio.to_thread(VmProxmox(conf)._api, "GET", "/version")
+        return {"ok": True, "version": (v or {}).get("version"), "message": f"Nœud {conf.noeud}"}
+    if b.type == "openstack":
+        p = pilote(cible_par_defaut(), PiloteVm)
+        n = len(await p.gabarits())
+        reel = "simulé" if not p.est_reel else "lab OpenStack"
+        return {"ok": True, "message": f"{reel} : {n} gabarits lus"}
+    raise erreurs.non_porte(f"Aucun pilote pour le type {b.type}.")
