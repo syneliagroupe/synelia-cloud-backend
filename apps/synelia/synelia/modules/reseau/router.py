@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
+from synelia_fournisseurs.reseau import LB
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
@@ -26,6 +27,7 @@ from synelia.modules.reseau.service import (
     dissocier_ip_amont,
     liberer_ip_amont,
     metriques_vides,
+    pilote_reseau,
     reconcilier_groupe,
     reconcilier_ip,
     reconcilier_lb,
@@ -570,6 +572,7 @@ def _exiger_amont_lb(corps: m.LoadBalancerCreation) -> None:
 async def creer_load_balancer(
     corps: m.LoadBalancerCreation, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:
+    (await pilote_reseau(ctx, corps.espaceId)).exiger(LB, "Load balancer")
     await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
     lb = m.LoadBalancer(
@@ -624,7 +627,8 @@ async def modifier_load_balancer(
 ) -> Any:  # noqa: N803
     lb = await depot_lb.obtenir(ctx, lbId)
     if corps.nom and corps.nom != lb.nom:
-        await depot_lb.exiger_nom_libre(ctx, corps.nom)
+        (await pilote_reseau(ctx, corps.espaceId)).exiger(LB, "Load balancer")
+    await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
     changement = corps.model_dump(mode="json", exclude_none=True)
     if "cibles" in changement:

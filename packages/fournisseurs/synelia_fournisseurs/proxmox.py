@@ -37,6 +37,7 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import SpecEspace
+from synelia_fournisseurs.reseau import RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
@@ -107,15 +108,18 @@ class _Pve:
             time.sleep(1)
         raise erreurs.amont_indisponible("proxmox", "Tâche Proxmox non terminée à temps.")
 
-
-class VmProxmox(_Pve):
-    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER})
-
     def _qemu(self, vm_id: str) -> str:
         noeud, _, vmid = vm_id.partition("/")
         if not vmid.isdigit():
             raise erreurs.introuvable("Machine virtuelle", vm_id)
         return f"/nodes/{noeud}/qemu/{vmid}"
+
+    def _appliquer_sdn(self) -> None:
+        self._attendre(self._api("PUT", "/cluster/sdn"))
+
+
+class VmProxmox(_Pve):
+    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER})
 
     # ── catalogue ────────────────────────────────────────────────────────
     def gabarits(self) -> list[v.Gabarit]:
@@ -320,7 +324,7 @@ class EspaceProxmox(_Pve):
                 snat=1,
                 **{"dhcp-range": f"start-address={hotes[0]},end-address={hotes[-1]}"},
             )
-            self._attendre(self._api("PUT", "/cluster/sdn"))
+            self._appliquer_sdn()
         except Exception:
             self._defaire(pool, vnet, fait)
             raise
@@ -340,7 +344,7 @@ class EspaceProxmox(_Pve):
                     for s in self._api("GET", f"/cluster/sdn/vnets/{vnet}/subnets") or []
                 ],
                 lambda: self._api("DELETE", f"/cluster/sdn/vnets/{vnet}"),
-                lambda: self._attendre(self._api("PUT", "/cluster/sdn")),
+                self._appliquer_sdn,
             ]
         if "groupe" in fait:
             etapes.append(lambda: self._api("DELETE", f"/access/groups/{pool}"))
@@ -353,6 +357,129 @@ class EspaceProxmox(_Pve):
             except erreurs.AppError as exc:
                 if strict and exc.statut != 404:
                     raise
+
+
+class ReseauProxmox(_Pve):
+    """VNets SDN supplémentaires et groupes de pare-feu de cluster."""
+
+    capacites: frozenset[str] = frozenset()  # ni IP dédiée ni LB : pas de Neutron, pas d'Octavia
+
+    def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
+        vnet = _nom_vnet(f"{espace.get('proxmox_pool')}/{nom}")
+        reseau = ipaddress.ip_network(cidr)
+        hotes = list(itertools.islice(reseau.hosts(), 2, None))
+        self._api("POST", "/cluster/sdn/vnets", vnet=vnet, zone=self.cfg.zone_sdn, alias=nom[:60])
+        try:
+            self._api(
+                "POST",
+                f"/cluster/sdn/vnets/{vnet}/subnets",
+                subnet=str(reseau),
+                type="subnet",
+                gateway=str(next(reseau.hosts())),
+                **{"dhcp-range": f"start-address={hotes[0]},end-address={hotes[-1]}"},
+            )
+            self._appliquer_sdn()
+        except Exception:
+            self._tolerer_absent(lambda: self.supprimer_reseau(vnet))
+            raise
+        return {"reseau_id": vnet, "sous_reseau_id": ""}
+
+    def supprimer_reseau(self, reseau_id: str) -> None:
+        try:
+            for x in self._api("GET", f"/cluster/sdn/vnets/{reseau_id}/subnets") or []:
+                self._api("DELETE", f"/cluster/sdn/vnets/{reseau_id}/subnets/{x['subnet']}")
+            self._api("DELETE", f"/cluster/sdn/vnets/{reseau_id}")
+        except erreurs.AppError as exc:
+            if exc.statut != 404:
+                raise
+            return
+        self._appliquer_sdn()
+
+    def reseau_existe(self, reseau_id: str) -> bool | None:
+        return self._tolerer_absent(lambda: self._api("GET", f"/cluster/sdn/vnets/{reseau_id}"))
+
+    def creer_groupe(self, espace: dict[str, str], nom: str, description: str | None) -> str:
+        # Les groupes sont globaux au cluster : un nom dérivé d'un id neuf, jamais du nom client.
+        groupe = "sg" + hashlib.sha1(nouvel_id().encode(), usedforsecurity=False).hexdigest()[:12]
+        comment = f"{espace.get('proxmox_pool', '')} · {nom}"[:200]
+        self._api("POST", "/cluster/firewall/groups", group=groupe, comment=comment)
+        return groupe
+
+    def supprimer_groupe(self, groupe_id: str) -> None:
+        try:
+            regles = self._api("GET", f"/cluster/firewall/groups/{groupe_id}") or []
+            for r in sorted(regles, key=lambda r: -int(r["pos"])):
+                self._api("DELETE", f"/cluster/firewall/groups/{groupe_id}/{r['pos']}")
+            self._api("DELETE", f"/cluster/firewall/groups/{groupe_id}")
+        except erreurs.AppError as exc:
+            if exc.statut != 404:
+                raise
+
+    def groupe_existe(self, groupe_id: str) -> bool | None:
+        groupes = self._api("GET", "/cluster/firewall/groups") or []
+        return any(g.get("group") == groupe_id for g in groupes)
+
+    def ajouter_regle(self, groupe_id: str, regle: RegleFlux) -> str:
+        try:
+            ipaddress.ip_network(regle.cible, strict=False)
+        except ValueError:
+            raise erreurs.non_porte(
+                "Proxmox : une règle vise une plage d'adresses (CIDR), pas un autre groupe."
+            ) from None
+        self._api(
+            "POST",
+            f"/cluster/firewall/groups/{groupe_id}",
+            type=regle.direction,
+            action="ACCEPT",
+            enable=1,
+            proto=None if regle.protocole == "any" else regle.protocole,
+            dport=regle.ports.replace("-", ":") if regle.ports else None,
+            **{"source" if regle.direction == "in" else "dest": regle.cible},
+            comment=f"synelia:{regle.ref}",
+        )
+        return regle.ref  # les positions Proxmox bougent : la règle se retrouve par son commentaire
+
+    def supprimer_regle(self, groupe_id: str, regle_id: str) -> None:
+        regles = self._api("GET", f"/cluster/firewall/groups/{groupe_id}") or []
+        for r in regles:
+            if r.get("comment") == f"synelia:{regle_id}":
+                self._api("DELETE", f"/cluster/firewall/groups/{groupe_id}/{r['pos']}")
+                return
+
+    def attacher_groupe(self, groupe_id: str, vm_id: str) -> None:
+        if self._position_groupe(groupe_id, vm_id) is None:
+            self._api(
+                "POST",
+                self._qemu(vm_id) + "/firewall/rules",
+                type="group",
+                action=groupe_id,
+                enable=1,
+            )
+
+    def detacher_groupe(self, groupe_id: str, vm_id: str) -> None:
+        pos = self._position_groupe(groupe_id, vm_id)
+        if pos is not None:
+            self._api("DELETE", self._qemu(vm_id) + f"/firewall/rules/{pos}")
+
+    def _position_groupe(self, groupe_id: str, vm_id: str) -> int | None:
+        regles = self._api("GET", self._qemu(vm_id) + "/firewall/rules") or []
+        return next(
+            (
+                int(r["pos"])
+                for r in regles
+                if r.get("type") == "group" and r.get("action") == groupe_id
+            ),
+            None,
+        )
+
+    def _tolerer_absent(self, f) -> bool:
+        try:
+            f()
+        except erreurs.AppError as exc:
+            if exc.statut == 404:
+                return False
+            raise
+        return True
 
 
 def _nom_vnet(code: str) -> str:

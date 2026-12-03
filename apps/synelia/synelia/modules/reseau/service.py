@@ -4,11 +4,14 @@ import asyncio
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
+from synelia_fournisseurs import PiloteReseau, RegleFlux
+from synelia_fournisseurs.reseau import IP_DEDIEE
 from synelia_kernel import erreurs
 from synelia_openstack import fournisseur
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 
+from synelia.cibles import pilote_espace
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -50,24 +53,35 @@ async def _projet_id(ctx: Contexte, espace_id: str) -> str | None:
     return secrets_espace.get("projet_id")
 
 
+async def pilote_reseau(ctx: Contexte, espace_id: str | None):
+    return await pilote_espace(ctx, espace_id, PiloteReseau)
+
+
+async def _secrets_espace(ctx: Contexte, espace_id: str) -> dict[str, str]:
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    return await depot_espaces.secrets(ctx, espace_id)
+
+
 async def creer_reseau_amont(ctx: Contexte, espace_id: str, nom: str, cidr: str) -> dict[str, str]:
-    """Crée le réseau/sous-réseau amont (sans routeur : c'est un réseau interne de plus dans un
-    projet qui en a déjà un) et renvoie les identifiants à poser en secrets sur la ressource."""
-    projet_id = await _projet_id(ctx, espace_id)
-    r = await asyncio.to_thread(amont_identite().creer_reseau_secondaire, projet_id, nom, cidr)
-    return {"reseau_id": r["reseau_id"], "sous_reseau_id": r.get("sous_reseau_id") or ""}
+    """Crée le réseau amont (un réseau interne de plus dans la tenance de l'Espace) et renvoie
+    les identifiants à poser en secrets sur la ressource."""
+    p = await pilote_reseau(ctx, espace_id)
+    return await p.creer_reseau(await _secrets_espace(ctx, espace_id), nom, cidr)
 
 
 async def supprimer_reseau_amont(ctx: Contexte, reseau_id_local: str) -> None:
     secrets = await depot_reseau.secrets(ctx, reseau_id_local)
     rid = secrets.get("reseau_id")
     if rid:
-        await asyncio.to_thread(amont_identite().supprimer_reseau_secondaire, rid)
+        r = await depot_reseau.obtenir(ctx, reseau_id_local)
+        await (await pilote_reseau(ctx, r.espaceId)).supprimer_reseau(rid)
 
 
 async def reserver_ip_amont(ctx: Contexte, espace_id: str) -> dict[str, str]:
     """Alloue une IP flottante amont ; le simulé ne renvoie pas d'adresse plausible-mais-stable
     (pas d'accès à la base), on retombe alors sur l'allocation séquentielle locale."""
+    (await pilote_reseau(ctx, espace_id)).exiger(IP_DEDIEE, "IP publique dédiée")
     projet_id = await _projet_id(ctx, espace_id)
     fip = await asyncio.to_thread(amont_identite().creer_ip_flottante, projet_id)
     adresse = fip.get("adresse") or await prochaine_ip(ctx, espace_id)
@@ -156,14 +170,11 @@ async def dissocier_ip_amont(ctx: Contexte, ip_id_local: str) -> None:
 async def reconcilier_reseau(ctx: Contexte, reseau: m.Reseau) -> m.Reseau:
     """404 si Neutron ne connaît plus ce réseau ; sinon la ligne DB (aucun champ
     dynamique exposé au contrat pour un réseau)."""
-    if not isinstance(amont_identite(), IdentiteOpenStack):
-        return reseau
     secrets = await depot_reseau.secrets(ctx, reseau.id)
     rid = secrets.get("reseau_id")
     if not rid:
         return reseau
-    details = await asyncio.to_thread(amont_identite().details_reseau_secondaire, rid)
-    if details is None:
+    if await (await pilote_reseau(ctx, reseau.espaceId)).reseau_existe(rid) is False:
         raise erreurs.introuvable("Réseau", reseau.nom)
     return reseau
 
@@ -171,14 +182,11 @@ async def reconcilier_reseau(ctx: Contexte, reseau: m.Reseau) -> m.Reseau:
 async def reconcilier_groupe(ctx: Contexte, groupe: m.GroupeSecurite) -> m.GroupeSecurite:
     """404 si Neutron ne connaît plus ce groupe. Les règles restent pilotées par
     l'application (chaque mutation les pose déjà côté Neutron de façon synchrone)."""
-    if not isinstance(amont(), NetworkOpenStack):
-        return groupe
     secrets = await depot_groupe.secrets(ctx, groupe.id)
     gid = secrets.get("groupe_id")
     if not gid:
         return groupe
-    details = await asyncio.to_thread(amont().details_groupe, gid)
-    if details is None:
+    if await (await pilote_reseau(ctx, groupe.espaceId)).groupe_existe(gid) is False:
         raise erreurs.introuvable("Groupe de sécurité", groupe.nom)
     return groupe
 
@@ -221,88 +229,57 @@ async def reconcilier_lb(ctx: Contexte, lb: m.LoadBalancer) -> m.LoadBalancer:
     return lb
 
 
-def _regle_neutron(regle: m.RegleSecurite) -> dict[str, object]:
-    """Traduit une `RegleSecurite` applicative en attributs Neutron. Sans cette traduction (et
-    sans qu'aucune règle ne soit jamais posée côté amont, cf. `ajouter_regle_amont`), un groupe
-    de sécurité créé par l'API n'avait strictement aucun effet réel : il ne vivait qu'en base,
-    n'était jamais attaché à un port Neutron ni doté de la moindre règle (constaté en direct —
-    un port bloqué par une règle « deny » restait joignable après création de la règle)."""
-    port_min = port_max = None
-    protocole = None if regle.protocole == "any" else regle.protocole
-    if regle.ports and protocole in ("tcp", "udp"):
-        if "-" in regle.ports:
-            lo, hi = regle.ports.split("-", 1)
-            port_min, port_max = int(lo), int(hi)
-        else:
-            port_min = port_max = int(regle.ports)
-    attrs: dict[str, object] = {
-        "direction": "ingress" if regle.direction == "in" else "egress",
-        "protocol": protocole,
-        "port_range_min": port_min,
-        "port_range_max": port_max,
-        "ethertype": "IPv4",
-    }
-    try:
-        import ipaddress
-
-        ipaddress.ip_network(regle.cible, strict=False)
-        attrs["remote_ip_prefix"] = regle.cible
-    except ValueError:
-        # Pas un CIDR : `cible` est l'identifiant (local) d'un autre groupe de sécurité —
-        # on ne peut le référencer côté amont qu'en résolvant son identifiant Neutron réel.
-        attrs["remote_group_id"] = regle.cible
-    return attrs
-
-
 async def creer_groupe_amont(
     ctx: Contexte, espace_id: str, nom: str, description: str | None
 ) -> str:
-    projet_id = await _projet_id(ctx, espace_id)
-    return await asyncio.to_thread(amont().creer_groupe, nom, description, projet_id)
+    p = await pilote_reseau(ctx, espace_id)
+    return await p.creer_groupe(await _secrets_espace(ctx, espace_id), nom, description)
+
+
+async def _groupe_amont(ctx: Contexte, groupe_id_local: str):
+    """(pilote, id amont, secrets) d'un groupe local ; id `None` s'il n'a jamais été posé."""
+    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
+    g = await depot_groupe.obtenir(ctx, groupe_id_local)
+    return await pilote_reseau(ctx, g.espaceId), secrets.get("groupe_id"), secrets
 
 
 async def supprimer_groupe_amont(ctx: Contexte, groupe_id_local: str) -> None:
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
-    gid = secrets.get("groupe_id")
+    p, gid, _ = await _groupe_amont(ctx, groupe_id_local)
     if gid:
-        await asyncio.to_thread(amont().supprimer_groupe, gid)
+        await p.supprimer_groupe(gid)
 
 
 async def ajouter_regle_amont(ctx: Contexte, groupe_id_local: str, regle: m.RegleSecurite) -> None:
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
-    gid = secrets.get("groupe_id")
+    p, gid, _ = await _groupe_amont(ctx, groupe_id_local)
     if not gid:
         return
-    rid = await asyncio.to_thread(amont().ajouter_regle_securite, gid, **_regle_neutron(regle))
+    flux = RegleFlux(regle.id, regle.direction, regle.protocole, regle.ports, regle.cible)
+    rid = await p.ajouter_regle(gid, flux)
     await depot_groupe.definir_secrets(ctx, groupe_id_local, {f"regle_{regle.id}": rid})
 
 
 async def supprimer_regle_amont(ctx: Contexte, groupe_id_local: str, regle_id: str) -> None:
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
+    p, gid, secrets = await _groupe_amont(ctx, groupe_id_local)
     rid = secrets.get(f"regle_{regle_id}")
-    if rid:
-        await asyncio.to_thread(amont().supprimer_regle_securite, rid)
+    if gid and rid:
+        await p.supprimer_regle(gid, rid)
 
 
 async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: list[str]) -> None:
-    """Reflète l'ensemble des cibles demandées sur le port Neutron de chaque VM concernée :
-    attache le groupe aux VM nouvellement listées, le détache de celles retirées."""
+    """Reflète l'ensemble des cibles demandées sur chaque VM concernée : attache le groupe aux
+    VM nouvellement listées, le détache de celles retirées."""
     from synelia.modules.vms.service import serveur_id
 
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
-    gid = secrets.get("groupe_id")
+    p, gid, secrets = await _groupe_amont(ctx, groupe_id_local)
     if not gid:
         return
-    anciennes = {c for c in secrets if c.startswith("attache_")}
-    anciens_ids = {c.removeprefix("attache_") for c in anciennes}
+    anciens_ids = {c.removeprefix("attache_") for c in secrets if c.startswith("attache_")}
     nouveaux_ids = set(cibles)
     for retire in anciens_ids - nouveaux_ids:
-        sid = await serveur_id(ctx, retire)
-        await asyncio.to_thread(amont().detacher_groupe_serveur, gid, sid)
+        await p.detacher_groupe(gid, await serveur_id(ctx, retire))
     nouveaux_secrets: dict[str, str] = {}
     for ajoute in nouveaux_ids - anciens_ids:
-        sid = await serveur_id(ctx, ajoute)
-        await asyncio.to_thread(amont().attacher_groupe_serveur, gid, sid)
+        await p.attacher_groupe(gid, await serveur_id(ctx, ajoute))
         nouveaux_secrets[f"attache_{ajoute}"] = "1"
     if nouveaux_secrets:
         await depot_groupe.definir_secrets(ctx, groupe_id_local, nouveaux_secrets)

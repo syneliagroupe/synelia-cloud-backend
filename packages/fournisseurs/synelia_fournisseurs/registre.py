@@ -20,6 +20,7 @@ from synelia_kernel import erreurs
 
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import PiloteEspace
+from synelia_fournisseurs.reseau import PiloteReseau
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,14 @@ def _espace_simule(_c: Cible) -> PiloteEspace:
     return EspaceSimule()
 
 
+def _reseau(c: Cible) -> PiloteReseau:
+    from synelia_fournisseurs import openstack, proxmox, simule
+
+    if c.type == "proxmox":
+        return proxmox.ReseauProxmox(c.config)
+    return openstack.ReseauOpenStack() if c.type == "openstack" else simule.ReseauSimule()
+
+
 PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     ("simule", v.PiloteVm): lambda _c: _vm_simulee(),
     ("openstack", v.PiloteVm): _vm_openstack,
@@ -74,6 +83,7 @@ PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     ("simule", PiloteEspace): _espace_simule,
     ("openstack", PiloteEspace): _espace_openstack,
     ("proxmox", PiloteEspace): _espace_proxmox,
+    **{(t, PiloteReseau): _reseau for t in ("simule", "openstack", "proxmox")},
 }
 
 

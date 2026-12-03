@@ -7,14 +7,17 @@ traduire le vocabulaire Nova (statuts, gabarits) vers celui du produit.
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 
 from synelia_openstack.compute import ComputeOpenStack
 from synelia_openstack.identite import IdentiteOpenStack
+from synelia_openstack.network import NetworkOpenStack
 
 from synelia_fournisseurs import cloudinit
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import VPN, SpecEspace
+from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 # Statuts publics de Nova (`Server.status`) vers le port. Ce qui n'est pas listé est transitoire.
 _STATUTS = {
@@ -150,3 +153,67 @@ class EspaceOpenStack:
         if rid and rtid:
             self._id.supprimer_reseau(rid, rtid)
         self._id.supprimer_projet(pid)
+
+
+class ReseauOpenStack:
+    type = "openstack"
+    est_reel = True
+    capacites = frozenset({IP_DEDIEE, LB})
+
+    def __init__(self) -> None:
+        self._id = IdentiteOpenStack()
+        self._net = NetworkOpenStack()
+
+    def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
+        r = self._id.creer_reseau_secondaire(espace.get("projet_id"), nom, cidr)
+        return {"reseau_id": r["reseau_id"], "sous_reseau_id": r.get("sous_reseau_id") or ""}
+
+    def supprimer_reseau(self, reseau_id: str) -> None:
+        self._id.supprimer_reseau_secondaire(reseau_id)
+
+    def reseau_existe(self, reseau_id: str) -> bool | None:
+        return self._id.details_reseau_secondaire(reseau_id) is not None
+
+    def creer_groupe(self, espace: dict[str, str], nom: str, description: str | None) -> str:
+        return self._net.creer_groupe(nom, description, espace.get("projet_id"))
+
+    def supprimer_groupe(self, groupe_id: str) -> None:
+        self._net.supprimer_groupe(groupe_id)
+
+    def groupe_existe(self, groupe_id: str) -> bool | None:
+        return self._net.details_groupe(groupe_id) is not None
+
+    def ajouter_regle(self, groupe_id: str, regle: RegleFlux) -> str:
+        return self._net.ajouter_regle_securite(groupe_id, **regle_neutron(regle))
+
+    def supprimer_regle(self, groupe_id: str, regle_id: str) -> None:
+        self._net.supprimer_regle_securite(regle_id)
+
+    def attacher_groupe(self, groupe_id: str, vm_id: str) -> None:
+        self._net.attacher_groupe_serveur(groupe_id, vm_id)
+
+    def detacher_groupe(self, groupe_id: str, vm_id: str) -> None:
+        self._net.detacher_groupe_serveur(groupe_id, vm_id)
+
+
+def regle_neutron(regle: RegleFlux) -> dict[str, object]:
+    """Une règle du produit en attributs Neutron. Sans elle, un groupe créé par l'API n'avait
+    aucun effet réel (constaté en direct : un port « refusé » restait joignable)."""
+    port_min = port_max = None
+    protocole = None if regle.protocole == "any" else regle.protocole
+    if regle.ports and protocole in ("tcp", "udp"):
+        lo, _, hi = regle.ports.partition("-")
+        port_min, port_max = int(lo), int(hi or lo)
+    attrs: dict[str, object] = {
+        "direction": "ingress" if regle.direction == "in" else "egress",
+        "protocol": protocole,
+        "port_range_min": port_min,
+        "port_range_max": port_max,
+        "ethertype": "IPv4",
+    }
+    try:
+        ipaddress.ip_network(regle.cible, strict=False)
+        attrs["remote_ip_prefix"] = regle.cible
+    except ValueError:
+        attrs["remote_group_id"] = regle.cible  # un autre groupe, par son id Neutron
+    return attrs

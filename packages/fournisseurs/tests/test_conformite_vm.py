@@ -14,9 +14,10 @@ import httpx
 import pytest
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import PiloteEspace, SpecEspace
-from synelia_fournisseurs.proxmox import ConfigProxmox, EspaceProxmox, VmProxmox
+from synelia_fournisseurs.proxmox import ConfigProxmox, EspaceProxmox, ReseauProxmox, VmProxmox
 from synelia_fournisseurs.registre import Cible, pilote
-from synelia_fournisseurs.simule import EspaceSimule, VmSimulee
+from synelia_fournisseurs.reseau import PiloteReseau, RegleFlux
+from synelia_fournisseurs.simule import EspaceSimule, ReseauSimule, VmSimulee
 from synelia_kernel import erreurs
 
 GABARIT = v.Gabarit("g1.medium", "G1 Medium", 2, 4, 40)
@@ -33,6 +34,7 @@ class FauxPve:
         self.appels: list[tuple[str, str, dict]] = []
         self.pools: set[str] = set()
         self.vnets: dict[str, list[str]] = {}
+        self.groupes: dict[str, list[dict]] = {}
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         corps = {k: x[0] for k, x in parse_qs(req.content.decode()).items()}
@@ -49,6 +51,25 @@ class FauxPve:
         if p[0] == "pools":
             poolid = corps.get("poolid") or req.url.params.get("poolid")
             (self.pools.add if req.method == "POST" else self.pools.discard)(poolid)
+            return ok()
+        if p[:3] == ["cluster", "firewall", "groups"]:
+            if len(p) == 3:
+                if req.method == "GET":
+                    return ok([{"group": g} for g in self.groupes])
+                self.groupes[corps["group"]] = []
+                return ok()
+            g = p[3]
+            if g not in self.groupes:
+                return httpx.Response(500, json={"message": f"security group '{g}' does not exist"})
+            regles = self.groupes[g]
+            if req.method == "GET":
+                return ok([{**r, "pos": i} for i, r in enumerate(regles)])
+            if req.method == "POST":
+                regles.insert(0, corps)
+            elif len(p) == 5:
+                regles.pop(int(p[4]))
+            else:
+                del self.groupes[g]
             return ok()
         if p[0] == "access":
             return ok()
@@ -86,6 +107,14 @@ class FauxPve:
                 "snaps": set(),
             }
             return tache()
+        if reste[:2] == ["firewall", "rules"] and req.method in ("GET", "DELETE"):
+            regles = vm.setdefault("regles", [])
+            if req.method == "GET":
+                return ok([{**r, "pos": i} for i, r in enumerate(regles)])
+            regles.pop(int(reste[2]))
+            return ok()
+        if reste[:2] == ["firewall", "rules"]:
+            vm.setdefault("regles", []).insert(0, corps)
         if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
             vm.setdefault("config", {}).update(corps)
             return tache() if reste == ["resize"] else ok()
@@ -193,6 +222,43 @@ def test_cycle_espace(nom: str) -> None:
     pil.supprimer(secrets)  # idempotent
     if faux:
         assert not faux.pools and not faux.vnets
+
+
+@pytest.mark.parametrize("nom", ["simule", "proxmox"])
+def test_cycle_reseau(nom: str) -> None:
+    if nom == "simule":
+        pil, vm_id = ReseauSimule(), "srv-x"
+    else:
+        vms, faux = _proxmox()
+        pil = ReseauProxmox(vms.cfg, vms._http)
+        vm_id = vms.creer(v.SpecVm("w", "9000", GABARIT)).id
+    assert isinstance(pil, PiloteReseau)
+    espace = {"proxmox_pool": "espace-prod", "projet_id": "p"}
+    net = pil.creer_reseau(espace, "back", "10.30.0.0/24")
+    assert pil.reseau_existe(net["reseau_id"]) in (True, None)
+    g = pil.creer_groupe(espace, "web", None)
+    r1 = pil.ajouter_regle(g, RegleFlux("r1", "in", "tcp", "443", "0.0.0.0/0"))
+    r2 = pil.ajouter_regle(g, RegleFlux("r2", "in", "tcp", "8000-8100", "10.0.0.0/8"))
+    pil.supprimer_regle(g, r1)
+    pil.attacher_groupe(g, vm_id)
+    pil.attacher_groupe(g, vm_id)  # idempotent
+    if nom == "proxmox":
+        assert [r["comment"] for r in faux.groupes[g]] == ["synelia:r2"] and r2 == "r2"
+        assert faux.groupes[g][0]["dport"] == "8000:8100"
+        vmid = int(vm_id.split("/")[1])
+        assert sum(r.get("action") == g for r in faux.vms[vmid]["regles"]) == 1
+        with pytest.raises(erreurs.AppError) as e:
+            pil.ajouter_regle(g, RegleFlux("r3", "in", "tcp", "22", "sg-autre"))
+        assert e.value.statut == 422
+    pil.detacher_groupe(g, vm_id)
+    pil.supprimer_groupe(g)
+    pil.supprimer_groupe(g)  # idempotent
+    pil.supprimer_reseau(net["reseau_id"])
+    pil.supprimer_reseau(net["reseau_id"])
+    assert pil.reseau_existe(net["reseau_id"]) in (False, None)
+    if nom == "proxmox":
+        assert not faux.groupes and not faux.vnets
+        assert not pil.groupe_existe(g)
 
 
 def test_espace_proxmox_defait_ce_qu_il_a_fait() -> None:

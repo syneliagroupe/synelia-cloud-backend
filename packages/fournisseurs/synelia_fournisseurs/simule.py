@@ -15,6 +15,7 @@ from synelia_openstack.compute import GABARITS, IMAGES
 
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import SpecEspace
+from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 
 class VmSimulee:
@@ -105,4 +106,43 @@ class EspaceSimule:
         }
 
     def supprimer(self, secrets: dict[str, str]) -> None:
+        return None
+
+
+class ReseauSimule:
+    """Sans état : les tests du module réseau patchent déjà l'amont là où ils ont besoin."""
+
+    type = "simule"
+    est_reel = False
+    capacites = frozenset({IP_DEDIEE, LB})
+
+    def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
+        ipaddress.ip_network(cidr)
+        return {"reseau_id": f"net-{nouvel_id()[:8]}", "sous_reseau_id": f"sub-{nouvel_id()[:8]}"}
+
+    def supprimer_reseau(self, reseau_id: str) -> None:
+        return None
+
+    def reseau_existe(self, reseau_id: str) -> bool | None:
+        return None
+
+    def creer_groupe(self, espace: dict[str, str], nom: str, description: str | None) -> str:
+        return f"sg-{nouvel_id()[:8]}"
+
+    def supprimer_groupe(self, groupe_id: str) -> None:
+        return None
+
+    def groupe_existe(self, groupe_id: str) -> bool | None:
+        return None
+
+    def ajouter_regle(self, groupe_id: str, regle: RegleFlux) -> str:
+        return f"sgr-{nouvel_id()[:8]}"
+
+    def supprimer_regle(self, groupe_id: str, regle_id: str) -> None:
+        return None
+
+    def attacher_groupe(self, groupe_id: str, vm_id: str) -> None:
+        return None
+
+    def detacher_groupe(self, groupe_id: str, vm_id: str) -> None:
         return None

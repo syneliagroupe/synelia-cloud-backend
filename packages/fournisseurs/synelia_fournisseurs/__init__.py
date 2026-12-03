@@ -2,6 +2,7 @@
 
 from synelia_fournisseurs.espace import PiloteEspace, SpecEspace
 from synelia_fournisseurs.registre import Cible, cible_par_defaut, pilote
+from synelia_fournisseurs.reseau import PiloteReseau, RegleFlux
 from synelia_fournisseurs.vm import Gabarit, ImageOs, PiloteVm, SpecVm, StatutVm, VmAmont
 
 __all__ = [
@@ -9,7 +10,9 @@ __all__ = [
     "Gabarit",
     "ImageOs",
     "PiloteEspace",
+    "PiloteReseau",
     "PiloteVm",
+    "RegleFlux",
     "SpecEspace",
     "SpecVm",
     "StatutVm",
