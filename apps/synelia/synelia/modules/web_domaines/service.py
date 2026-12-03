@@ -144,7 +144,7 @@ class ExecuteurDomaineRenouveler(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         d = await depot.obtenir(ctx, travail.cible_id or "")
         annees = _duree_annees(travail)
-        amont().renouveler(d.nom, annees)
+        await asyncio.to_thread(amont().renouveler, d.nom, annees)
         aujourdhui = maintenant().date()
         base = d.expiration if d.expiration and d.expiration >= aujourdhui else aujourdhui
         nouvelle = base + timedelta(days=365 * max(1, annees))

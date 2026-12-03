@@ -335,11 +335,14 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # toute la boucle asyncio — donc toute l'API, pour tous les tenants — jusqu'à sa fin, même
     # bug que celui vécu en direct et corrigé dans `vms.service` (`asyncio.to_thread`
     # systématique sur les appels amont). Mêmes gardes ici.
+    # Résolus hors de la boucle eux aussi : ce sont deux appels Nova (`images`, `gabarits`).
+    image_id = await asyncio.to_thread(web_heb.image_ubuntu)
+    gabarit_id = await asyncio.to_thread(web_heb.gabarit_pour_palier, GABARIT_PALIER_VM_PROJET)
     srv = await asyncio.to_thread(
         amont_compute().creer_serveur,
         nom=nom_vm_projet(projet),
-        image_id=web_heb.image_ubuntu(),
-        gabarit_id=web_heb.gabarit_pour_palier(GABARIT_PALIER_VM_PROJET),
+        image_id=image_id,
+        gabarit_id=gabarit_id,
         reseau_id=zone.get("reseau_id"),
         identifiants=zone,
         org_id=ctx.org_id_ou_none,

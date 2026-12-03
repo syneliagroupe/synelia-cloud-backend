@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
@@ -131,7 +132,7 @@ async def supprimer_volume(
         # direct). On ne touche l'amont que si un vrai identifiant Cinder a été résolu — même
         # garde que `vms.service.ExecuteurVmDelete`.
         secrets_espace = await service.identifiants_espace(ctx, vol.espaceId)
-        service.amont_cinder().supprimer(vid, identifiants=secrets_espace)
+        await asyncio.to_thread(service.amont_cinder().supprimer, vid, identifiants=secrets_espace)
     await depot_volume.supprimer(ctx, volumeId, logique=True)
     return Response(status_code=204)
 
@@ -322,7 +323,7 @@ async def revoquer_cle_s3(
         ctx, action="cle_s3.revocation", cible_type="cle_s3", cible_id=cleS3Id, cible=cle.nom
     )
     if cle.accessKeyId:
-        service.amont_objet().revoquer_cle_s3(cle.accessKeyId)
+        await asyncio.to_thread(service.amont_objet().revoquer_cle_s3, cle.accessKeyId)
     await depot_cle.supprimer(ctx, cleS3Id, logique=True)
     return Response(status_code=204)
 
@@ -404,7 +405,9 @@ async def modifier_bucket(
     await depot_bucket.modifier(ctx, bucketId, corps.model_dump(exclude_none=True))
     if corps.policy is not None:
         nom_reel = await service.nom_reel_bucket_existant(ctx, bucketId, bucket.nom)
-        service.amont_objet().definir_policy_bucket(nom_reel, corps.policy, corps.policyJson)
+        await asyncio.to_thread(
+            service.amont_objet().definir_policy_bucket, nom_reel, corps.policy, corps.policyJson
+        )
     await journaliser(
         ctx,
         action="bucket.modification",
@@ -427,7 +430,7 @@ async def supprimer_bucket(
         ctx, action="bucket.suppression", cible_type="bucket", cible_id=bucketId, cible=bucket.nom
     )
     nom_reel = await service.nom_reel_bucket_existant(ctx, bucketId, bucket.nom)
-    service.amont_objet().supprimer_bucket(nom_reel)
+    await asyncio.to_thread(service.amont_objet().supprimer_bucket, nom_reel)
     await depot_bucket.supprimer(ctx, bucketId, logique=True)
     return Response(status_code=204)
 
@@ -442,7 +445,7 @@ async def obtenir_usage_bucket(
 ) -> Any:  # noqa: N803
     bucket = await depot_bucket.obtenir(ctx, bucketId)
     nom_reel = await service.nom_reel_bucket_existant(ctx, bucketId, bucket.nom)
-    usage = service.amont_objet().usage(nom_reel)
+    usage = await asyncio.to_thread(service.amont_objet().usage, nom_reel)
     return m.BucketsBucketIdUsageGetResponse(
         tailleGo=usage["taille_go"],
         objets=usage["objets"],

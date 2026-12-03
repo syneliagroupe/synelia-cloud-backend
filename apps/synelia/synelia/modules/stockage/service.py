@@ -79,7 +79,8 @@ class ExecuteurVolumeCreate(Executeur):
         if index == 0:
             vol = await depot_volume.obtenir(ctx, travail.cible_id or "")
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
-            v = amont_cinder().creer_volume(
+            v = await asyncio.to_thread(
+                amont_cinder().creer_volume,
                 nom=vol.nom,
                 taille_go=vol.tailleGo,
                 classe=vol.classe,
@@ -129,7 +130,7 @@ class ExecuteurVolumeCreate(Executeur):
         vid = secrets.get("volume_id")
         if vid:
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
-            amont_cinder().supprimer(vid, identifiants=secrets_espace)
+            await asyncio.to_thread(amont_cinder().supprimer, vid, identifiants=secrets_espace)
         # `remplacer` (pas `definir_statut`) : si l'attachement demandé à la création a
         # échoué, le volume est supprimé côté Cinder ci-dessus mais `attachedTo`/`montage`
         # posés par le routeur avant l'exécution du travail doivent être effacés aussi —
@@ -239,7 +240,7 @@ class ExecuteurVolumeDetach(Executeur):
 
             sid = await serveur_id(ctx, str(travail.contexte.get("vm_id") or ""))
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
-            amont_cinder().detacher(vid, sid, identifiants=secrets_espace)
+            await asyncio.to_thread(amont_cinder().detacher, vid, sid, identifiants=secrets_espace)
             return f"Volume {vid} détaché du serveur {sid}"
         return None
 
@@ -260,7 +261,9 @@ class ExecuteurVolumeExtend(Executeur):
             vid = await volume_id_reel(ctx, vol.id, travail)
             taille_go = travail.contexte.get("taille_go")
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
-            amont_cinder().etendre(vid, taille_go, identifiants=secrets_espace)
+            await asyncio.to_thread(
+                amont_cinder().etendre, vid, taille_go, identifiants=secrets_espace
+            )
             return f"Volume {vid} étendu à {taille_go} Go"
         return None
 

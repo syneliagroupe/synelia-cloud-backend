@@ -230,7 +230,7 @@ async def obtenir_code_auth_domaine(
     domaineId: str, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
     d = await depot.obtenir(ctx, domaineId)
-    code = service.amont().code_auth(d.nom)
+    code = await asyncio.to_thread(service.amont().code_auth, d.nom)
     await depot.definir_secrets(ctx, domaineId, {"code_auth": code["code"]})
     await journaliser(
         ctx, action="domaine.code_auth", cible_type="web_domaine", cible_id=domaineId, cible=d.nom
