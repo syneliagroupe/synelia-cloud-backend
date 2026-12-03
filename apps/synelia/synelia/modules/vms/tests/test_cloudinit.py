@@ -16,7 +16,10 @@ async def test_os_lisible_traduit_l_uuid_glance(monkeypatch):
         async def images(self):
             return [ImageOs("816f25d1-73ec-45f3-b199-2df4440b0c55", "ubuntu-24.04")]
 
-    monkeypatch.setattr(r, "pilote_vm", lambda: Pilote())
+    async def _pilote(*_a):
+        return Pilote()
+
+    monkeypatch.setattr(r, "pilote_vm", _pilote)
     vm = m.Vm.model_construct(os="816f25d1-73ec-45f3-b199-2df4440b0c55")
     autre = m.Vm.model_construct(os="debian-12")
     sortie = await r._os_lisible([vm, autre])

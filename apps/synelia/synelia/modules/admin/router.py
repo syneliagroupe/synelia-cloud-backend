@@ -1093,19 +1093,44 @@ async def lister_placements(ctx: Contexte = Depends(exige_admin("capacity.manage
     return await depot_placement.tous(ctx)
 
 
+async def _refuser_demenagement(ctx: Contexte, placements: list) -> None:
+    """Changer le backend d'un Espace qui a déjà des VM les rendrait injoignables : elles
+    suivent le placement actuel. Le déménagement est une migration, pas un réglage."""
+    from synelia.cibles import backend_de_l_espace
+
+    for p in placements:
+        actuel = await backend_de_l_espace(ctx, p.espaceId)
+        ancien = actuel.id if actuel else service.BACKEND_REEL_ID
+        vms = select(func.count()).where(
+            Ressource.type == "vm",
+            Ressource.parent_id == p.espaceId,
+            Ressource.supprime_le.is_(None),
+        )
+        if ancien != p.backendId and (await ctx.session.execute(vms)).scalar_one():
+            raise erreurs.conflit(
+                f"L'espace {p.espaceId} a des machines sur {ancien} : videz-le avant de le "
+                "placer ailleurs.",
+                code="espace_non_vide",
+            )
+
+
 @router.put("/placements", response_model=list[m.Placement], response_model_exclude_none=True)
 async def modifier_placements(
     corps: m.AdminPlacementsPutRequest, ctx: Contexte = Depends(exige_admin("capacity.manage"))
 ) -> Any:
+    # Un Espace vit sur **un** backend (décision du 2026-12-03) : ses ressources suivent son
+    # placement, une répartition en pourcentages n'aurait aucun sens pour une VM.
     par_espace: dict[str, float] = {}
     for p in corps.placements:
-        par_espace[p.espaceId] = round(par_espace.get(p.espaceId, 0.0) + p.percent, 2)
-    for espace_id, total in par_espace.items():
-        if total != 100.0:
+        if p.espaceId in par_espace or p.percent != 100.0:
             raise erreurs.validation(
-                f"Les pourcentages de l'espace {espace_id} doivent totaliser 100 (actuel : {total}).",
-                champs={"placements": "total 100 requis par espace"},
+                f"L'espace {p.espaceId} se place sur un seul backend, à 100 %.",
+                champs={"placements": "une ligne à 100 % par espace"},
             )
+        if await depot_backend.trouver(ctx, p.backendId) is None:
+            raise erreurs.introuvable("Backend", p.backendId)
+        par_espace[p.espaceId] = p.percent
+    await _refuser_demenagement(ctx, corps.placements)
     for existant in await depot_placement.tous(ctx):
         await depot_placement.supprimer(ctx, existant.id)
     nouveaux = []

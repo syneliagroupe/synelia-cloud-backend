@@ -246,6 +246,15 @@ class VmProxmox:
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
         self._attendre(self._api("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback"))
 
+    def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
+        try:
+            snaps = self._api("GET", self._qemu(vm_id) + "/snapshot") or []
+        except erreurs.AppError as exc:
+            if exc.statut == 404:
+                return False
+            raise
+        return any(s.get("name") == instantane_id for s in snaps)
+
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         try:
             self._attendre(

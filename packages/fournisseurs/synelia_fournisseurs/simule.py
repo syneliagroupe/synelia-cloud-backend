@@ -67,6 +67,9 @@ class VmSimulee:
         if self._instantanes.get(instantane_id) != vm_id:
             raise erreurs.introuvable("Instantané", instantane_id)
 
+    def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
+        return self._instantanes.get(instantane_id) == vm_id
+
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         self._instantanes.pop(instantane_id, None)
 

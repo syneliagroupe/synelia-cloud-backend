@@ -50,8 +50,8 @@ def _gabarit_pour_specs(vcpu: int, ram_go: int, disk_go: int, flore: dict[str, A
     return correspondant.id
 
 
-async def _specs(corps: m.VmCreation) -> tuple[str | None, int, int, int]:
-    flore = {g.id: g for g in await pilote_vm().gabarits()}
+async def _specs(ctx: Contexte, corps: m.VmCreation) -> tuple[str | None, int, int, int]:
+    flore = {g.id: g for g in await (await pilote_vm(ctx, corps.espaceId)).gabarits()}
     if corps.gabarit:
         g = flore.get(corps.gabarit)
         if not g:
@@ -68,8 +68,8 @@ async def _specs(corps: m.VmCreation) -> tuple[str | None, int, int, int]:
     )
 
 
-async def _image_par_id(image_id: str) -> ImageOs:
-    images = {i.id: i for i in await pilote_vm().images()}
+async def _image_par_id(ctx: Contexte, espace_id: str, image_id: str) -> ImageOs:
+    images = {i.id: i for i in await (await pilote_vm(ctx, espace_id)).images()}
     img = images.get(image_id)
     if not img:
         raise erreurs.validation(
@@ -95,7 +95,7 @@ async def _os_lisible(vms: list[m.Vm]) -> list[m.Vm]:
     if not any(_UUID.match(v.os or "") for v in vms):
         return vms
     try:
-        noms = {i.id: i.nom for i in await pilote_vm().images()}
+        noms = {i.id: i.nom for i in await (await pilote_vm(None)).images()}
     except Exception:  # noqa: BLE001 — cosmétique : on garde l'UUID plutôt que de casser la lecture
         return vms
     return [v.model_copy(update={"os": noms[v.os]}) if v.os in noms else v for v in vms]
@@ -146,8 +146,8 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
     espace = await verifier_quota(
         ctx, corps.espaceId, corps.vcpu or 0, corps.ramGo or 0, corps.diskGo or 0
     )
-    flavor, vcpu, ram_go, disk_go = await _specs(corps)
-    image = await _image_par_id(corps.imageId)
+    flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
+    image = await _image_par_id(ctx, corps.espaceId, corps.imageId)
     await depot.exiger_nom_libre(ctx, corps.nom, parent_id=corps.espaceId)
     vm = m.Vm(
         id=nouvel_id(),
@@ -317,7 +317,7 @@ async def ouvrir_console_vm(vmId: str, ctx: Contexte = Depends(exige("vm.power")
     vm = await _vm(ctx, vmId)
     try:
         sid = await service.serveur_id(ctx, vm.id)
-        p = pilote_vm()
+        p = await pilote_vm(ctx, vm.espaceId)
         p.exiger(CONSOLE, "Console web")
         url = await p.console(sid)
     except erreurs.AppError:
@@ -344,7 +344,7 @@ async def obtenir_journaux_vm(
 
     try:
         sid = await service.serveur_id(ctx, vm.id)
-        p = pilote_vm()
+        p = await pilote_vm(ctx, vm.espaceId)
         p.exiger(JOURNAUX, "Journaux de démarrage")
         lignes = await p.journaux(sid)
     except erreurs.AppError:
@@ -454,7 +454,7 @@ async def redimensionner_vm(
         "ramGo": corps.ramGo if corps.ramGo is not None else vm.ramGo,
         "diskGo": corps.diskGo if corps.diskGo is not None else vm.diskGo,
     }
-    flore = {g.id: g for g in await pilote_vm().gabarits()}
+    flore = {g.id: g for g in await (await pilote_vm(ctx, vm.espaceId)).gabarits()}
     if nouveau["diskGo"] < vm.diskGo:
         raise erreurs.validation(
             "Un disque ne se réduit pas.", champs={"diskGo": "doit être ≥ à la taille actuelle."}
@@ -491,8 +491,9 @@ async def creer_vms_en_lot(
     total_ram = sum((mac.ramGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_disk = sum((mac.diskGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     await verifier_quota(ctx, corps.espaceId, total_vcpu, total_ram, total_disk)
-    images = {i.id for i in await pilote_vm().images()}
-    flore = {g.id: g for g in await pilote_vm().gabarits()}
+    p = await pilote_vm(ctx, corps.espaceId)
+    images = {i.id for i in await p.images()}
+    flore = {g.id: g for g in await p.gabarits()}
     gabarits: dict[str, str] = {}
     for mac in corps.machines:
         if mac.imageId not in images:
@@ -565,7 +566,7 @@ async def supprimer_instantane_vm(
     image_id = secrets.get("image_id")
     if image_id:
         sid = await service.serveur_id(ctx, vmId)
-        await pilote_vm().supprimer_instantane(sid, image_id)
+        await (await service.pilote_de_vm(ctx, vmId)).supprimer_instantane(sid, image_id)
     await instantane_depot.supprimer(ctx, instantaneId, logique=False)
     await journaliser(
         ctx, action="vm.instantane.suppression", cible_type="instantane_vm", cible_id=instantaneId

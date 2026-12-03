@@ -9,6 +9,7 @@ from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
+from synelia_fournisseurs import vm as v_port
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
@@ -21,8 +22,8 @@ from synelia.modules.stockage.service import (
     identifiants_espace,
     volume_id_reel,
 )
-from synelia.modules.vms.service import amont as amont_vm
 from synelia.modules.vms.service import depot as depot_vms
+from synelia.modules.vms.service import pilote_vm
 from synelia.modules.vms.service import serveur_id as serveur_id_vm
 from synelia.travaux import Executeur, executeur
 
@@ -127,7 +128,9 @@ class ExecuteurSauvegarde(Executeur):
                 # OpenStack « backup » qui n'existe pas sur ce déploiement.
                 sid = await serveur_id_vm(ctx, vm.id)
                 nom_image = f"backup-{plan.nom}-{nouvel_id()[:8]}"
-                image_id = await asyncio.to_thread(amont_vm().instantane, sid, nom_image)
+                p = await pilote_vm(ctx, vm.espaceId)
+                p.exiger(v_port.INSTANTANE, "Sauvegarde par instantané")
+                image_id = await p.instantane(sid, nom_image)
                 taille_go = round(2.4 + plan.ressourcesProtegees * 0.6, 1)
                 travail.contexte = {
                     **dict(travail.contexte),
@@ -197,6 +200,16 @@ async def supprimer_snapshots_reels(ctx: Contexte, point_id: str) -> None:
     secrets = await points.secrets(ctx, point_id)
     snapshot_ids = json.loads(secrets.get("snapshot_ids") or "[]")
     volume_ids = json.loads(secrets.get("volume_ids") or "[]")
+    if secrets.get("image_id"):
+        # Point pris par instantané de VM : même fuite sinon, côté Glance ou Proxmox.
+        point = await points.obtenir(ctx, point_id)
+        vm = await depot_vms.trouver(ctx, point.resourceId)
+        if vm is not None:
+            p = await pilote_vm(ctx, vm.espaceId)
+            try:
+                await p.supprimer_instantane(await serveur_id_vm(ctx, vm.id), secrets["image_id"])
+            except Exception:  # noqa: BLE001, S110 — best effort, comme les snapshots Cinder
+                pass
     if not snapshot_ids or not volume_ids:
         return
     try:
@@ -236,8 +249,11 @@ class ExecuteurVerification(Executeur):
             # Même vérification réelle que `web_backup.ExecuteurSauvegardeTestRestauration` :
             # l'image Glance doit toujours exister et être active, pas seulement l'avoir été
             # au moment de la sauvegarde.
-            statut = await asyncio.to_thread(amont_vm().statut_image, image_id)
-            verifie = statut == "active"
+            point = await points.obtenir(ctx, point_id)
+            vm = await depot_vms.trouver(ctx, point.resourceId)
+            verifie = vm is not None and await (
+                await pilote_vm(ctx, vm.espaceId)
+            ).instantane_utilisable(await serveur_id_vm(ctx, vm.id), image_id)
         await points.modifier(ctx, point_id, {"verifie": verifie})
 
 
@@ -275,7 +291,7 @@ class ExecuteurRestauration(Executeur):
             vm = await depot_vms.trouver(ctx, point.resourceId)
             if vm is not None:
                 sid = await serveur_id_vm(ctx, vm.id)
-                await asyncio.to_thread(amont_vm().restaurer, sid, image_id)
+                await (await pilote_vm(ctx, vm.espaceId)).restaurer(sid, image_id)
         await restaurations.definir_statut(ctx, restauration_id, "done")
 
 

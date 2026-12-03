@@ -67,11 +67,13 @@ class VmOpenStack:
         )
         return v.VmAmont(srv["id"], statut_nova(srv["statut"]), srv.get("ip_privee"))
 
+    # Lectures et actions en admin (comme avant le port) : seule la création se fait sous
+    # l'identité de l'Espace, pour que le serveur naisse dans son projet Keystone.
     def statut(self, vm_id: str) -> v.StatutVm:
-        return statut_nova(self._nova.statut_serveur(vm_id, identifiants=self._ident))
+        return statut_nova(self._nova.statut_serveur(vm_id))
 
     def ip_privee(self, vm_id: str) -> str | None:
-        return self._nova.ip_privee_serveur(vm_id, identifiants=self._ident)
+        return self._nova.ip_privee_serveur(vm_id)
 
     def action(self, vm_id: str, action: v.Action) -> None:
         self._nova.action(vm_id, action)
@@ -87,6 +89,9 @@ class VmOpenStack:
 
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
         self._nova.restaurer(vm_id, instantane_id)
+
+    def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
+        return self._nova.statut_image(instantane_id) == "active"
 
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         self._nova.supprimer_image(instantane_id)  # un instantané Nova est une image Glance

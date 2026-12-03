@@ -15,6 +15,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
+from synelia.cibles import depot_backend, depot_placement
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, executeur
@@ -31,8 +32,6 @@ def amont() -> ComputeSimule:
     return fournisseur(ComputeSimule, ComputeOpenStack)
 
 
-depot_backend = Depot("backend", m.Backend, plateforme=True, libelle="Backend", champ_nom="code")
-depot_placement = Depot("placement", m.Placement, plateforme=True, libelle="Placement")
 depot_fenetre = Depot(
     "fenetre_patching",
     m.FenetrePatching,

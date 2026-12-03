@@ -5,7 +5,7 @@ import asyncio
 from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
-from synelia_fournisseurs import Gabarit, PiloteVm, SpecVm, StatutVm, cible_par_defaut, pilote
+from synelia_fournisseurs import Gabarit, PiloteVm, SpecVm, StatutVm
 from synelia_fournisseurs import vm as v_port
 from synelia_fournisseurs.openstack import VmOpenStack  # noqa: F401 — cible des patchs de test
 from synelia_fournisseurs.simule import VmSimulee  # noqa: F401 — cible des patchs de test
@@ -16,6 +16,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
 from synelia.audit import journaliser
+from synelia.cibles import pilote_espace
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -33,9 +34,17 @@ def amont() -> ComputeSimule:
     return fournisseur(ComputeSimule, ComputeOpenStack)
 
 
-def pilote_vm(identifiants: dict | None = None):  # -> Asynchrone[PiloteVm]
-    """Le pilote de VM du backend courant. Phase 4 : choisi par le placement de l'Espace."""
-    return pilote(cible_par_defaut(identifiants), PiloteVm)
+async def pilote_vm(ctx: Contexte, espace_id: str | None = None):  # -> Asynchrone[PiloteVm]
+    """Le pilote de VM du backend où l'Espace est placé (défaut : celui du processus).
+
+    ponytail: la VM suit le placement *actuel* de son Espace ; épingler le backend dans ses
+    secrets le jour où un Espace pourra changer de backend avec des VM dedans."""
+    return await pilote_espace(ctx, espace_id, PiloteVm)
+
+
+async def pilote_de_vm(ctx: Contexte, vm_id: str):
+    vm = await depot.trouver(ctx, vm_id)
+    return await pilote_vm(ctx, vm.espaceId if vm else None)
 
 
 async def gabarit_pour(
@@ -220,7 +229,7 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
     if not sid:
         return vm
     try:
-        statut_amont = await pilote_vm().statut(sid)
+        statut_amont = await (await pilote_vm(ctx, vm.espaceId)).statut(sid)
     except Exception:  # noqa: BLE001
         # Une panne/latence Keystone-Nova transitoire (`ServiceUnavailable`…) ne doit pas faire
         # échouer toute une liste de VMs pour un incident ponctuel d'amont — même esprit que le
@@ -332,7 +341,7 @@ class ExecuteurVmCreate(Executeur):
             # toute la boucle asyncio — donc toute l'API, pour tous les tenants — jusqu'à sa fin
             # (constaté en direct via `vm.resize`, qui pouvait ainsi geler l'API entière plusieurs
             # minutes). On le décharge donc systématiquement dans un thread.
-            p = pilote_vm(secrets_espace)
+            p = await pilote_vm(ctx, vm.espaceId)
             srv = await p.creer(
                 SpecVm(
                     nom=vm.nom,
@@ -370,7 +379,7 @@ class ExecuteurVmCreate(Executeur):
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
-            await pilote_vm().supprimer(sid)
+            await (await pilote_de_vm(ctx, travail.cible_id or "")).supprimer(sid)
         await depot.definir_statut(ctx, travail.cible_id or "", "error")
 
 
@@ -394,7 +403,7 @@ class ExecuteurVmCompose(Executeur):
             gabarits = entre.get("gabarits") or {}
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             cle_admin = await assurer_cle_ssh_zone(ctx)
-            p = pilote_vm(secrets_espace)
+            p = await pilote_vm(ctx, espace_id)
             serveurs = []
             for mac in entre.get("machines") or []:
                 quantite = mac.get("quantite") or 1
@@ -440,7 +449,8 @@ class ExecuteurVmCompose(Executeur):
         entre = travail.entree or {}
         espace_id = entre.get("espaceId")
         site = entre.get("site") or "ABJ"
-        noms_images = {i.id: i.nom for i in await pilote_vm().images()}
+        p = await pilote_vm(ctx, espace_id)
+        noms_images = {i.id: i.nom for i in await p.images()}
         for srv in travail.contexte.get("serveurs") or []:
             vm = m.Vm(
                 id=nouvel_id(),
@@ -462,9 +472,10 @@ class ExecuteurVmCompose(Executeur):
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv["serveur_id"]})
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
+        p = await pilote_vm(ctx, (travail.entree or {}).get("espaceId"))
         for srv in travail.contexte.get("serveurs") or []:
             try:
-                await pilote_vm().supprimer(srv["serveur_id"])
+                await p.supprimer(srv["serveur_id"])
             except Exception:  # noqa: BLE001, S110 — best effort, une machine du lot ne bloque pas les autres
                 pass
 
@@ -492,7 +503,7 @@ class ExecuteurVmPower(Executeur):
         if index == 0:
             vm = await depot.obtenir(ctx, travail.cible_id or "")
             sid = await serveur_id(ctx, vm.id, travail)
-            await pilote_vm().action(sid, self._ACTION[travail.type])
+            await (await pilote_vm(ctx, vm.espaceId)).action(sid, self._ACTION[travail.type])
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -505,7 +516,7 @@ class ExecuteurVmResize(Executeur):
         if index == 1:
             entre = travail.entree or {}
             vm = await depot.obtenir(ctx, travail.cible_id or "")
-            p = pilote_vm()
+            p = await pilote_vm(ctx, vm.espaceId)
             gabarit = next(
                 (
                     g
@@ -561,7 +572,7 @@ class ExecuteurVmMigrate(Executeur):
         if index == 1:  # « Transférer la mémoire vive »
             vm = await depot.obtenir(ctx, travail.cible_id or "")
             sid = await serveur_id(ctx, vm.id, travail)
-            p = pilote_vm()
+            p = await pilote_vm(ctx, vm.espaceId)
             p.exiger(v_port.MIGRER, "Migration à chaud")
             hote = await p.migrer(sid)
             return f"Migré vers l'hôte {hote}"
@@ -584,7 +595,7 @@ class ExecuteurVmSnapshot(Executeur):
         entre = travail.entree or {}
         nom = entre.get("nom") or "snapshot"
         sid = await serveur_id(ctx, vm.id, travail)
-        p = pilote_vm()
+        p = await pilote_vm(ctx, vm.espaceId)
         p.exiger(v_port.INSTANTANE, "Instantané de machine")
         image_id = await p.instantane(sid, nom)
         inst = m.InstantaneVm(
@@ -637,7 +648,7 @@ class ExecuteurVmRestore(Executeur):
                     code="instantane_sans_image",
                 )
             sid = await serveur_id(ctx, vm.id, travail)
-            await pilote_vm().restaurer(sid, image_id)
+            await (await pilote_vm(ctx, vm.espaceId)).restaurer(sid, image_id)
             return f"Serveur restauré depuis l'image {image_id}"
         return None
 
@@ -650,7 +661,7 @@ class ExecuteurVmDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
-            await pilote_vm().supprimer(sid)
+            await (await pilote_de_vm(ctx, travail.cible_id or "")).supprimer(sid)
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)
 
 

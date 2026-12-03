@@ -71,9 +71,11 @@ class FauxPve:
         if reste == ["agent", "network-get-interfaces"]:
             ips = [{"ip-address-type": "ipv4", "ip-address": f"10.0.0.{vmid}"}]
             return ok({"result": [{"name": "lo"}, {"name": "eth0", "ip-addresses": ips}]})
-        if reste == ["snapshot"]:
+        if reste == ["snapshot"] and req.method == "POST":
             vm["snaps"].add(corps["snapname"])
             return tache()
+        if reste == ["snapshot"] and req.method == "GET":
+            return ok([{"name": n} for n in vm["snaps"]] + [{"name": "current"}])
         if reste[:1] == ["snapshot"] and len(reste) == 2 and req.method == "DELETE":
             vm["snaps"].discard(reste[1])
             return tache()
@@ -120,8 +122,10 @@ def test_cycle_de_vie(pil: v.PiloteVm) -> None:
     pil.redimensionner(vm.id, next(g for g in pil.gabarits() if g.vcpu == 4))
     ref = pil.instantane(vm.id, "avant maj")
     pil.restaurer(vm.id, ref)
+    assert pil.instantane_utilisable(vm.id, ref)
     pil.supprimer_instantane(vm.id, ref)
     pil.supprimer_instantane(vm.id, ref)  # idempotent
+    assert not pil.instantane_utilisable(vm.id, ref)
 
     pil.supprimer(vm.id)
     assert pil.statut(vm.id) == v.StatutVm.absente
