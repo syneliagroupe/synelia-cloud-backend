@@ -286,10 +286,7 @@ async def modifier_backend(
 
 
 # ── plages d'IP publiques d'un socle ─────────────────────────────────────────
-async def _plage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
-    # ponytail: l'attribution depuis la plage arrive avec le service d'IP publiques ; d'ici là
-    # aucune adresse n'en sort, `attribuees` reste 0.
-    return p
+_plage = cibles.plage_avec_usage
 
 
 @router.get("/backends/{backendId}/plages-ip", response_model=list[m.PlageIp])

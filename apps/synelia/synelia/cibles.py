@@ -12,7 +12,9 @@ et facultativement `stockage`, `pont`, `pool`, `verifier_tls`.
 
 from __future__ import annotations
 
+from sqlalchemy import select
 from synelia_contract import modeles as m
+from synelia_db.modeles import Ressource
 from synelia_fournisseurs import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.proxmox import ConfigProxmox
 from synelia_fournisseurs.registre import capacites_du_type
@@ -216,3 +218,25 @@ async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
         reel = "simulé" if not p.est_reel else "lab OpenStack"
         return {"ok": True, "message": f"{reel} : {n} gabarits lus"}
     raise erreurs.non_porte(f"Aucun pilote pour le type {b.type}.")
+
+
+async def plage_avec_usage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
+    """`attribuees` se compte sur les IP publiques réellement réservées, toutes organisations
+    confondues, dont l'adresse tombe dans la plage — quel que soit qui l'a allouée (Neutron)."""
+    import ipaddress
+
+    reseau = ipaddress.ip_network(p.cidr)
+    lignes = (
+        await ctx.session.execute(
+            select(Ressource.donnees).where(
+                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
+            )
+        )
+    ).scalars()
+    n = 0
+    for d in lignes:
+        try:
+            n += ipaddress.ip_address((d or {}).get("adresse", "")) in reseau
+        except ValueError:
+            continue
+    return p.model_copy(update={"attribuees": n})
