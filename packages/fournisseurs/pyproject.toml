@@ -1,0 +1,17 @@
+[project]
+name = "synelia-fournisseurs"
+version = "0.1.0"
+description = "Pilotes de cloud (OpenStack, Proxmox VE, simulé) derrière des ports par objet produit."
+requires-python = ">=3.12"
+dependencies = ["synelia-kernel", "synelia-openstack", "httpx>=0.28"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["synelia_fournisseurs"]
+
+[tool.uv.sources]
+synelia-kernel = { workspace = true }
+synelia-openstack = { workspace = true }

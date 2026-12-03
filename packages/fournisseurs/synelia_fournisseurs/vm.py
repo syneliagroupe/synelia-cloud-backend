@@ -1,0 +1,91 @@
+"""Port `PiloteVm` : une machine virtuelle, quel que soit le cloud qui la porte.
+
+Le port parle le vocabulaire du produit (une VM, un gabarit, une image d'OS) et jamais celui
+d'un amont : ni `flavorRef`, ni VMID, ni statut Nova. Chaque pilote traduit chez lui.
+
+Les méthodes sont **synchrones** — openstacksdk et l'API Proxmox par httpx le sont. L'appelant
+asynchrone passe par `registre.pilote()`, qui enveloppe chaque appel dans `asyncio.to_thread` :
+l'invariant n° 1 de `docs/GUIDE-MODULE.md` tient alors en un seul endroit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Literal, Protocol, runtime_checkable
+
+
+class StatutVm(StrEnum):
+    en_marche = "en_marche"
+    arretee = "arretee"
+    en_cours = "en_cours"  # construction, redimensionnement, migration, verrou Proxmox…
+    erreur = "erreur"
+    absente = "absente"  # l'amont ne la connaît plus : base de la réconciliation à la lecture
+
+
+Action = Literal["demarrage", "arret", "redemarrage"]
+
+# Ce qu'un cloud sait faire ou non. Un pilote ne déclare que ce qu'il fait vraiment ;
+# `exiger()` transforme l'absence en `422 non_porte`, jamais en succès creux.
+INSTANTANE = "vm.instantane"
+REDIMENSIONNER = "vm.redimensionner"
+MIGRER = "vm.migrer"
+CONSOLE = "vm.console"
+JOURNAUX = "vm.journaux"
+
+
+@dataclass(frozen=True)
+class Gabarit:
+    id: str
+    nom: str
+    vcpu: int
+    ram_go: int
+    disque_go: int
+
+
+@dataclass(frozen=True)
+class ImageOs:
+    id: str  # identifiant propre au pilote (id Glance, VMID de gabarit Proxmox…)
+    nom: str
+
+
+@dataclass(frozen=True)
+class SpecVm:
+    nom: str
+    image_id: str
+    gabarit: Gabarit
+    reseau_id: str | None = None
+    cles_ssh_publiques: tuple[str, ...] = ()  # posées par cloud-init, sur tout pilote
+    cloud_init: str | None = None  # celui de l'utilisateur, fusionné aux clés par le pilote
+    cle_ssh: str | None = None  # nom d'une paire Nova existante : OpenStack seulement
+    groupes_securite: tuple[str, ...] = ()
+    etiquettes: dict[str, str] = field(default_factory=dict)  # org, espace : traçabilité amont
+
+
+@dataclass(frozen=True)
+class VmAmont:
+    id: str  # identifiant stable côté amont, à stocker tel quel
+    statut: StatutVm
+    ip_privee: str | None = None
+
+
+@runtime_checkable
+class PiloteVm(Protocol):
+    type: str  # "openstack" | "proxmox" | "simule"
+    est_reel: bool
+    capacites: frozenset[str]
+
+    def gabarits(self) -> list[Gabarit]: ...
+    def images(self) -> list[ImageOs]: ...
+    def creer(self, spec: SpecVm) -> VmAmont: ...
+    def statut(self, vm_id: str) -> StatutVm: ...
+    def ip_privee(self, vm_id: str) -> str | None: ...
+    def action(self, vm_id: str, action: Action) -> None: ...
+    def supprimer(self, vm_id: str) -> None: ...
+    def redimensionner(self, vm_id: str, gabarit: Gabarit) -> None: ...
+    def instantane(self, vm_id: str, nom: str) -> str: ...
+    def restaurer(self, vm_id: str, instantane_id: str) -> None: ...
+    def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None: ...  # idempotent
+    def console(self, vm_id: str) -> str: ...
+    def journaux(self, vm_id: str, lignes: int = 20) -> list[str]: ...
+    def migrer(self, vm_id: str) -> str: ...  # rend l'hôte d'arrivée

@@ -10,6 +10,7 @@ dependencies = [
   "synelia-db",
   "synelia-catalogue",
   "synelia-openstack",
+  "synelia-fournisseurs",
   "synelia-testing",
 ]
 
@@ -46,6 +47,7 @@ synelia-contract = { workspace = true }
 synelia-db = { workspace = true }
 synelia-catalogue = { workspace = true }
 synelia-openstack = { workspace = true }
+synelia-fournisseurs = { workspace = true }
 synelia-testing = { workspace = true }
 
 [tool.ruff]

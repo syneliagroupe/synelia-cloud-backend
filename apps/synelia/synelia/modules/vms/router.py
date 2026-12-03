@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import re
 from datetime import timedelta
 from typing import Any
@@ -8,6 +7,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
 from synelia_db.modeles import Utilisateur
+from synelia_fournisseurs import ImageOs
+from synelia_fournisseurs.vm import CONSOLE, JOURNAUX
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
@@ -17,7 +18,7 @@ from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.compte import cles_ssh
 from synelia.modules.espaces.service import verifier_quota
 from synelia.modules.vms import service
-from synelia.modules.vms.service import amont, depot, instantane_depot, reconcilier_statut
+from synelia.modules.vms.service import depot, instantane_depot, pilote_vm, reconcilier_statut
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/vms", tags=["Machines virtuelles"])
@@ -38,11 +39,7 @@ def _gabarit_pour_specs(vcpu: int, ram_go: int, disk_go: int, flore: dict[str, A
     # rejetait la requête en pleine exécution du job (`flavorRef: None is not of type
     # 'string'`), au lieu d'un rejet propre à la validation — constaté en direct.
     correspondant = next(
-        (
-            g
-            for g in flore.values()
-            if g["vcpu"] == vcpu and g["ramGo"] == ram_go and g["diskGo"] == disk_go
-        ),
+        (g for g in flore.values() if (g.vcpu, g.ram_go, g.disque_go) == (vcpu, ram_go, disk_go)),
         None,
     )
     if correspondant is None:
@@ -50,18 +47,18 @@ def _gabarit_pour_specs(vcpu: int, ram_go: int, disk_go: int, flore: dict[str, A
             "Aucun gabarit du catalogue ne correspond à ce vcpu/ramGo/diskGo.",
             champs={"gabarit": "Indiquez un gabarit existant du catalogue."},
         )
-    return str(correspondant["id"])
+    return correspondant.id
 
 
 async def _specs(corps: m.VmCreation) -> tuple[str | None, int, int, int]:
-    flore = {g["id"]: g for g in await asyncio.to_thread(amont().gabarits)}
+    flore = {g.id: g for g in await pilote_vm().gabarits()}
     if corps.gabarit:
         g = flore.get(corps.gabarit)
         if not g:
             raise erreurs.validation(
                 "Gabarit inconnu.", champs={"gabarit": "Identifiant inexistant."}
             )
-        return corps.gabarit, g["vcpu"], g["ramGo"], g["diskGo"]
+        return corps.gabarit, g.vcpu, g.ram_go, g.disque_go
     if corps.vcpu is not None and corps.ramGo is not None and corps.diskGo is not None:
         flavor = _gabarit_pour_specs(corps.vcpu, corps.ramGo, corps.diskGo, flore)
         return flavor, corps.vcpu, corps.ramGo, corps.diskGo
@@ -71,8 +68,8 @@ async def _specs(corps: m.VmCreation) -> tuple[str | None, int, int, int]:
     )
 
 
-async def _image_par_id(image_id: str) -> dict[str, Any]:
-    images = {i["id"]: i for i in await asyncio.to_thread(amont().images)}
+async def _image_par_id(image_id: str) -> ImageOs:
+    images = {i.id: i for i in await pilote_vm().images()}
     img = images.get(image_id)
     if not img:
         raise erreurs.validation(
@@ -98,7 +95,7 @@ async def _os_lisible(vms: list[m.Vm]) -> list[m.Vm]:
     if not any(_UUID.match(v.os or "") for v in vms):
         return vms
     try:
-        noms = {i["id"]: i["nom"] for i in await asyncio.to_thread(amont().images)}
+        noms = {i.id: i.nom for i in await pilote_vm().images()}
     except Exception:  # noqa: BLE001 — cosmétique : on garde l'UUID plutôt que de casser la lecture
         return vms
     return [v.model_copy(update={"os": noms[v.os]}) if v.os in noms else v for v in vms]
@@ -156,7 +153,7 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         id=nouvel_id(),
         espaceId=corps.espaceId,
         nom=corps.nom,
-        os=image["nom"],
+        os=image.nom,
         vcpu=vcpu,
         ramGo=ram_go,
         diskGo=disk_go,
@@ -320,7 +317,9 @@ async def ouvrir_console_vm(vmId: str, ctx: Contexte = Depends(exige("vm.power")
     vm = await _vm(ctx, vmId)
     try:
         sid = await service.serveur_id(ctx, vm.id)
-        url = await asyncio.to_thread(amont().console, sid)
+        p = pilote_vm()
+        p.exiger(CONSOLE, "Console web")
+        url = await p.console(sid)
     except erreurs.AppError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -345,7 +344,9 @@ async def obtenir_journaux_vm(
 
     try:
         sid = await service.serveur_id(ctx, vm.id)
-        lignes = await asyncio.to_thread(amont().journaux, sid)
+        p = pilote_vm()
+        p.exiger(JOURNAUX, "Journaux de démarrage")
+        lignes = await p.journaux(sid)
     except erreurs.AppError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -453,7 +454,7 @@ async def redimensionner_vm(
         "ramGo": corps.ramGo if corps.ramGo is not None else vm.ramGo,
         "diskGo": corps.diskGo if corps.diskGo is not None else vm.diskGo,
     }
-    flore = {g["id"]: g for g in await asyncio.to_thread(amont().gabarits)}
+    flore = {g.id: g for g in await pilote_vm().gabarits()}
     if nouveau["diskGo"] < vm.diskGo:
         raise erreurs.validation(
             "Un disque ne se réduit pas.", champs={"diskGo": "doit être ≥ à la taille actuelle."}
@@ -490,8 +491,8 @@ async def creer_vms_en_lot(
     total_ram = sum((mac.ramGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_disk = sum((mac.diskGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     await verifier_quota(ctx, corps.espaceId, total_vcpu, total_ram, total_disk)
-    images = {i["id"] for i in await asyncio.to_thread(amont().images)}
-    flore = {g["id"]: g for g in await asyncio.to_thread(amont().gabarits)}
+    images = {i.id for i in await pilote_vm().images()}
+    flore = {g.id: g for g in await pilote_vm().gabarits()}
     gabarits: dict[str, str] = {}
     for mac in corps.machines:
         if mac.imageId not in images:
@@ -550,7 +551,7 @@ async def creer_instantane_vm(
     response_model=None,
 )
 async def supprimer_instantane_vm(
-    instantaneId: str, ctx: Contexte = Depends(exige("backup.plan.write"))
+    vmId: str, instantaneId: str, ctx: Contexte = Depends(exige("backup.plan.write"))
 ) -> Any:  # noqa: N803
     await instantane_depot.obtenir(ctx, instantaneId)
     # Sans cet appel, la suppression ne retirait que la ligne DB : l'image Glance réelle
@@ -563,7 +564,8 @@ async def supprimer_instantane_vm(
         secrets = {}
     image_id = secrets.get("image_id")
     if image_id:
-        await asyncio.to_thread(amont().supprimer_image, image_id)
+        sid = await service.serveur_id(ctx, vmId)
+        await pilote_vm().supprimer_instantane(sid, image_id)
     await instantane_depot.supprimer(ctx, instantaneId, logique=False)
     await journaliser(
         ctx, action="vm.instantane.suppression", cible_type="instantane_vm", cible_id=instantaneId

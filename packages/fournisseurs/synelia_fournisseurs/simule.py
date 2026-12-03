@@ -1,0 +1,83 @@
+"""Pilote simulé : un cloud en mémoire qui **retient** ce qu'on lui fait.
+
+Indépendant de tout pilote réel (aucun héritage) : un pilote réel incomplet échoue, il ne
+retombe jamais sur une donnée inventée. Et il garde l'état — une VM arrêtée reste arrêtée,
+une VM supprimée devient `absente` — pour que la réconciliation à la lecture se teste sans lab.
+"""
+
+from __future__ import annotations
+
+from synelia_kernel import erreurs
+from synelia_kernel.ids import nouvel_id
+from synelia_openstack.compute import GABARITS, IMAGES
+
+from synelia_fournisseurs import vm as v
+
+
+class VmSimulee:
+    type = "simule"
+    est_reel = False
+    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.MIGRER, v.CONSOLE, v.JOURNAUX})
+
+    def __init__(self) -> None:
+        self._vms: dict[str, dict] = {}
+        self._instantanes: dict[str, str] = {}  # instantané -> vm
+
+    def _vm(self, vm_id: str) -> dict:
+        if vm_id not in self._vms:
+            raise erreurs.introuvable("Machine virtuelle", vm_id)
+        return self._vms[vm_id]
+
+    def gabarits(self) -> list[v.Gabarit]:
+        return [v.Gabarit(g["id"], g["nom"], g["vcpu"], g["ramGo"], g["diskGo"]) for g in GABARITS]
+
+    def images(self) -> list[v.ImageOs]:
+        return [v.ImageOs(i["id"], i["nom"]) for i in IMAGES]
+
+    def creer(self, spec: v.SpecVm) -> v.VmAmont:
+        vm_id = f"srv-{nouvel_id()[:8]}"
+        ip = f"10.0.0.{len(self._vms) % 250 + 2}"
+        self._vms[vm_id] = {"statut": v.StatutVm.en_marche, "ip": ip, "gabarit": spec.gabarit}
+        return v.VmAmont(vm_id, v.StatutVm.en_marche, ip)
+
+    def statut(self, vm_id: str) -> v.StatutVm:
+        vm = self._vms.get(vm_id)
+        return vm["statut"] if vm else v.StatutVm.absente
+
+    def ip_privee(self, vm_id: str) -> str | None:
+        return self._vm(vm_id)["ip"]
+
+    def action(self, vm_id: str, action: v.Action) -> None:
+        cible = v.StatutVm.arretee if action == "arret" else v.StatutVm.en_marche
+        self._vm(vm_id)["statut"] = cible
+
+    def supprimer(self, vm_id: str) -> None:
+        self._vms.pop(vm_id, None)  # idempotent, comme Nova et Proxmox
+
+    def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
+        self._vm(vm_id)["gabarit"] = gabarit
+
+    def instantane(self, vm_id: str, nom: str) -> str:
+        self._vm(vm_id)
+        ref = f"snap-{nouvel_id()[:8]}"
+        self._instantanes[ref] = vm_id
+        return ref
+
+    def restaurer(self, vm_id: str, instantane_id: str) -> None:
+        if self._instantanes.get(instantane_id) != vm_id:
+            raise erreurs.introuvable("Instantané", instantane_id)
+
+    def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
+        self._instantanes.pop(instantane_id, None)
+
+    def console(self, vm_id: str) -> str:
+        self._vm(vm_id)
+        return f"https://console.synelia.cloud/novnc/{vm_id}"
+
+    def journaux(self, vm_id: str, lignes: int = 20) -> list[str]:
+        self._vm(vm_id)
+        return [f"[cloud-init] ligne {i} — démarrage nominal" for i in range(1, lignes + 1)]
+
+    def migrer(self, vm_id: str) -> str:
+        self._vm(vm_id)
+        return "hote-simule-2"

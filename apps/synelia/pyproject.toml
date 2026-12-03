@@ -9,6 +9,7 @@ dependencies = [
   "synelia-db",
   "synelia-catalogue",
   "synelia-openstack",
+  "synelia-fournisseurs",
   "fastapi>=0.115",
   "uvicorn[standard]>=0.32",
   "pydantic>=2.9",
@@ -52,3 +53,4 @@ synelia-contract = { workspace = true }
 synelia-db = { workspace = true }
 synelia-catalogue = { workspace = true }
 synelia-openstack = { workspace = true }
+synelia-fournisseurs = { workspace = true }

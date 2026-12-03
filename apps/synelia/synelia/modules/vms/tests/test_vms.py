@@ -1,5 +1,6 @@
 """Modules /vms : cycle de vie d'une machine virtuelle, services amont, instantanés, lot."""
 
+from synelia_fournisseurs.openstack import statut_nova
 from synelia_testing import corriger_amont, sur_lab_reel
 
 
@@ -8,11 +9,8 @@ def _affirmer_amont_reel():
     simulé — sinon le test validerait une coquille sans impact OpenStack."""
     if sur_lab_reel():
         from synelia.modules.vms import service as _svc
-        from synelia_openstack.compute import ComputeOpenStack
 
-        assert isinstance(_svc.amont(), ComputeOpenStack), (
-            "lab réel mais amont simulé : test en fumée"
-        )
+        assert _svc.pilote_vm().type == "openstack", "lab réel mais amont simulé : test en fumée"
 
 
 def _ids_serveurs_nova(nom: str) -> set | None:
@@ -281,8 +279,8 @@ async def test_migration_vm(client, monkeypatch):
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
+        "VmSimulee",
+        "VmOpenStack",
         "migrer",
         lambda self, serveur_id: appels.append(serveur_id) or "hote-b",
     )
@@ -410,19 +408,19 @@ async def test_instantanes_vm(client):
     assert r.json() == []
 
 
-def test_mapper_statut_nova():
-    from synelia.modules.vms.service import _mapper_statut_nova
+def test_mapper_statut():
+    from synelia.modules.vms.service import _mapper_statut
+    from synelia_fournisseurs import StatutVm
 
-    assert _mapper_statut_nova("absente") == "error"
-    assert _mapper_statut_nova("ERROR") == "error"
+    assert _mapper_statut(statut_nova("absente")) == "error"
+    assert _mapper_statut(statut_nova("DELETED")) == "error"
+    assert _mapper_statut(statut_nova("ERROR")) == "error"
     # Les transitions vivantes ne sont pas traduites : elles sont portées par les propres
-    # travaux de l'application (et l'amont simulé ne retient aucun état — traduire `ACTIVE`
-    # en `running` annulerait l'arrêt que `vm.power.stop` vient de poser).
-    assert _mapper_statut_nova("ACTIVE") is None
-    assert _mapper_statut_nova("SHUTOFF") is None
-    assert _mapper_statut_nova("BUILDING") is None
-    assert _mapper_statut_nova("PAUSED") is None
-    assert _mapper_statut_nova("SHELVED") is None
+    # travaux de l'application (traduire `en_marche` en `running` annulerait l'arrêt que
+    # `vm.power.stop` vient de poser).
+    for vivant in ("ACTIVE", "SHUTOFF", "BUILDING", "PAUSED", "SHELVED"):
+        assert _mapper_statut(statut_nova(vivant)) is None
+    assert _mapper_statut(StatutVm.en_cours) is None
 
 
 async def test_reconciliation_statut_vm_orpheline(client, monkeypatch):
@@ -442,23 +440,23 @@ async def test_reconciliation_statut_vm_orpheline(client, monkeypatch):
     assert r.status_code == 200 and r.json()["statut"] == "running"
 
     # Nova ne connaît plus le serveur : suppression réelle déclenchée à la lecture.
-    # `corriger_amont` patch SIMULÉ + RÉEL : sur lab, `amont()` renvoie
-    # `ComputeOpenStack`, un patch du seul `ComputeSimule` serait sans effet (faux-positif).
+    # `corriger_amont` patch SIMULÉ + RÉEL : sur lab, `pilote_vm()` renvoie
+    # `VmOpenStack`, un patch du seul `VmSimulee` serait sans effet (faux-positif).
     supprime = []
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "statut_serveur",
-        lambda self, serveur_id, identifiants=None: "absente",
+        "VmSimulee",
+        "VmOpenStack",
+        "statut",
+        lambda self, vm_id: statut_nova("absente"),
     )
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "supprimer_serveur",
+        "VmSimulee",
+        "VmOpenStack",
+        "supprimer",
         lambda self, serveur_id: supprime.append(serveur_id),
     )
     r = await client.get(f"/v1/vms/{vid}")
@@ -486,18 +484,18 @@ async def test_reconciliation_vm_orpheline_nova_deleted_pas_supprimee_attendu(cl
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "statut_serveur",
-        lambda self, serveur_id, identifiants=None: "DELETED",
+        "VmSimulee",
+        "VmOpenStack",
+        "statut",
+        lambda self, vm_id: statut_nova("DELETED"),
     )
     supprime = []
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "supprimer_serveur",
+        "VmSimulee",
+        "VmOpenStack",
+        "supprimer",
         lambda self, serveur_id: supprime.append(serveur_id),
     )
     r = await client.get(f"/v1/vms/{vid}")
@@ -523,17 +521,17 @@ async def test_reconciliation_vm_orpheline_nova_error_pas_supprimee(client, monk
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "statut_serveur",
-        lambda self, serveur_id, identifiants=None: "ERROR",
+        "VmSimulee",
+        "VmOpenStack",
+        "statut",
+        lambda self, vm_id: statut_nova("ERROR"),
     )
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "supprimer_serveur",
+        "VmSimulee",
+        "VmOpenStack",
+        "supprimer",
         _interdit,
     )
     r = await client.get(f"/v1/vms/{vid}")
@@ -560,17 +558,17 @@ async def test_reconciliation_vm_orpheline_zone_vps_protegee(client, monkeypatch
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "statut_serveur",
-        lambda self, serveur_id, identifiants=None: "absente",
+        "VmSimulee",
+        "VmOpenStack",
+        "statut",
+        lambda self, vm_id: statut_nova("absente"),
     )
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "supprimer_serveur",
+        "VmSimulee",
+        "VmOpenStack",
+        "supprimer",
         _interdit,
     )
     r = await client.get(f"/v1/vms/{vid}")
@@ -610,17 +608,17 @@ async def test_reconciliation_vm_orpheline_suppression_deja_en_vol(client, monke
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "statut_serveur",
-        lambda self, serveur_id, identifiants=None: "absente",
+        "VmSimulee",
+        "VmOpenStack",
+        "statut",
+        lambda self, vm_id: statut_nova("absente"),
     )
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "supprimer_serveur",
+        "VmSimulee",
+        "VmOpenStack",
+        "supprimer",
         _interdit,
     )
     r = await client.get(f"/v1/vms/{vid}")
@@ -640,10 +638,10 @@ async def test_reconciliation_statut_vm_shutoff_pas_un_orphelin(client, monkeypa
     corriger_amont(
         monkeypatch,
         vms_service,
-        "ComputeSimule",
-        "ComputeOpenStack",
-        "statut_serveur",
-        lambda self, serveur_id, identifiants=None: "SHUTOFF",
+        "VmSimulee",
+        "VmOpenStack",
+        "statut",
+        lambda self, vm_id: statut_nova("SHUTOFF"),
     )
     r = await client.get(f"/v1/vms/{vid}")
     assert r.status_code == 200 and r.json()["statut"] == "running"
@@ -663,12 +661,10 @@ async def test_reconciliation_vm_sans_serveur_id(client, monkeypatch):
     async def _secrets_vides(ctx, id_, **kw):
         return {}
 
-    def _interdit(self, serveur_id, identifiants=None):
+    def _interdit(self, vm_id):
         raise AssertionError("Nova ne doit pas être interrogé sans secret serveur_id")
 
     monkeypatch.setattr(vms_service.depot, "secrets", _secrets_vides)
-    corriger_amont(
-        monkeypatch, vms_service, "ComputeSimule", "ComputeOpenStack", "statut_serveur", _interdit
-    )
+    corriger_amont(monkeypatch, vms_service, "VmSimulee", "VmOpenStack", "statut", _interdit)
     r = await client.get(f"/v1/vms/{vid}")
     assert r.status_code == 200 and r.json()["statut"] == "running"

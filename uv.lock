@@ -14,6 +14,7 @@ members = [
     "synelia-cloud-backend",
     "synelia-contract",
     "synelia-db",
+    "synelia-fournisseurs",
     "synelia-kernel",
     "synelia-openstack",
     "synelia-testing",
@@ -3266,6 +3267,7 @@ dependencies = [
     { name = "synelia-catalogue" },
     { name = "synelia-contract" },
     { name = "synelia-db" },
+    { name = "synelia-fournisseurs" },
     { name = "synelia-kernel" },
     { name = "synelia-openstack" },
     { name = "typer" },
@@ -3310,6 +3312,7 @@ requires-dist = [
     { name = "synelia-catalogue", editable = "packages/catalogue" },
     { name = "synelia-contract", editable = "packages/contract" },
     { name = "synelia-db", editable = "packages/db" },
+    { name = "synelia-fournisseurs", editable = "packages/fournisseurs" },
     { name = "synelia-kernel", editable = "packages/kernel" },
     { name = "synelia-openstack", editable = "packages/openstack" },
     { name = "temporalio", marker = "extra == 'temporal'", specifier = ">=1.8" },
@@ -3339,6 +3342,7 @@ dependencies = [
     { name = "synelia-catalogue" },
     { name = "synelia-contract" },
     { name = "synelia-db" },
+    { name = "synelia-fournisseurs" },
     { name = "synelia-kernel" },
     { name = "synelia-openstack" },
     { name = "synelia-testing" },
@@ -3383,6 +3387,7 @@ requires-dist = [
     { name = "synelia-catalogue", editable = "packages/catalogue" },
     { name = "synelia-contract", editable = "packages/contract" },
     { name = "synelia-db", editable = "packages/db" },
+    { name = "synelia-fournisseurs", editable = "packages/fournisseurs" },
     { name = "synelia-kernel", editable = "packages/kernel" },
     { name = "synelia-openstack", editable = "packages/openstack" },
     { name = "synelia-testing", editable = "packages/testing" },
@@ -3436,6 +3441,23 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.30" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.36" },
     { name = "synelia-kernel", editable = "packages/kernel" },
+]
+
+[[package]]
+name = "synelia-fournisseurs"
+version = "0.1.0"
+source = { editable = "packages/fournisseurs" }
+dependencies = [
+    { name = "httpx" },
+    { name = "synelia-kernel" },
+    { name = "synelia-openstack" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.28" },
+    { name = "synelia-kernel", editable = "packages/kernel" },
+    { name = "synelia-openstack", editable = "packages/openstack" },
 ]
 
 [[package]]
