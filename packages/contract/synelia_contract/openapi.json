@@ -55570,6 +55570,18 @@
               "utilises",
               "total"
             ]
+          },
+          "ciblesDisponibles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "vm",
+                "k8s",
+                "vm_partagee"
+              ]
+            },
+            "description": "Cibles de calcul qu’un nouveau projet peut choisir (`ProjetCreation.cible`) : elles dépendent du socle de la zone applicative de la plateforme, pas de l’Espace du client. Absent : inconnu, tout est proposé et le `422` tranche."
           }
         },
         "required": [

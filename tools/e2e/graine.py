@@ -49,6 +49,8 @@ def main() -> None:
                     "jetonId": "e2e@pve!simule",
                     "jetonSecret": "simule",
                     "noeud": "pve1",
+                    # Sans pont public, un socle Proxmox n'offre ni IP publique ni VPN.
+                    "pontPublic": "vmbr1",
                 },
                 "affectation": {"mode": "toutes"},
             },

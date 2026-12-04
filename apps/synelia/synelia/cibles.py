@@ -107,6 +107,8 @@ async def cible_espace(ctx: Contexte, espace_id: str | None) -> Cible:
             # backend, le lab OpenStack du processus).
             imite = backend.type if backend else "openstack"
             eteintes |= capacites_du_type("simule") - capacites_du_type(imite)
+            if backend is not None:  # même règle que le vrai socle : pas de pont, pas d'IP
+                eteintes |= _sans_pont_public(backend, await _secrets_backend(ctx, backend))
         return Cible(c.type, c.config, c.identifiants, eteintes)
     if backend.type == "proxmox":
         sec = await depot_backend.secrets(ctx, backend.id)
@@ -135,15 +137,17 @@ def capacites_effectives(b: m.Backend) -> list[str]:
 
 async def capacites_du_socle(ctx: Contexte, b: m.Backend) -> list[str]:
     """Ce que le socle offre vraiment : son type, moins ce que le super admin a éteint, moins
-    ce que sa connexion ne permet pas (pas de pont public). Les socles imités pour les e2e
-    n'ont pas de connexion : ils montrent tout leur type."""
-    if ctx.reglages.simuler_socles:
-        return capacites_effectives(b)
+    ce que sa connexion ne permet pas (pas de pont public), socles imités compris."""
+    return sorted(
+        set(capacites_effectives(b)) - _sans_pont_public(b, await _secrets_backend(ctx, b))
+    )
+
+
+async def _secrets_backend(ctx: Contexte, b: m.Backend) -> dict[str, str]:
     try:
-        sec = await depot_backend.secrets(ctx, b.id)
+        return await depot_backend.secrets(ctx, b.id)
     except erreurs.AppError:
-        sec = {}
-    return sorted(set(capacites_effectives(b)) - _sans_pont_public(b, sec))
+        return {}
 
 
 async def presenter_backend(ctx: Contexte, b: m.Backend) -> m.Backend:

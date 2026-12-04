@@ -4338,6 +4338,12 @@ class ZoneApplicative(BaseModel):
     ]
     certificat: Certificat3
     quotaDomaines: QuotaDomaines
+    ciblesDisponibles: Annotated[
+        list[Literal["vm", "k8s", "vm_partagee"]] | None,
+        Field(
+            description="Cibles de calcul qu’un nouveau projet peut choisir (`ProjetCreation.cible`) : elles dépendent du socle de la zone applicative de la plateforme, pas de l’Espace du client. Absent : inconnu, tout est proposé et le `422` tranche."
+        ),
+    ] = None
 
 
 class ZoneDns(BaseModel):

@@ -930,6 +930,11 @@ async def obtenir_zone_applicative(ctx: Contexte = Depends(exige(None))) -> Any:
             expire=maintenant() + timedelta(days=90),
         ),
         quotaDomaines=m.QuotaDomaines(utilises=len(domaines), total=20),
+        ciblesDisponibles=[
+            "k8s",
+            "vm",
+            *(["vm_partagee"] if await hote_pve.partage_disponible(ctx) else []),
+        ],
     )
 
 

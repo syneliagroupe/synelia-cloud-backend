@@ -317,6 +317,7 @@ async def test_zone_applicative(client_org):
     assert corps["zone"] == "apps.synelia.cloud" and corps["wildcard"] == "*.apps.synelia.cloud"
     assert corps["ingress"] and corps["certificat"]["emetteur"]
     assert "total" in corps["quotaDomaines"]
+    assert corps["ciblesDisponibles"] == ["k8s", "vm", "vm_partagee"]  # simulé : tout
 
 
 async def _projet_vm(client_org, espace_id, nom="Site VM"):

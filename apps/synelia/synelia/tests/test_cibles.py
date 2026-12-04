@@ -187,11 +187,11 @@ async def test_simuler_socles_imite_proxmox(client):
         assert "taille_libre" in pilote(c, PiloteVm).capacites
         r = pilote(c, PiloteReseau).capacites
         assert "lb" in r and "lb.algo_avance" not in r and "ip_a_chaud" not in r  # Traefik
-        assert "ip_dediee" in r
+        assert "ip_dediee" not in r  # imité, mais sans pont public : même règle que le vrai
         from synelia_fournisseurs import PiloteEspace, PiloteKubernetes
 
         assert "k8s" in pilote(c, PiloteKubernetes).capacites  # k3s sur VM clonées
-        assert "vpn" in pilote(c, PiloteEspace).capacites
+        assert "vpn" not in pilote(c, PiloteEspace).capacites  # pas de pont public
         # Sans placement : le simulé imite OpenStack, donc pas de taille libre.
         assert (
             "taille_libre"
