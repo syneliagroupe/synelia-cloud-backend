@@ -11,6 +11,7 @@ for p in (
     "packages/db",
     "packages/catalogue",
     "packages/openstack",
+    "packages/fournisseurs",
     "packages/testing",
 ):
     sys.path.insert(0, str(RACINE / p))

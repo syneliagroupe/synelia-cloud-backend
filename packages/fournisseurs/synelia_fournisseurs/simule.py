@@ -28,12 +28,19 @@ class VmSimulee:
 
     def __init__(self) -> None:
         self._vms: dict[str, dict] = {}
+        self._supprimees: set[str] = set()
         self._instantanes: dict[str, str] = {}  # instantané -> vm
 
     def _vm(self, vm_id: str) -> dict:
-        if vm_id not in self._vms:
+        # Une VM inconnue de ce processus a été créée par un autre (graine sur un port privé,
+        # autre instance serverless de la démo publique) : on l'adopte plutôt que de la
+        # déclarer absente, ce que la réconciliation traduirait en suppression. Seule une VM
+        # supprimée ici est absente.
+        if vm_id in self._supprimees:
             raise erreurs.introuvable("Machine virtuelle", vm_id)
-        return self._vms[vm_id]
+        return self._vms.setdefault(
+            vm_id, {"statut": v.StatutVm.en_marche, "ip": "10.0.0.250", "gabarit": None}
+        )
 
     def gabarits(self) -> list[v.Gabarit]:
         return [v.Gabarit(g["id"], g["nom"], g["vcpu"], g["ramGo"], g["diskGo"]) for g in GABARITS]
@@ -42,14 +49,15 @@ class VmSimulee:
         return [v.ImageOs(i["id"], i["nom"]) for i in IMAGES]
 
     def creer(self, spec: v.SpecVm) -> v.VmAmont:
-        vm_id = f"srv-{nouvel_id()[:8]}"
+        vm_id = f"srv-{nouvel_id()[-12:]}"  # la tête d'un UUIDv7 est l'horloge : collisions
         ip = f"10.0.0.{len(self._vms) % 250 + 2}"
         self._vms[vm_id] = {"statut": v.StatutVm.en_marche, "ip": ip, "gabarit": spec.gabarit}
         return v.VmAmont(vm_id, v.StatutVm.en_marche, ip)
 
     def statut(self, vm_id: str) -> v.StatutVm:
-        vm = self._vms.get(vm_id)
-        return vm["statut"] if vm else v.StatutVm.absente
+        if vm_id in self._supprimees:
+            return v.StatutVm.absente
+        return self._vm(vm_id)["statut"]
 
     def ip_privee(self, vm_id: str) -> str | None:
         return self._vm(vm_id)["ip"]
@@ -60,6 +68,7 @@ class VmSimulee:
 
     def supprimer(self, vm_id: str) -> None:
         self._vms.pop(vm_id, None)  # idempotent, comme Nova et Proxmox
+        self._supprimees.add(vm_id)
 
     def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
         self._vm(vm_id)["gabarit"] = gabarit

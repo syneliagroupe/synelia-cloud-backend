@@ -30,3 +30,39 @@ async def peupler(session: AsyncSession, org: Organisation, admin: Utilisateur) 
             await f(session, org, admin)
         except Exception as exc:  # noqa: BLE001
             log.warning("demo.peupleur_echoue", peupleur=f.__module__, erreur=str(exc))
+
+
+# Deux clients de démonstration, un par socle : la graine (`tools/e2e/graine.py`) ouvre le
+# socle OpenStack au premier et le socle Proxmox au second, puis crée l'Espace de chacun.
+CLIENTS_DEMO = (
+    ("Kanga Distribution", "Commerce", "kanga@demo.synelia.cloud", "Awa Koné"),
+    ("Clinique Lagune", "Santé", "lagune@demo.synelia.cloud", "Yao N'Guessan"),
+)
+MOT_DE_PASSE_CLIENTS_DEMO = "Demo!2026"
+
+
+@peupleur
+async def clients_de_demo(session: AsyncSession, _org: Organisation, _admin: Utilisateur) -> None:
+    from synelia_db.modeles import Membership
+
+    from synelia.securite import hacher_mot_de_passe
+
+    for nom, secteur, email, personne in CLIENTS_DEMO:
+        org = Organisation(nom=nom, pays="CI", secteur=secteur, statut="active", tenant_plan="pro")
+        session.add(org)
+        await session.flush()
+        u = Utilisateur(
+            email=email,
+            nom=personne,
+            mot_de_passe_hash=hacher_mot_de_passe(MOT_DE_PASSE_CLIENTS_DEMO),
+            idp_source="local",
+            statut="actif",
+            fonction="Responsable informatique",
+            org_active_id=org.id,
+        )
+        session.add(u)
+        await session.flush()
+        session.add(
+            Membership(utilisateur_id=u.id, org_id=org.id, role="org_admin", scope_type="org")
+        )
+    await session.flush()
