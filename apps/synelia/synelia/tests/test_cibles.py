@@ -192,6 +192,16 @@ async def test_simuler_socles_imite_proxmox(client):
 
         assert "k8s" in pilote(c, PiloteKubernetes).capacites  # k3s sur VM clonées
         assert "vpn" not in pilote(c, PiloteEspace).capacites  # pas de pont public
+        # Pas de volume détaché sur Proxmox : il naît attaché à une VM.
+        import pytest
+        from synelia_kernel import erreurs
+
+        from synelia.modules.stockage.service import exiger_attache_si_besoin
+
+        with pytest.raises(erreurs.AppError) as e:
+            await exiger_attache_si_besoin(ctx, "espace-vide", None)
+        assert e.value.statut == 422
+        await exiger_attache_si_besoin(ctx, "espace-vide", "vm-1")
         # Sans placement : le simulé imite OpenStack, donc pas de taille libre.
         assert (
             "taille_libre"

@@ -24,6 +24,35 @@ def amont_cinder() -> BlockStorageSimule:
     return fournisseur(BlockStorageSimule, BlockStorageOpenStack)
 
 
+async def bloc(ctx: Contexte, espace_id: str):
+    """Le pilote de volumes du socle de l'Espace (Proxmox : disques de VM), sinon Cinder."""
+    from synelia_fournisseurs import PiloteVolume, pilote
+    from synelia_fournisseurs.registre import PILOTES
+
+    from synelia.cibles import cible_espace
+
+    cible = await cible_espace(ctx, espace_id)
+    if (cible.type, PiloteVolume) in PILOTES:
+        return pilote(cible, PiloteVolume).synchrone
+    return amont_cinder()
+
+
+async def exiger_attache_si_besoin(ctx: Contexte, espace_id: str, vm_id: str | None) -> None:
+    """Sans la capacité `volume_detache` (Proxmox), un volume naît attaché à une VM."""
+    from synelia_fournisseurs.registre import capacites_du_type
+
+    from synelia.cibles import cible_espace
+
+    cible = await cible_espace(ctx, espace_id)
+    if not vm_id and "volume_detache" not in capacites_du_type(cible.type) - cible.desactivees:
+        from synelia_kernel import erreurs
+
+        raise erreurs.non_porte(
+            "Sur ce socle, un volume se crée attaché à une machine : choisissez-la.",
+            "volume_detache",
+        )
+
+
 def amont_objet() -> MinioSimule:
     return choisir_minio()
 
@@ -80,7 +109,7 @@ class ExecuteurVolumeCreate(Executeur):
             vol = await depot_volume.obtenir(ctx, travail.cible_id or "")
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
             v = await asyncio.to_thread(
-                amont_cinder().creer_volume,
+                (await bloc(ctx, vol.espaceId)).creer_volume,
                 nom=vol.nom,
                 taille_go=vol.tailleGo,
                 classe=vol.classe,
@@ -104,14 +133,18 @@ class ExecuteurVolumeCreate(Executeur):
                 from synelia.modules.vms.service import serveur_id
 
                 sid = await serveur_id(ctx, str(vm_id))
-                await asyncio.to_thread(
-                    amont_cinder().attacher,
+                pilote_bloc = await bloc(ctx, vol.espaceId)
+                nouvel = await asyncio.to_thread(
+                    pilote_bloc.attacher,
                     v["id"],
                     sid,
                     travail.entree.get("montage"),
                     identifiants=secrets_espace,
                 )
-                statut = await _attendre_in_use(v["id"], secrets_espace)
+                if nouvel:  # Proxmox : le disque naît ici
+                    v["id"] = nouvel
+                    await depot_volume.definir_secrets(ctx, vol.id, {"volume_id": nouvel})
+                statut = await _attendre_in_use(v["id"], secrets_espace, pilote_bloc)
                 message += f" et attaché au serveur {sid}"
                 if statut != "in-use":
                     message += (
@@ -130,7 +163,9 @@ class ExecuteurVolumeCreate(Executeur):
         vid = secrets.get("volume_id")
         if vid:
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
-            await asyncio.to_thread(amont_cinder().supprimer, vid, identifiants=secrets_espace)
+            await asyncio.to_thread(
+                (await bloc(ctx, vol.espaceId)).supprimer, vid, identifiants=secrets_espace
+            )
         # `remplacer` (pas `definir_statut`) : si l'attachement demandé à la création a
         # échoué, le volume est supprimé côté Cinder ci-dessus mais `attachedTo`/`montage`
         # posés par le routeur avant l'exécution du travail doivent être effacés aussi —
@@ -160,7 +195,7 @@ _DELAI_ATTACH_MAX_S = 180.0
 _DELAI_ATTACH_SONDE_S = 2.0
 
 
-async def _attendre_in_use(vid: str, secrets_espace: dict) -> str:
+async def _attendre_in_use(vid: str, secrets_espace: dict, pilote_bloc=None) -> str:
     """Sonde le statut Cinder jusqu'à `in-use` (ou expiration du délai). Ne lève
     jamais : en cas d'amont illisible on renvoie le dernier statut vu (ou
     `inconnu`), l'appelant le mentionne dans son message plutôt que de faire
@@ -170,7 +205,7 @@ async def _attendre_in_use(vid: str, secrets_espace: dict) -> str:
     while delai < _DELAI_ATTACH_MAX_S:
         try:
             statut = await asyncio.to_thread(
-                amont_cinder().statut_volume, vid, identifiants=secrets_espace
+                (pilote_bloc or amont_cinder()).statut_volume, vid, identifiants=secrets_espace
             )
         except Exception as exc:  # noqa: BLE001 — lecture best effort, on ressonde
             logger.debug("sondage Cinder %s impossible : %s", vid, exc)
@@ -194,14 +229,18 @@ class ExecuteurVolumeAttach(Executeur):
             # `attacher` (openstacksdk synchrone/bloquant) + sondage Cinder : déchargés via
             # `asyncio.to_thread` pour ne pas geler la boucle asyncio — même garde que
             # `vms.service` (cf. `ExecuteurVmResize`, qui gelait l'API entière sans ça).
-            await asyncio.to_thread(
-                amont_cinder().attacher,
+            pilote_bloc = await bloc(ctx, vol.espaceId)
+            nouvel = await asyncio.to_thread(
+                pilote_bloc.attacher,
                 vid,
                 sid,
                 travail.contexte.get("montage"),
                 identifiants=secrets_espace,
             )
-            statut = await _attendre_in_use(vid, secrets_espace)
+            if nouvel and nouvel != vid:
+                vid = nouvel
+                await depot_volume.definir_secrets(ctx, vol.id, {"volume_id": nouvel})
+            statut = await _attendre_in_use(vid, secrets_espace, pilote_bloc)
             if statut == "in-use":
                 return f"Volume {vid} attaché au serveur {sid}"
             # Nova a accepté l'attachement mais Cinder n'a pas convergé à temps : on ne
@@ -240,7 +279,9 @@ class ExecuteurVolumeDetach(Executeur):
 
             sid = await serveur_id(ctx, str(travail.contexte.get("vm_id") or ""))
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
-            await asyncio.to_thread(amont_cinder().detacher, vid, sid, identifiants=secrets_espace)
+            await asyncio.to_thread(
+                (await bloc(ctx, vol.espaceId)).detacher, vid, sid, identifiants=secrets_espace
+            )
             return f"Volume {vid} détaché du serveur {sid}"
         return None
 
@@ -262,7 +303,7 @@ class ExecuteurVolumeExtend(Executeur):
             taille_go = travail.contexte.get("taille_go")
             secrets_espace = await identifiants_espace(ctx, vol.espaceId)
             await asyncio.to_thread(
-                amont_cinder().etendre, vid, taille_go, identifiants=secrets_espace
+                (await bloc(ctx, vol.espaceId)).etendre, vid, taille_go, identifiants=secrets_espace
             )
             return f"Volume {vid} étendu à {taille_go} Go"
         return None

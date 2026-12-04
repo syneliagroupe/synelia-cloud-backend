@@ -8,6 +8,7 @@ seulement (`tests/` des modules, `sur_lab_reel()`).
 from __future__ import annotations
 
 import itertools
+import re
 from urllib.parse import parse_qs, unquote
 
 import httpx
@@ -134,6 +135,23 @@ class FauxPve:
             return ok()
         if reste[:2] == ["firewall", "rules"]:
             vm.setdefault("regles", []).insert(0, corps)
+        if reste == ["config"] and req.method == "GET":
+            return ok(vm.get("config", {}))
+        if (reste == ["config"] and any(k.startswith(("scsi", "unused")) for k in corps)) or (
+            reste == ["config"] and str(corps.get("delete", "")).startswith(("scsi", "unused"))
+        ):
+            conf = vm.setdefault("config", {})
+            if (d := corps.pop("delete", None)) and d.startswith("scsi"):  # → disque inutilisé
+                n = sum(k.startswith("unused") for k in conf)
+                conf[f"unused{n}"] = conf.pop(d).split(",")[0]
+            elif d:
+                conf.pop(d)
+            for k, val in corps.items():  # `stockage:Go` alloue un disque neuf
+                if re.fullmatch(r"[\w-]+:\d+", val):
+                    n = sum("disk" in str(x) for x in conf.values())
+                    val = f"{val.split(':')[0]}:vm-{vmid}-disk-{n + 1},size={val.split(':')[1]}G"
+                conf[k] = val
+            return ok()
         if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
             vm.setdefault("config", {}).update(corps)
             return tache() if reste == ["resize"] else ok()
@@ -471,3 +489,32 @@ def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
     assert vm["regles"][-1]["source"] == "10.0.0.9" and vm["regles"][-1]["dport"] == "80"
     hote.supprimer(h["hote_id"])
     assert int(h["hote_id"].split("/")[1]) not in faux.vms
+
+
+def test_proxmox_volume_est_un_disque_de_vm() -> None:
+    from synelia_fournisseurs.proxmox import VolumeProxmox
+    from synelia_fournisseurs.vm import PiloteVolume
+
+    vms, faux = _proxmox()
+    vm = vms.creer(v.SpecVm("web", "9000", GABARIT)).id
+    autre = vms.creer(v.SpecVm("db", "9000", GABARIT)).id
+    vol = VolumeProxmox(vms.cfg, vms._http)
+    assert isinstance(vol, PiloteVolume)
+
+    neuf = vol.creer_volume(nom="data", taille_go=20)["id"]
+    assert vol.statut_volume(neuf) == "available"
+    volid = vol.attacher(neuf, vm)  # le disque naît à l'attachement
+    conf = faux.vms[int(vm.split("/")[1])]["config"]
+    assert volid.startswith("local-lvm:vm-") and conf["scsi1"].startswith(volid)
+    assert vol.statut_volume(volid) == "in-use"
+
+    vol.etendre(volid, 30)
+    vol.detacher(volid, vm)
+    assert vol.statut_volume(volid) == "available" and "scsi1" not in conf
+    with pytest.raises(erreurs.AppError) as e:
+        vol.attacher(volid, autre)  # pas de déplacement vers une autre VM
+    assert e.value.statut == 422
+    assert vol.attacher(volid, vm) == volid and vol.statut_volume(volid) == "in-use"
+    vol.detacher(volid, vm)
+    vol.supprimer(volid)
+    assert not any(str(x).startswith(volid) for x in conf.values())

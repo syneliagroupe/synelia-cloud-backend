@@ -54,6 +54,7 @@ async def creer_volume(
     corps: m.VolumeCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot_volume.exiger_nom_libre(ctx, corps.nom)
+    await service.exiger_attache_si_besoin(ctx, corps.espaceId, corps.attacherA)
     vol = m.Volume(
         id=nouvel_id(),
         espaceId=corps.espaceId,
@@ -132,7 +133,8 @@ async def supprimer_volume(
         # direct). On ne touche l'amont que si un vrai identifiant Cinder a été résolu — même
         # garde que `vms.service.ExecuteurVmDelete`.
         secrets_espace = await service.identifiants_espace(ctx, vol.espaceId)
-        await asyncio.to_thread(service.amont_cinder().supprimer, vid, identifiants=secrets_espace)
+        pilote_bloc = await service.bloc(ctx, vol.espaceId)
+        await asyncio.to_thread(pilote_bloc.supprimer, vid, identifiants=secrets_espace)
     await depot_volume.supprimer(ctx, volumeId, logique=True)
     return Response(status_code=204)
 

@@ -885,6 +885,91 @@ systemctl restart traefik
 """
 
 
+_DISQUES = tuple(f"scsi{i}" for i in range(1, 31))  # scsi0 : disque système
+
+
+class VolumeProxmox(_Pve):
+    """Volume en bloc = disque d'une VM. Proxmox n'a pas de volume sans propriétaire : il naît
+    à l'attachement (`attente:<Go>` jusque-là), et détaché il reste disque inutilisé de la
+    même VM (`unusedN`), rattachable à elle seule. Même interface que Cinder (`identifiants`
+    ignorés) ; l'identifiant est le volid Proxmox (`stockage:vm-101-disk-1`).
+
+    ponytail: pas de déplacement vers une autre VM (`move_disk target-vmid`) ni d'instantané
+    de volume seul ; la sauvegarde de la VM les couvre."""
+
+    def creer_volume(self, **kw: Any) -> dict[str, Any]:
+        return {"id": f"attente:{kw.get('taille_go', 10)}", "statut": "available"}
+
+    def _proprietaire(self, volid: str) -> str:
+        m_ = re.search(r":(?:[^/]*/)?vm-(\d+)-disk-", volid)
+        if not m_:
+            raise erreurs.introuvable("Volume", volid)
+        return f"{self.cfg.noeud}/{m_.group(1)}"
+
+    def _emplacement(self, vm_id: str, volid: str) -> str | None:
+        conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
+        return next((k for k, val in conf.items() if str(val).split(",")[0] == volid), None)
+
+    def attacher(
+        self, volume_id: str, vm_id: str, montage: str | None = None, identifiants: Any = None
+    ) -> str:
+        """Rend le volid : il n'existe qu'à partir d'ici pour un volume neuf."""
+        conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
+        libre = next((d for d in _DISQUES if d not in conf), None)
+        if libre is None:
+            raise erreurs.conflit("Plus d'emplacement disque libre sur cette VM.", "disques_pleins")
+        if volume_id.startswith("attente:"):
+            valeur = f"{self.cfg.stockage}:{volume_id.partition(':')[2]}"
+        else:
+            if self._proprietaire(volume_id) != vm_id:
+                raise erreurs.non_porte(
+                    "Sur ce socle, un volume ne se rattache qu'à la VM qui l'a créé.",
+                    "volume_detache",
+                )
+            if ancien := self._emplacement(vm_id, volume_id):
+                self._api("PUT", self._qemu(vm_id) + "/config", delete=ancien)
+            valeur = volume_id
+        self._api("PUT", self._qemu(vm_id) + "/config", **{libre: valeur})
+        apres = self._api("GET", self._qemu(vm_id) + "/config") or {}
+        return str(apres.get(libre, valeur)).split(",")[0]
+
+    def detacher(self, volume_id: str, vm_id: str, identifiants: Any = None) -> None:
+        if emplacement := self._emplacement(vm_id, volume_id):
+            # Un disque retiré de `scsiN` devient `unusedN` : les données restent.
+            self._api("PUT", self._qemu(vm_id) + "/config", delete=emplacement)
+
+    def statut_volume(self, volume_id: str, identifiants: Any = None) -> str:
+        if volume_id.startswith("attente:"):
+            return "available"
+        e = self._emplacement(self._proprietaire(volume_id), volume_id)
+        return "in-use" if e and not e.startswith("unused") else "available"
+
+    def etendre(self, volume_id: str, taille_go: int, identifiants: Any = None) -> None:
+        vm_id = self._proprietaire(volume_id)
+        e = self._emplacement(vm_id, volume_id)
+        if not e or e.startswith("unused"):
+            raise erreurs.conflit("Attachez le volume pour l'étendre.", "volume_detache")
+        self._api("PUT", self._qemu(vm_id) + "/resize", disk=e, size=f"{taille_go}G")
+
+    def supprimer(self, volume_id: str, identifiants: Any = None) -> None:
+        if volume_id.startswith("attente:"):
+            return
+        vm_id = self._proprietaire(volume_id)
+        try:
+            e = self._emplacement(vm_id, volume_id)
+        except erreurs.AppError as exc:
+            if exc.statut == 404:
+                return  # la VM et ses disques sont déjà partis
+            raise
+        if e:  # retirer `unusedN` de la configuration libère le disque
+            self._api("PUT", self._qemu(vm_id) + "/config", delete=e)
+
+    def creer_snapshot(self, *a: Any, **kw: Any) -> dict[str, Any]:
+        raise erreurs.non_porte(
+            "Pas d'instantané d'un volume seul sur ce socle : sauvegardez la VM.", "volume_detache"
+        )
+
+
 class HoteProxmox(_Pve):
     """VM clonée du gabarit Linux que le portail pilote par l'agent invité : l'hôte Docker
     d'un projet PaaS. Le pare-feu de la VM refuse tout en entrée sauf ce qu'on y ouvre."""

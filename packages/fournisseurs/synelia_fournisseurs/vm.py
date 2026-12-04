@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 
 class StatutVm(StrEnum):
@@ -109,3 +109,19 @@ class PiloteHote(Protocol):
     def executer(self, hote_id: str, script: str) -> str: ...  # sortie ; échec = AppError
     def ouvrir(self, hote_id: str, source: str, port: int) -> None: ...
     def supprimer(self, hote_id: str) -> None: ...  # idempotent
+
+
+@runtime_checkable
+class PiloteVolume(Protocol):
+    """Volumes en bloc, à l'interface de Cinder (`synelia_openstack.block_storage`), que les
+    socles OpenStack et simulé gardent tel quel. `attacher` peut rendre le nouvel identifiant
+    du volume (Proxmox : le disque naît à l'attachement)."""
+
+    def creer_volume(self, **kw: Any) -> dict[str, Any]: ...
+    def attacher(
+        self, volume_id: str, vm_id: str, montage: str | None = None, identifiants: Any = None
+    ) -> str | None: ...
+    def detacher(self, volume_id: str, vm_id: str, identifiants: Any = None) -> None: ...
+    def statut_volume(self, volume_id: str, identifiants: Any = None) -> str: ...
+    def etendre(self, volume_id: str, taille_go: int, identifiants: Any = None) -> None: ...
+    def supprimer(self, volume_id: str, identifiants: Any = None) -> None: ...

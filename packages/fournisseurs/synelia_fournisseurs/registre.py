@@ -95,6 +95,12 @@ def _lb_proxmox(c: Cible) -> PiloteLb:
     return LbProxmox(c.config)
 
 
+def _volume_proxmox(c: Cible) -> v.PiloteVolume:
+    from synelia_fournisseurs.proxmox import VolumeProxmox
+
+    return VolumeProxmox(c.config)
+
+
 def _hote_proxmox(c: Cible) -> v.PiloteHote:
     from synelia_fournisseurs.proxmox import HoteProxmox
 
@@ -119,6 +125,7 @@ PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     ("proxmox", PiloteVpn): _vpn_proxmox,
     ("proxmox", PiloteLb): _lb_proxmox,
     ("proxmox", v.PiloteHote): _hote_proxmox,
+    ("proxmox", v.PiloteVolume): _volume_proxmox,
 }
 
 
