@@ -105,14 +105,14 @@ async def test_socle_declare_affecte_et_plages(client_org):
     assert r.status_code == 200, r.text
 
     r = await c.post(f"/v1/admin/backends/{b['id']}/plages-ip", json={"cidr": "196.201.10.0/28"})
-    assert r.status_code == 201 and r.json()["total"] == 16, r.text
+    assert r.status_code == 201 and r.json()["total"] == 13, r.text
     plage = r.json()["id"]
     r = await c.post(f"/v1/admin/backends/{b['id']}/plages-ip", json={"cidr": "196.201.10.8/29"})
     assert r.status_code == 409
 
     socles = {s["id"]: s for s in (await c.get("/v1/catalogue/socles", qui="org")).json()}
     s = socles[b["id"]]
-    assert s["ipPubliquesLibres"] == 16 and "vm.instantane" not in s["capacites"]
+    assert s["ipPubliquesLibres"] == 13 and "vm.instantane" not in s["capacites"]
 
     # Un Espace créé sur ce socle porte son type et son isolation.
     r = await c.post(

@@ -323,7 +323,7 @@ async def ajouter_plage_ip(
         id=nouvel_id(),
         backendId=backendId,
         cidr=str(reseau),
-        total=reseau.num_addresses,
+        total=max(0, reseau.num_addresses - 3),  # moins réseau, diffusion, passerelle,
         attribuees=0,
     )
     await cibles.depot_plage_ip.creer(ctx, plage, parent_id=backendId)
