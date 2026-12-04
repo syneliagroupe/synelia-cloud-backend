@@ -21,7 +21,10 @@ from synelia_fournisseurs.reseau import IP_A_CHAUD, IP_DEDIEE, LB, RegleFlux
 class VmSimulee:
     type = "simule"
     est_reel = False
-    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.MIGRER, v.CONSOLE, v.JOURNAUX})
+    # Le simulé sait tout ; `cible_espace` retire ce que le type du backend imité ne porte pas.
+    capacites = frozenset(
+        {v.INSTANTANE, v.REDIMENSIONNER, v.MIGRER, v.CONSOLE, v.JOURNAUX, v.TAILLE_LIBRE}
+    )
 
     def __init__(self) -> None:
         self._vms: dict[str, dict] = {}

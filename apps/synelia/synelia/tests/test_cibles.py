@@ -161,3 +161,34 @@ def test_taille_libre_et_ip_a_chaud():
     assert "ip_a_chaud" in os_ and "ip_a_chaud" in capacites_du_type("simule")
     assert "ip_a_chaud" not in px  # l'IP publique Proxmox redémarre la VM
     assert _gabarit_pour_specs(3, 5, 37, {}, libre=True) is None
+
+
+async def test_simuler_socles_imite_proxmox(client):
+    """e2e : `SYNELIA_SIMULER_SOCLES` fait tourner un Espace Proxmox sur les pilotes simulés,
+    avec les capacités de Proxmox — pas de LB, IP qui redémarre, taille libre."""
+    from synelia_fournisseurs import PiloteReseau, PiloteVm, pilote
+
+    b0 = (await client.get("/v1/admin/backends")).json()["donnees"][0]
+    async with fabrique()() as s:
+        ctx = _ctx(s)
+        await depot_backend.creer(
+            ctx,
+            m.Backend.model_validate({**b0, "id": "b-pve", "code": "pve-e2e", "type": "proxmox"}),
+        )
+        await s.commit()
+    pl = {"id": "x", "espaceId": "espace-vide", "backendId": "b-pve", "percent": 100}
+    assert (await client.put("/v1/admin/placements", json={"placements": [pl]})).status_code == 200
+
+    async with fabrique()() as s:
+        ctx = _ctx(s)
+        ctx.reglages = ctx.reglages.model_copy(update={"simuler_socles": True})
+        c = await cible_espace(ctx, "espace-vide")
+        assert c.type == "simule"
+        assert "taille_libre" in pilote(c, PiloteVm).capacites
+        r = pilote(c, PiloteReseau).capacites
+        assert "lb" not in r and "ip_a_chaud" not in r and "ip_dediee" in r
+        # Sans placement : le simulé imite OpenStack, donc pas de taille libre.
+        assert (
+            "taille_libre"
+            not in pilote(await cible_espace(ctx, "espace-non-place"), PiloteVm).capacites
+        )

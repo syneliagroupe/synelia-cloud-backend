@@ -49,6 +49,9 @@ class Reglages(BaseSettings):
     temporal_espace: str = "default"
     valkey_url: str | None = None
     fournisseur: Literal["simule", "openstack"] = "simule"
+    # e2e : tout backend déclaré (Proxmox compris) tourne sur les pilotes simulés, avec les
+    # capacités de son vrai type. Sans effet hors du mode simulé.
+    simuler_socles: bool = False
     os_cloud: str | None = None
     os_auth_url: str | None = None
     os_application_credential_id: str | None = None

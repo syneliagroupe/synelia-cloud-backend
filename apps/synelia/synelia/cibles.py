@@ -97,8 +97,14 @@ async def cible_espace(ctx: Contexte, espace_id: str | None) -> Cible:
     if backend is None and ctx is not None:
         backend = await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
     eteintes = frozenset(backend.capacitesDesactivees or ()) if backend else frozenset()
-    if backend is None or backend.type == "openstack":
+    simuler = ctx is not None and ctx.reglages.simuler_socles
+    if backend is None or backend.type == "openstack" or simuler:
         c = cible_par_defaut(secrets_espace)
+        if c.type == "simule":
+            # Le simulé sait tout : il n'expose que ce que porte le type qu'il imite (sans
+            # backend, le lab OpenStack du processus).
+            imite = backend.type if backend else "openstack"
+            eteintes |= capacites_du_type("simule") - capacites_du_type(imite)
         return Cible(c.type, c.config, c.identifiants, eteintes)
     if backend.type == "proxmox":
         sec = await depot_backend.secrets(ctx, backend.id)
