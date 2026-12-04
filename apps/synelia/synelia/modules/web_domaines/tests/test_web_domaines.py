@@ -1,5 +1,7 @@
 """Web Cloud — domaines : commande, disponibilité, transfert, code-auth, renouvellement, agrégat."""
 
+import pytest
+
 TITULAIRE = {
     "nom": "Synelia",
     "email": "admin@synelia.cloud",
@@ -9,6 +11,17 @@ TITULAIRE = {
     "codePostal": "01",
     "pays": "CI",
 }
+
+
+# L'entrée dev01 est un réglage de déploiement (`.env` du lab), pas un défaut : posée ici.
+ENTREE_A, ENTREE_CNAME = "198.244.179.212", "dev01.ovh.smile.ci"
+
+
+@pytest.fixture(autouse=True)
+def _entree_dev01(monkeypatch):
+    # Avant `client_org`, qui relit les réglages de l'environnement.
+    monkeypatch.setenv("SYNELIA_DOMAINE_DNS_ENTREE_A", ENTREE_A)
+    monkeypatch.setenv("SYNELIA_DOMAINE_DNS_ENTREE_WILDCARD_CNAME", ENTREE_CNAME)
 
 
 async def test_parametres_entree_web(client_org):

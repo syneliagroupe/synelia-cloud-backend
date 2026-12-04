@@ -173,7 +173,7 @@ async def test_volume_create_avec_attacherA_attache_reellement(client_org, monke
     }
     r = await client_org.post("/v1/volumes", json=corps)
     assert r.status_code == 202, r.text
-    assert r.json()["statut"] == "done"
+    assert r.json().get("statut") == "done", r.text
 
     assert len(appels) == 1, "l'amont Cinder/Nova n'a jamais été appelé pour attacher le volume"
     vid, _sid, montage = appels[0]
