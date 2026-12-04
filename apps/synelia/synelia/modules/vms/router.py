@@ -6,8 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
-from synelia_db.modeles import Utilisateur
-from synelia_fournisseurs import ImageOs
+from synelia_fournisseurs import ImageOs, traduire
 from synelia_fournisseurs.vm import CONSOLE, JOURNAUX
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
@@ -15,7 +14,6 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
-from synelia.modules.compte import cles_ssh
 from synelia.modules.espaces.service import verifier_quota
 from synelia.modules.vms import service
 from synelia.modules.vms.service import depot, instantane_depot, pilote_vm, reconcilier_statut
@@ -76,15 +74,6 @@ async def _image_par_id(ctx: Contexte, espace_id: str, image_id: str) -> ImageOs
             "Image système inconnue.", champs={"imageId": "Identifiant inexistant."}
         )
     return img
-
-
-async def _cles_ssh_compte(ctx: Contexte, injecter: bool | None) -> list[str]:
-    """Clés publiques du compte créateur, sauf refus explicite (`injecterClesCompte: false`)."""
-    uid = ctx.principal.utilisateur_id if ctx.principal else None
-    if injecter is False or not uid:
-        return []
-    u = await ctx.session.get(Utilisateur, uid)
-    return [c["publique"] for c in cles_ssh.lister(u.preferences if u else None)]
 
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -175,7 +164,7 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         cible_id=vm.id,
         entree={
             **corps.model_dump(mode="json"),
-            "clesSshPubliques": await _cles_ssh_compte(ctx, corps.injecterClesCompte),
+            "clesSshPubliques": await service.cles_ssh_compte(ctx, corps.injecterClesCompte),
         },
     )
 
@@ -312,7 +301,6 @@ async def redemarrer_vm(
     response_model_exclude_none=True,
 )
 async def ouvrir_console_vm(vmId: str, ctx: Contexte = Depends(exige("vm.power"))) -> Any:  # noqa: N803
-    from synelia_openstack.erreurs import traduire
 
     vm = await _vm(ctx, vmId)
     try:
@@ -340,7 +328,6 @@ async def obtenir_journaux_vm(
     vmId: str, niveau: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     vm = await _vm(ctx, vmId)
-    from synelia_openstack.erreurs import traduire
 
     try:
         sid = await service.serveur_id(ctx, vm.id)
@@ -504,7 +491,7 @@ async def creer_vms_en_lot(
     await journaliser(ctx, action="vm.compose", cible_type="espace", cible_id=corps.espaceId)
     entree = corps.model_dump(mode="json")
     entree["gabarits"] = gabarits
-    entree["clesSshPubliques"] = await _cles_ssh_compte(ctx, corps.injecterClesCompte)
+    entree["clesSshPubliques"] = await service.cles_ssh_compte(ctx, corps.injecterClesCompte)
     return await demarrer_travail(
         ctx,
         "vm.compose",

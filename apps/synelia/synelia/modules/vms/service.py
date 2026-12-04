@@ -20,6 +20,7 @@ from synelia.cibles import pilote_espace
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.compte import cles_ssh
 from synelia.travaux import Executeur, demarrer_travail, executeur
 
 depot = Depot("vm", m.Vm, champs_recherche=("nom", "os"))
@@ -744,3 +745,12 @@ async def demo(session, org: Organisation, admin: Utilisateur) -> None:
         await assurer_secrets_openstack_espace(session, espace_abj.id)
     except Exception as exc:  # noqa: BLE001
         _journal("vms").warning("demo_espace.openstack_echoue", erreur=str(exc))
+
+
+async def cles_ssh_compte(ctx: Contexte, injecter: bool | None) -> list[str]:
+    """Clés publiques du compte créateur, sauf refus explicite (`injecterClesCompte: false`)."""
+    uid = ctx.principal.utilisateur_id if ctx.principal else None
+    if injecter is False or not uid:
+        return []
+    u = await ctx.session.get(Utilisateur, uid)
+    return [c["publique"] for c in cles_ssh.lister(u.preferences if u else None)]

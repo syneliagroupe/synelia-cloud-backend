@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
+from synelia_fournisseurs import traduire
 from synelia_fournisseurs.reseau import LB
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
@@ -257,7 +258,6 @@ async def attacher_ip(
             "Cette IP est déjà attachée à une ressource.", code="ip_deja_attachee"
         )
     cible_type, label = await resoudre_cible_attachement_ip(ctx, corps.cibleId)
-    from synelia_openstack.erreurs import traduire
 
     try:
         await associer_ip_amont(ctx, ipId, corps.cibleId, cible_type)
@@ -345,7 +345,6 @@ async def creer_groupe_securite(
         rules=list(corps.rules or []),
         attaches=0,
     )
-    from synelia_openstack.erreurs import traduire
 
     try:
         gid = await creer_groupe_amont(ctx, corps.espaceId, groupe.nom, groupe.description)
@@ -462,7 +461,6 @@ async def ajouter_regle_securite(
     g = await depot_groupe.obtenir(ctx, groupeId)
     if any(r.id == corps.id for r in g.rules):
         raise erreurs.conflit("Une règle porte déjà cet identifiant.", code="regle_existante")
-    from synelia_openstack.erreurs import traduire
 
     try:
         await ajouter_regle_amont(ctx, groupeId, corps)

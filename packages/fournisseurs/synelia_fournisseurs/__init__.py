@@ -1,5 +1,8 @@
 """Pilotes de cloud derrière des ports par objet produit — voir `registre.py`."""
 
+# Traduction des exceptions du SDK OpenStack (les pilotes Proxmox lèvent déjà des AppError).
+from synelia_openstack.erreurs import traduire
+
 from synelia_fournisseurs.espace import PiloteEspace, SpecEspace
 from synelia_fournisseurs.registre import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.reseau import PiloteReseau, RegleFlux
@@ -19,4 +22,5 @@ __all__ = [
     "VmAmont",
     "cible_par_defaut",
     "pilote",
+    "traduire",
 ]
