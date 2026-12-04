@@ -1455,6 +1455,7 @@ class Details(BaseModel):
         Literal[
             "k8s",
             "lb",
+            "lb.algo_avance",
             "ip_dediee",
             "ip_a_chaud",
             "publication_ports",
@@ -3753,6 +3754,7 @@ class SocleDisponible(BaseModel):
         Literal[
             "k8s",
             "lb",
+            "lb.algo_avance",
             "ip_dediee",
             "ip_a_chaud",
             "publication_ports",
@@ -4367,6 +4369,7 @@ class AdminBackendsBackendIdPatchRequest(BaseModel):
             Literal[
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",
@@ -6172,6 +6175,7 @@ class Backend(BaseModel):
             Literal[
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",
@@ -6193,6 +6197,7 @@ class Backend(BaseModel):
             Literal[
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",
@@ -6374,6 +6379,7 @@ class EspaceCloud(BaseModel):
             Literal[
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",

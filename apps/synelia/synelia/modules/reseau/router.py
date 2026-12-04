@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, Response, status
 from synelia_contract import modeles as m
 from synelia_fournisseurs import traduire
-from synelia_fournisseurs.reseau import IP_DEDIEE, LB
+from synelia_fournisseurs.reseau import IP_DEDIEE, LB, LB_ALGO_AVANCE
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
@@ -571,11 +571,12 @@ async def _exiger_socle_lb(ctx: Contexte, corps: m.LoadBalancerCreation, exposur
     """Le répartiteur du socle porte-t-il ce qui est demandé ? Renvoie le pilote Traefik
     quand c'en est un (Proxmox), `None` pour Octavia."""
     p = await pilote_lb(ctx, corps.espaceId)
-    (p or await pilote_reseau(ctx, corps.espaceId)).exiger(LB, "Load balancer")
-    if p is not None:
-        traefik.exiger_porte(corps.algo, corps.sticky)
-        if exposure == "public":
-            (await pilote_reseau(ctx, corps.espaceId)).exiger(IP_DEDIEE, "Load balancer public")
+    reseau = await pilote_reseau(ctx, corps.espaceId)
+    (p or reseau).exiger(LB, "Load balancer")
+    if (corps.algo and corps.algo not in traefik.ALGOS) or corps.sticky == "ip":
+        reseau.exiger(LB_ALGO_AVANCE, "Moindres connexions, hachage de source ou affinité par IP")
+    if p is not None and exposure == "public":
+        reseau.exiger(IP_DEDIEE, "Load balancer public")
     return p
 
 

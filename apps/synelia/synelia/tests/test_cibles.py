@@ -186,7 +186,8 @@ async def test_simuler_socles_imite_proxmox(client):
         assert c.type == "simule"
         assert "taille_libre" in pilote(c, PiloteVm).capacites
         r = pilote(c, PiloteReseau).capacites
-        assert "lb" in r and "ip_a_chaud" not in r and "ip_dediee" in r  # lb : Traefik
+        assert "lb" in r and "lb.algo_avance" not in r and "ip_a_chaud" not in r  # Traefik
+        assert "ip_dediee" in r
         from synelia_fournisseurs import PiloteEspace, PiloteKubernetes
 
         assert "k8s" in pilote(c, PiloteKubernetes).capacites  # k3s sur VM clonées

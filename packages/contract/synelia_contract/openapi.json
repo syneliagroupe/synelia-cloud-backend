@@ -632,6 +632,7 @@
                       "enum": [
                         "k8s",
                         "lb",
+                        "lb.algo_avance",
                         "ip_dediee",
                         "ip_a_chaud",
                         "publication_ports",
@@ -41234,6 +41235,7 @@
               "enum": [
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",
@@ -41256,6 +41258,7 @@
               "enum": [
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",
@@ -45618,6 +45621,7 @@
                 "enum": [
                   "k8s",
                   "lb",
+                  "lb.algo_avance",
                   "ip_dediee",
                   "ip_a_chaud",
                   "publication_ports",
@@ -45723,6 +45727,7 @@
               "enum": [
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",
@@ -53623,6 +53628,7 @@
               "enum": [
                 "k8s",
                 "lb",
+                "lb.algo_avance",
                 "ip_dediee",
                 "ip_a_chaud",
                 "publication_ports",

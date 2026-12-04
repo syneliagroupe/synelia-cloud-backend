@@ -18,6 +18,8 @@ from typing import Literal, Protocol, runtime_checkable
 IP_DEDIEE = "ip_dediee"
 # Attacher ou détacher une IP sans redémarrer la VM (Neutron) ; sans elle, l'écran prévient.
 IP_A_CHAUD = "ip_a_chaud"
+# Moindres connexions, hachage de source, affinité par IP : Octavia oui, Traefik non.
+LB_ALGO_AVANCE = "lb.algo_avance"
 LB = "lb"
 
 

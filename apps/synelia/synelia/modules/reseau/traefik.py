@@ -1,9 +1,9 @@
 """La configuration dynamique d'un répartiteur Traefik (Proxmox), telle que son fournisseur
 HTTP la relit sur le portail toutes les 5 s : l'API est la seule source de vérité.
 
-Ce qui n'est pas porté par Traefik lève `422 non_porte` à la création ou à la modification
-(`exiger_porte`) plutôt que d'être ignoré : moindres connexions, hachage de source et
-affinité par IP.
+Ce que Traefik ne porte pas (moindres connexions, hachage de source, affinité par IP) est
+la capacité `lb.algo_avance`, que Proxmox ne déclare pas : `422 non_porte` à la création
+ou à la modification plutôt qu'une demande ignorée.
 """
 
 from __future__ import annotations
@@ -11,21 +11,8 @@ from __future__ import annotations
 from typing import Any
 
 from synelia_contract import modeles as m
-from synelia_kernel import erreurs
 
 ALGOS = ("round_robin", "weighted")
-
-
-def exiger_porte(algo: str | None, sticky: str | None) -> None:
-    if algo and algo not in ALGOS:
-        raise erreurs.non_porte(
-            f"Répartition « {algo} » non disponible sur ce socle (Traefik : tourniquet pondéré).",
-            "lb",
-        )
-    if sticky == "ip":
-        raise erreurs.non_porte(
-            "Affinité par IP non disponible sur ce socle : choisissez l'affinité par cookie.", "lb"
-        )
 
 
 def point_entree(protocole: str, port: int) -> str:
