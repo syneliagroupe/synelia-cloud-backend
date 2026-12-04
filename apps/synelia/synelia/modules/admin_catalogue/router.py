@@ -13,6 +13,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
+from synelia import push
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Page, exige_admin
@@ -437,6 +438,14 @@ async def lancer_relances(
         if facture.statut not in ("emise", "impayee"):
             continue
         envoyees += 1
+        await push.notifier(
+            ctx.session,
+            f"Rappel : facture {facture.numero}",
+            f"{facture.total} {facture.devise} à régler, échéance {facture.echeance}.",
+            {"factureId": facture.id, "lien": "/app/facturation"},
+            org_id=facture.orgId,
+            action="invoice.view",
+        )
     await journaliser(
         ctx,
         action="facturation.relances",

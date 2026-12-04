@@ -41,6 +41,15 @@ from synelia.deps.contexte import Contexte
 log = journal("travaux")
 
 
+async def _pousser(ctx: Contexte, travail: Travail, titre: str, **destinataires: Any) -> None:
+    """Push vers les appareils : le demandeur d'un travail échoué, les approbateurs d'un flux."""
+    from synelia import push
+
+    corps = (travail.erreur or {}).get("message") or travail.label
+    donnees = {"travailId": travail.id, "type": travail.type, "lien": "/app/taches"}
+    await push.notifier(ctx.session, titre, corps, donnees, **destinataires)
+
+
 def _enregistrer_metriques(travail: Travail) -> None:
     """Émission temps réel (OTel) en plus de la ligne `travaux` en base — no-op tant que
     `SYNELIA_OTEL_ENDPOINT` n'est pas configuré (cf. `synelia.otel`)."""
@@ -262,6 +271,11 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
             travail.taches = copy.deepcopy(taches)
             travail.contexte = {**travail.contexte, "attente": {"etapeIndex": i, **pause.donnees}}
             await ctx.session.flush()
+            if travail.type == "ia.flux.executer":
+                approbateurs = {"org_id": travail.org_id, "action": "ia.flow.write"}
+            else:
+                approbateurs = {"utilisateur_ids": [travail.demande_par]}
+            await _pousser(ctx, travail, f"Validation demandée : {travail.label}", **approbateurs)
             return
         except Exception as exc:  # noqa: BLE001
             message = (
@@ -293,6 +307,9 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
             travail.duree_s = int((travail.termine_le - debut).total_seconds())
             await ctx.session.flush()
             _enregistrer_metriques(travail)
+            await _pousser(
+                ctx, travail, f"Échec : {travail.label}", utilisateur_ids=[travail.demande_par]
+            )
             return
         taches[i]["statut"] = "ok"
         if message:
@@ -323,6 +340,9 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
         travail.duree_s = int((travail.termine_le - travail.started_at).total_seconds())
         await ctx.session.flush()
         _enregistrer_metriques(travail)
+        await _pousser(
+            ctx, travail, f"Échec : {travail.label}", utilisateur_ids=[travail.demande_par]
+        )
         return
     travail.statut = "done"
     travail.erreur = None
