@@ -250,6 +250,8 @@ async def initier_prepaiement_paystack(
         "email": u.email if u else ctx.principal.email if ctx.principal else "",
         "montantMineur": montant * 100,
         "canaux": ["card", "mobile_money"],
+        # Sans clé, en amont simulé : l'interface saute le popup et vérifie directement.
+        "simule": paystack.simule(),
     }
 
 
