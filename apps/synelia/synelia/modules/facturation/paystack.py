@@ -45,6 +45,14 @@ def cle_secrete() -> str | None:
     return os.environ.get("PAYSTACK_SECRET_KEY")
 
 
+def simule() -> bool:
+    """Démo et e2e sans infrastructure (`tools/e2e/api.sh`) : sans clé et en amont simulé, un
+    prépaiement est accepté sans passer par Paystack. Jamais avec une clé configurée."""
+    from synelia_openstack.fabrique import mode
+
+    return not cle_secrete() and mode() == "simule"
+
+
 def verifier_signature(corps_brut: bytes, signature: str | None) -> bool:
     secret = cle_secrete()
     if not secret or not signature:
@@ -254,6 +262,12 @@ async def verifier_aupres_de_paystack(reference: str) -> dict[str, Any] | None:
     """Rappelle Paystack avec la clé secrète plutôt que de faire confiance au popup côté
     client — c'est ce qui rend `/verifier/{reference}` sûr à exposer sans signature."""
     secret = cle_secrete()
+    if simule():
+        decode = _decoder_reference(reference)
+        if decode is None or not decode[1].startswith(f"{_MARQUEUR_PREPAIEMENT}."):
+            return None  # ponytail: prépaiement seul ; une facture se paie hors démo
+        montant = int(decode[1].split(".", 1)[1])
+        return {"reference": reference, "status": "success", "amount": montant * 100}
     if not secret:
         return None
     async with httpx.AsyncClient(timeout=10) as client:

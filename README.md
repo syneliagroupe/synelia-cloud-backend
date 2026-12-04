@@ -22,6 +22,17 @@ Compte d'amorçage : `admin@synelia.cloud` / `Synelia!2026` (variables `SYNELIA_
 docker compose up -d            # postgres 18, valkey 8, temporal + ui (8233), mailpit (8025), api (4000), worker
 ```
 
+### Sans infrastructure : démo et tests de bout en bout
+
+```bash
+uv sync && tools/e2e/api.sh     # http://127.0.0.1:4000/v1, base neuve à chaque lancement
+```
+
+Amont entièrement simulé, socles OpenStack et Proxmox imités (`SYNELIA_SIMULER_SOCLES=1`),
+paiement Paystack simulé sans clé, et tout appel sortant bloqué par un proxy mort. La graine
+(`tools/e2e/graine.py`) ajoute à l'amorçage un socle Proxmox, l'Espace `demo-pve` et une VM.
+Côté portail, `bun run demo` et `bun run test:e2e` le lancent eux-mêmes.
+
 ## Architecture (résumé)
 
 - `apps/synelia` — l'application, trois rôles : `synelia api | worker | scheduler`. Un module par domaine du
