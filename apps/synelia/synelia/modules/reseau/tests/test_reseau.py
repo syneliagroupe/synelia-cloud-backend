@@ -519,9 +519,8 @@ async def test_cycle_vpn(client):
 
 def test_configuration_traefik() -> None:
     """Ce que relit un répartiteur Traefik : membres actifs, santé, affinité, règles L7."""
-    from synelia_contract import modeles as m
-
     from synelia.modules.reseau.traefik import configuration
+    from synelia_contract import modeles as m
 
     lb = m.LoadBalancer.model_validate(
         {
@@ -571,12 +570,11 @@ def test_configuration_traefik() -> None:
 async def test_configuration_traefik_exige_le_jeton(client):
     from types import SimpleNamespace
 
+    from synelia.depot import Depot
+    from synelia.deps.contexte import Contexte
     from synelia_contract import modeles as m
     from synelia_db.session import fabrique
     from synelia_kernel.config import reglages
-
-    from synelia.depot import Depot
-    from synelia.deps.contexte import Contexte
 
     assert (await _creer_lb(client, nom="lb-traefik", exposure="interne")).status_code == 202
     lbid = next(
