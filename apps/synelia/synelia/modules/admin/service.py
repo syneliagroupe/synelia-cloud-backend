@@ -407,6 +407,14 @@ class ExecuteurRebalance(Executeur):
         espace_id = entree.get("espaceId")
         if espace_id:
             placements = entree.get("placements")
+            # Un Espace, un backend (2026-12-04) : ce flux hérité ne peut plus répartir.
+            if placements is not None and (
+                len(placements) != 1 or float(placements[0].get("percent", 0)) != 100.0
+            ):
+                raise erreurs.validation(
+                    "Un Espace se place sur un seul backend, à 100 %.",
+                    champs={"placements": "une ligne à 100 %"},
+                )
             if placements is not None:
                 existants = await depot_placement.tous(
                     ctx, filtre=lambda p: p.espaceId == espace_id
