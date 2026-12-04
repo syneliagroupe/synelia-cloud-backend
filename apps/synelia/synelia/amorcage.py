@@ -18,13 +18,15 @@ log = journal("amorcage")
 _AMORCE = False
 
 
-async def amorcer() -> None:
+async def amorcer() -> bool:
+    """Vrai quand la base était neuve (compte d'amorçage créé à l'instant)."""
     global _AMORCE
     if _AMORCE:
-        return
+        return False
     r = reglages()
     if not r.seed_admin_email or not r.seed_admin_mot_de_passe:
-        return
+        return False
+    neuve = False
     async with fabrique()() as s:
         if r.est_postgres:
             # Sérialise l'amorçage entre processus concurrents (API, worker, relais SMTP) —
@@ -36,6 +38,7 @@ async def amorcer() -> None:
             await s.execute(select(Utilisateur).where(Utilisateur.email == r.seed_admin_email))
         ).scalar_one_or_none()
         if admin is None:
+            neuve = True
             org = Organisation(
                 nom=r.seed_organisation,
                 pays="CI",
@@ -107,3 +110,4 @@ async def amorcer() -> None:
             log.warning("amorcage.demo_espace_openstack_echoue", erreur=str(exc))
         await s.commit()
     _AMORCE = True
+    return neuve

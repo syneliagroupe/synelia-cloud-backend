@@ -30,8 +30,14 @@ uv sync && tools/e2e/api.sh     # http://127.0.0.1:4000/v1, base neuve à chaque
 
 Amont entièrement simulé, socles OpenStack et Proxmox imités (`SYNELIA_SIMULER_SOCLES=1`),
 paiement Paystack simulé sans clé, et tout appel sortant bloqué par un proxy mort. La graine
-(`tools/e2e/graine.py`) ajoute à l'amorçage un socle Proxmox, l'Espace `demo-pve` et une VM.
+(`synelia/graine.py`, `SYNELIA_GRAINE_DEMO=1`) ajoute à l'amorçage un socle Proxmox, ouvre
+le socle OpenStack au client `kanga@demo.synelia.cloud` et le socle Proxmox au client
+`lagune@demo.synelia.cloud` (mot de passe `Demo!2026`), et crée l'Espace et une VM de chacun.
 Côté portail, `bun run demo` et `bun run test:e2e` le lancent eux-mêmes.
+
+La même pile sert la démo publique sur Vercel (`vercel.json`, `api/index.py`) : base Postgres
+Neon, `SYNELIA_GRAINE_DEMO=1`, et une tâche planifiée qui remet tout à zéro chaque nuit
+(`/v1/interne/demo/reinitialiser`, active seulement quand `CRON_SECRET` est posé).
 
 ## Architecture (résumé)
 

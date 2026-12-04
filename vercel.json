@@ -5,7 +5,6 @@
   "buildCommand": "",
   "functions": {
     "api/index.py": {
-      "memory": 1024,
       "maxDuration": 60
     }
   },
@@ -17,5 +16,11 @@
   ],
   "env": {
     "VERCEL": "1"
-  }
+  },
+  "crons": [
+    {
+      "path": "/v1/interne/demo/reinitialiser",
+      "schedule": "0 3 * * *"
+    }
+  ]
 }

@@ -116,6 +116,8 @@ class Reglages(BaseSettings):
     seed_admin_mot_de_passe: str | None = "Synelia!2026"
     seed_organisation: str = "Synelia (démo)"
     seed_demo: bool = True
+    # Démo multi-socle (`synelia.graine`) posée au démarrage d'une base neuve.
+    graine_demo: bool = False
 
     # Enregistrements DNS posés à chaque commande de domaine (zone OVH) — apex vers l'entrée
     # publique du lab, wildcard vers le vhost edge (Octavia/Apache). Désactiver en vidant l'une

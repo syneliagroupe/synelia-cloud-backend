@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
 import importlib
+import os
 import pkgutil
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, ORJSONResponse
+from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
 from synelia_kernel.dates import iso
 from synelia_kernel.journal import configurer, journal
@@ -47,7 +50,10 @@ def creer_app() -> FastAPI:
         from synelia import amorcage
 
         await initialiser_schema()
-        await amorcage.amorcer()
+        if await amorcage.amorcer() and r.graine_demo:
+            from synelia import graine
+
+            await graine.semer(app)
         log.info(
             "api.demarree",
             env=r.env,
@@ -98,6 +104,18 @@ def creer_app() -> FastAPI:
             "contrat": f"{r.prefixe_api}/openapi.json",
             "docs": f"{r.prefixe_api}/docs",
         }
+
+    # Démo publique (Vercel) : la tâche planifiée de `vercel.json` présente `CRON_SECRET`.
+    if secret_cron := os.environ.get("CRON_SECRET"):
+
+        @app.get(f"{r.prefixe_api}/interne/demo/reinitialiser", include_in_schema=False)
+        async def reinitialiser_demo(authorization: str = Header("")) -> dict[str, Any]:
+            if not hmac.compare_digest(authorization, f"Bearer {secret_cron}"):
+                raise erreurs.non_authentifie("Réservé à la tâche planifiée de la démo.")
+            from synelia import graine
+
+            await graine.reinitialiser(app)
+            return {"statut": "ok", "date": iso()}
 
     if r.docs_actives:
 

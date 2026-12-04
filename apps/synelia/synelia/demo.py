@@ -32,7 +32,7 @@ async def peupler(session: AsyncSession, org: Organisation, admin: Utilisateur) 
             log.warning("demo.peupleur_echoue", peupleur=f.__module__, erreur=str(exc))
 
 
-# Deux clients de démonstration, un par socle : la graine (`tools/e2e/graine.py`) ouvre le
+# Deux clients de démonstration, un par socle : la graine (`synelia/graine.py`) ouvre le
 # socle OpenStack au premier et le socle Proxmox au second, puis crée l'Espace de chacun.
 CLIENTS_DEMO = (
     ("Kanga Distribution", "Commerce", "kanga@demo.synelia.cloud", "Awa Koné"),
