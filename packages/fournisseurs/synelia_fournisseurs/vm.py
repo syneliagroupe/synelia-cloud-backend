@@ -32,6 +32,8 @@ REDIMENSIONNER = "vm.redimensionner"
 MIGRER = "vm.migrer"
 CONSOLE = "vm.console"
 JOURNAUX = "vm.journaux"
+# Dimensionner hors catalogue (vcpu/ramGo/diskGo quelconques) : pas de flavor à respecter.
+TAILLE_LIBRE = "taille_libre"
 
 
 @dataclass(frozen=True)

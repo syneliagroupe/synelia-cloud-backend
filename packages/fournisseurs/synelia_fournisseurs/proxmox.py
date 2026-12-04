@@ -130,7 +130,7 @@ class _Pve:
 
 
 class VmProxmox(_Pve):
-    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER})
+    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.TAILLE_LIBRE})
 
     # ── catalogue ────────────────────────────────────────────────────────
     def gabarits(self) -> list[v.Gabarit]:

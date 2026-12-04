@@ -528,6 +528,10 @@ class ExecuteurVmResize(Executeur):
                 ),
                 None,
             )
+            if gabarit is None and v_port.TAILLE_LIBRE in p.capacites:
+                gabarit = await gabarit_pour(
+                    p, None, entre["vcpu"], entre["ramGo"], entre["diskGo"]
+                )
             if gabarit:
                 # Sans cet appel, le redimensionnement ne touchait que la fiche DB : la VM Nova
                 # gardait son ancien gabarit (constaté en direct — `openstack server show`

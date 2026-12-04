@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
 IP_DEDIEE = "ip_dediee"
+# Attacher ou détacher une IP sans redémarrer la VM (Neutron) ; sans elle, l'écran prévient.
+IP_A_CHAUD = "ip_a_chaud"
 LB = "lb"
 
 

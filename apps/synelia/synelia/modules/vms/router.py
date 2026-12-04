@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
 from synelia_fournisseurs import ImageOs, traduire
-from synelia_fournisseurs.vm import CONSOLE, JOURNAUX
+from synelia_fournisseurs.vm import CONSOLE, JOURNAUX, TAILLE_LIBRE
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
@@ -31,7 +31,9 @@ _SERIES = [
 ]
 
 
-def _gabarit_pour_specs(vcpu: int, ram_go: int, disk_go: int, flore: dict[str, Any]) -> str:
+def _gabarit_pour_specs(
+    vcpu: int, ram_go: int, disk_go: int, flore: dict[str, Any], libre: bool = False
+) -> str | None:
     # Nova ne sait créer un serveur que vers un gabarit existant (pas de vcpu/ram/disque
     # arbitraires) : sans cette résolution, l'amont réel recevait un `flavorRef` vide et
     # rejetait la requête en pleine exécution du job (`flavorRef: None is not of type
@@ -41,6 +43,8 @@ def _gabarit_pour_specs(vcpu: int, ram_go: int, disk_go: int, flore: dict[str, A
         None,
     )
     if correspondant is None:
+        if libre:  # `taille_libre` (Proxmox) : la VM est dimensionnée aux valeurs demandées
+            return None
         raise erreurs.validation(
             "Aucun gabarit du catalogue ne correspond à ce vcpu/ramGo/diskGo.",
             champs={"gabarit": "Indiquez un gabarit existant du catalogue."},
@@ -49,7 +53,8 @@ def _gabarit_pour_specs(vcpu: int, ram_go: int, disk_go: int, flore: dict[str, A
 
 
 async def _specs(ctx: Contexte, corps: m.VmCreation) -> tuple[str | None, int, int, int]:
-    flore = {g.id: g for g in await (await pilote_vm(ctx, corps.espaceId)).gabarits()}
+    p = await pilote_vm(ctx, corps.espaceId)
+    flore = {g.id: g for g in await p.gabarits()}
     if corps.gabarit:
         g = flore.get(corps.gabarit)
         if not g:
@@ -58,7 +63,9 @@ async def _specs(ctx: Contexte, corps: m.VmCreation) -> tuple[str | None, int, i
             )
         return corps.gabarit, g.vcpu, g.ram_go, g.disque_go
     if corps.vcpu is not None and corps.ramGo is not None and corps.diskGo is not None:
-        flavor = _gabarit_pour_specs(corps.vcpu, corps.ramGo, corps.diskGo, flore)
+        flavor = _gabarit_pour_specs(
+            corps.vcpu, corps.ramGo, corps.diskGo, flore, TAILLE_LIBRE in p.capacites
+        )
         return flavor, corps.vcpu, corps.ramGo, corps.diskGo
     raise erreurs.validation(
         "Indiquez un gabarit ou vcpu/ramGo/diskGo.",
@@ -441,7 +448,8 @@ async def redimensionner_vm(
         "ramGo": corps.ramGo if corps.ramGo is not None else vm.ramGo,
         "diskGo": corps.diskGo if corps.diskGo is not None else vm.diskGo,
     }
-    flore = {g.id: g for g in await (await pilote_vm(ctx, vm.espaceId)).gabarits()}
+    p = await pilote_vm(ctx, vm.espaceId)
+    flore = {g.id: g for g in await p.gabarits()}
     if nouveau["diskGo"] < vm.diskGo:
         raise erreurs.validation(
             "Un disque ne se réduit pas.", champs={"diskGo": "doit être ≥ à la taille actuelle."}
@@ -450,7 +458,9 @@ async def redimensionner_vm(
     # travail partait pour un `etape` qui ne trouvait pas de correspondance, sautait l'appel
     # amont et rendait `done` — la fiche DB mise à jour, la VM Nova inchangée (faux succès,
     # cf. `_specs` pour le même motif à la création).
-    _gabarit_pour_specs(nouveau["vcpu"], nouveau["ramGo"], nouveau["diskGo"], flore)
+    _gabarit_pour_specs(
+        nouveau["vcpu"], nouveau["ramGo"], nouveau["diskGo"], flore, TAILLE_LIBRE in p.capacites
+    )
     delta_vcpu = nouveau["vcpu"] - vm.vcpu
     delta_ram = nouveau["ramGo"] - vm.ramGo
     delta_disk = nouveau["diskGo"] - vm.diskGo
@@ -481,13 +491,15 @@ async def creer_vms_en_lot(
     p = await pilote_vm(ctx, corps.espaceId)
     images = {i.id for i in await p.images()}
     flore = {g.id: g for g in await p.gabarits()}
-    gabarits: dict[str, str] = {}
+    gabarits: dict[str, str | None] = {}
     for mac in corps.machines:
         if mac.imageId not in images:
             raise erreurs.validation(
                 "Image système inconnue.", champs={"imageId": "Identifiant inexistant."}
             )
-        gabarits[mac.nom] = _gabarit_pour_specs(mac.vcpu, mac.ramGo, mac.diskGo, flore)
+        gabarits[mac.nom] = _gabarit_pour_specs(
+            mac.vcpu, mac.ramGo, mac.diskGo, flore, TAILLE_LIBRE in p.capacites
+        )
     await journaliser(ctx, action="vm.compose", cible_type="espace", cible_id=corps.espaceId)
     entree = corps.model_dump(mode="json")
     entree["gabarits"] = gabarits

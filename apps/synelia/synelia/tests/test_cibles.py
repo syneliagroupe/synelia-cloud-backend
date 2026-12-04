@@ -149,3 +149,15 @@ async def test_socle_declare_affecte_et_plages(client_org):
         params={"confirmation": "196.201.10.0/28"},
     )
     assert r.status_code == 409, r.text  # des adresses sont encore attribuées
+
+
+def test_taille_libre_et_ip_a_chaud():
+    from synelia_fournisseurs.registre import capacites_du_type
+
+    from synelia.modules.vms.router import _gabarit_pour_specs
+
+    px, os_ = capacites_du_type("proxmox"), capacites_du_type("openstack")
+    assert "taille_libre" in px and "taille_libre" not in os_
+    assert "ip_a_chaud" in os_ and "ip_a_chaud" in capacites_du_type("simule")
+    assert "ip_a_chaud" not in px  # l'IP publique Proxmox redémarre la VM
+    assert _gabarit_pour_specs(3, 5, 37, {}, libre=True) is None

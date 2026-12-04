@@ -43,6 +43,7 @@ _CONNEXION = {
     "pont": "pont",
     "pool": "pool",
     "stockageSauvegarde": "stockage_sauvegarde",
+    "pontPublic": "pont_public",
 }
 
 # Le catalogue de gabarits est celui du produit, quel que soit le cloud : Proxmox n'a pas de

@@ -15,7 +15,7 @@ from synelia_openstack.compute import GABARITS, IMAGES
 
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import SpecEspace
-from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
+from synelia_fournisseurs.reseau import IP_A_CHAUD, IP_DEDIEE, LB, RegleFlux
 
 
 class VmSimulee:
@@ -117,7 +117,7 @@ class ReseauSimule:
 
     type = "simule"
     est_reel = False
-    capacites = frozenset({IP_DEDIEE, LB})
+    capacites = frozenset({IP_DEDIEE, IP_A_CHAUD, LB})
 
     def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
         ipaddress.ip_network(cidr)

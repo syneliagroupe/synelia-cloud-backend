@@ -858,6 +858,12 @@ class ConnexionBackend(BaseModel):
         ),
     ] = None
     pont: str | None = None
+    pontPublic: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : pont relié à l’uplink qui porte les plages publiques. Absent, le socle ne distribue aucune IP publique."
+        ),
+    ] = None
     pool: str | None = None
     verifierTls: bool | None = None
 
@@ -875,6 +881,12 @@ class ConnexionBackendSaisie(BaseModel):
         ),
     ] = None
     pont: str | None = None
+    pontPublic: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : pont relié à l’uplink qui porte les plages publiques. Absent, le socle ne distribue aucune IP publique."
+        ),
+    ] = None
     pool: str | None = None
     verifierTls: bool | None = None
 
@@ -1444,6 +1456,7 @@ class Details(BaseModel):
             "k8s",
             "lb",
             "ip_dediee",
+            "ip_a_chaud",
             "publication_ports",
             "volume_detache",
             "taille_libre",
@@ -3741,6 +3754,7 @@ class SocleDisponible(BaseModel):
             "k8s",
             "lb",
             "ip_dediee",
+            "ip_a_chaud",
             "publication_ports",
             "volume_detache",
             "taille_libre",
@@ -4354,6 +4368,7 @@ class AdminBackendsBackendIdPatchRequest(BaseModel):
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",
@@ -6158,6 +6173,7 @@ class Backend(BaseModel):
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",
@@ -6178,6 +6194,7 @@ class Backend(BaseModel):
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",
@@ -6358,6 +6375,7 @@ class EspaceCloud(BaseModel):
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",

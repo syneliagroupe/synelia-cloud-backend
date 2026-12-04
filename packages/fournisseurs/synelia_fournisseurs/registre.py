@@ -131,10 +131,9 @@ def cible_par_defaut(identifiants: dict[str, Any] | None = None) -> Cible:
 
 
 # Ce que chaque type de backend sait faire hors des ports pilotés ici (Kubernetes, volumes…) :
-# ce sont encore les modules OpenStack historiques. Proxmox dimensionne librement (pas de flavor).
+# ce sont encore les modules OpenStack historiques.
 _HORS_PORTS = {
     "openstack": frozenset({"k8s", "volume_detache"}),
-    "proxmox": frozenset({"taille_libre"}),
     "simule": frozenset({"k8s", "volume_detache"}),
 }
 

@@ -17,7 +17,7 @@ from synelia_openstack.network import NetworkOpenStack
 from synelia_fournisseurs import cloudinit
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import VPN, SpecEspace
-from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
+from synelia_fournisseurs.reseau import IP_A_CHAUD, IP_DEDIEE, LB, RegleFlux
 
 # Statuts publics de Nova (`Server.status`) vers le port. Ce qui n'est pas listé est transitoire.
 _STATUTS = {
@@ -161,7 +161,7 @@ class EspaceOpenStack:
 class ReseauOpenStack:
     type = "openstack"
     est_reel = True
-    capacites = frozenset({IP_DEDIEE, LB})
+    capacites = frozenset({IP_DEDIEE, IP_A_CHAUD, LB})
 
     def __init__(self) -> None:
         self._id = IdentiteOpenStack()

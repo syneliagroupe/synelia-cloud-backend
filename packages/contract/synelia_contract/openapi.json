@@ -633,6 +633,7 @@
                         "k8s",
                         "lb",
                         "ip_dediee",
+                        "ip_a_chaud",
                         "publication_ports",
                         "volume_detache",
                         "taille_libre",
@@ -41234,6 +41235,7 @@
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",
@@ -41255,6 +41257,7 @@
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",
@@ -43864,6 +43867,10 @@
           "pont": {
             "type": "string"
           },
+          "pontPublic": {
+            "type": "string",
+            "description": "Proxmox : pont relié à l’uplink qui porte les plages publiques. Absent, le socle ne distribue aucune IP publique."
+          },
           "pool": {
             "type": "string"
           },
@@ -43901,6 +43908,10 @@
           },
           "pont": {
             "type": "string"
+          },
+          "pontPublic": {
+            "type": "string",
+            "description": "Proxmox : pont relié à l’uplink qui porte les plages publiques. Absent, le socle ne distribue aucune IP publique."
           },
           "pool": {
             "type": "string"
@@ -45608,6 +45619,7 @@
                   "k8s",
                   "lb",
                   "ip_dediee",
+                  "ip_a_chaud",
                   "publication_ports",
                   "volume_detache",
                   "taille_libre",
@@ -45712,6 +45724,7 @@
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",
@@ -53611,6 +53624,7 @@
                 "k8s",
                 "lb",
                 "ip_dediee",
+                "ip_a_chaud",
                 "publication_ports",
                 "volume_detache",
                 "taille_libre",
