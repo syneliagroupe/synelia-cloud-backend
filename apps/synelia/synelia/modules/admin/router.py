@@ -15,17 +15,16 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia import cibles
 from synelia.audit import journaliser
+from synelia.cibles import depot_backend, depot_placement
 from synelia.deps import Contexte, Page, exige_admin, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.modules.admin import service
 from synelia.modules.admin.service import (
-    depot_backend,
     depot_campagne_maj,
     depot_campagne_migration,
     depot_fenetre,
     depot_incident,
     depot_lead,
-    depot_placement,
     depot_statut_service,
 )
 from synelia.modules.espaces.service import depot as depot_espace

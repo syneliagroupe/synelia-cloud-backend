@@ -55,8 +55,8 @@ async def backend_de_l_espace(ctx: Contexte, espace_id: str) -> m.Backend | None
     placements = await depot_placement.tous(ctx, filtre=lambda p: p.espaceId == espace_id)
     if not placements:
         return None
-    # ponytail: un seul placement à 100 % par Espace (décision du 2026-12-03) ; `max` tolère
-    # les anciennes lignes réparties tant que `capacite.rebalance` n'est pas retiré.
+    # Un seul placement à 100 % par Espace (décision du 2026-12-03) ; `max` tolère les
+    # lignes réparties écrites avant cette décision.
     principal = max(placements, key=lambda p: p.percent)
     return await depot_backend.trouver(ctx, principal.backendId)
 
