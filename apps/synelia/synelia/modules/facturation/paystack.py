@@ -46,11 +46,14 @@ def cle_secrete() -> str | None:
 
 
 def simule() -> bool:
-    """Démo et e2e sans infrastructure (`tools/e2e/api.sh`) : sans clé et en amont simulé, un
-    prépaiement est accepté sans passer par Paystack. Jamais avec une clé configurée."""
+    """Démo et e2e sans infrastructure (`tools/e2e/api.sh`) : un prépaiement est accepté sans
+    passer par Paystack. Exige le réglage explicite `SYNELIA_SIMULER_SOCLES` — pas seulement
+    l'amont simulé, où retombe un déploiement à qui il manque ses identifiants OpenStack — et
+    jamais avec une clé configurée."""
+    from synelia_kernel.config import reglages
     from synelia_openstack.fabrique import mode
 
-    return not cle_secrete() and mode() == "simule"
+    return not cle_secrete() and reglages().simuler_socles and mode() == "simule"
 
 
 def verifier_signature(corps_brut: bytes, signature: str | None) -> bool:

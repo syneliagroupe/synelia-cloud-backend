@@ -386,7 +386,12 @@ async def test_ventilation_egale_prevision_mensuelle(client):
 async def test_prepaiement_simule_sans_paystack(client, monkeypatch):
     """Démo sans infrastructure : sans clé Paystack et en amont simulé, le prépaiement est
     confirmé sans popup ; une clé configurée remet le vrai circuit."""
+    from synelia_kernel.config import reglages
+
     monkeypatch.delenv("PAYSTACK_SECRET_KEY", raising=False)
+    init = (await client.post("/v1/facturation/paystack/prepayer", json={"montant": 5000})).json()
+    assert init["simule"] is False  # amont simulé seul : pas de paiement gratuit
+    monkeypatch.setattr(reglages(), "simuler_socles", True)
     init = (await client.post("/v1/facturation/paystack/prepayer", json={"montant": 5000})).json()
     assert init["simule"] is True
     r = await client.get(f"/v1/facturation/paystack/verifier/{init['reference']}")
