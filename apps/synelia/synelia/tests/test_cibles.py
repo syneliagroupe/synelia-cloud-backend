@@ -132,8 +132,20 @@ async def test_socle_declare_affecte_et_plages(client_org):
     e = next(x for x in espaces if x["code"] == "sur-pve")
     assert e["backendType"] == "proxmox" and e["isolation"] == "applicative"
 
+    # IP publique sur Proxmox : tirée des plages du socle, la passerelle (.1) jamais donnée.
+    async with fabrique()() as sess:
+        await depot_backend.definir_secrets(_ctx(sess), b["id"], {"pont_public": "vmbr1"})
+        await sess.commit()
+    adresses = []
+    for _ in range(2):
+        r = await c.post("/v1/ips", qui="org", json={"espaceId": e["id"], "site": "ABJ"})
+        assert r.status_code == 201, r.text
+        adresses.append(r.json()["adresse"])
+    assert adresses == ["196.201.10.2", "196.201.10.3"]
+    plages = (await c.get(f"/v1/admin/backends/{b['id']}/plages-ip")).json()
+    assert plages[0]["attribuees"] == 2
     r = await c.delete(
         f"/v1/admin/backends/{b['id']}/plages-ip/{plage}",
         params={"confirmation": "196.201.10.0/28"},
     )
-    assert r.status_code == 204, r.text
+    assert r.status_code == 409, r.text  # des adresses sont encore attribuées

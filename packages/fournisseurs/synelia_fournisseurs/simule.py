@@ -149,3 +149,17 @@ class ReseauSimule:
 
     def detacher_groupe(self, groupe_id: str, vm_id: str) -> None:
         return None
+
+    ip_depuis_plages = False
+
+    def reserver_ip(self, espace: dict[str, str], adresse: str | None) -> dict[str, str | None]:
+        return {"id": f"fip-{nouvel_id()[:8]}", "adresse": None}  # l'appelant numérote
+
+    def liberer_ip(self, ip_id: str) -> None:
+        return None
+
+    def associer_ip(self, ip_id: str, vm_id: str) -> None:
+        return None
+
+    def dissocier_ip(self, ip_id: str, vm_id: str | None) -> None:
+        return None

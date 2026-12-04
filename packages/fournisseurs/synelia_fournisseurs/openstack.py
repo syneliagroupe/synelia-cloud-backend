@@ -198,6 +198,21 @@ class ReseauOpenStack:
     def detacher_groupe(self, groupe_id: str, vm_id: str) -> None:
         self._net.detacher_groupe_serveur(groupe_id, vm_id)
 
+    ip_depuis_plages = False  # Neutron alloue l'IP flottante sur son réseau externe
+
+    def reserver_ip(self, espace: dict[str, str], adresse: str | None) -> dict[str, str | None]:
+        fip = self._id.creer_ip_flottante(espace.get("projet_id"))
+        return {"id": fip["id"], "adresse": fip.get("adresse")}
+
+    def liberer_ip(self, ip_id: str) -> None:
+        self._id.supprimer_ip_flottante(ip_id)
+
+    def associer_ip(self, ip_id: str, vm_id: str) -> None:
+        self._id.associer_ip_flottante(ip_id, vm_id)
+
+    def dissocier_ip(self, ip_id: str, vm_id: str | None) -> None:
+        self._id.dissocier_ip_flottante(ip_id)
+
 
 def regle_neutron(regle: RegleFlux) -> dict[str, object]:
     """Une règle du produit en attributs Neutron. Sans elle, un groupe créé par l'API n'avait

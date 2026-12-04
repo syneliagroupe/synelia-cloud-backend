@@ -76,6 +76,7 @@ def config_proxmox(secrets: dict[str, str], pool: str | None = None) -> ConfigPr
         pont=secrets.get("pont") or "vmbr0",
         pool=pool or secrets.get("pool") or None,
         stockage_sauvegarde=secrets.get("stockage_sauvegarde") or None,
+        pont_public=secrets.get("pont_public") or None,
         gabarits=_CATALOGUE,
     )
 
@@ -242,3 +243,36 @@ async def plage_avec_usage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
         except ValueError:
             continue
     return p.model_copy(update={"attribuees": n})
+
+
+async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
+    """Première adresse libre des plages du socle de l'Espace, au format attendu par les
+    pilotes qui n'allouent pas eux-mêmes : `adresse/préfixe@passerelle`. Par convention, la
+    première adresse utilisable d'une plage est sa passerelle et n'est jamais attribuée.
+
+    ponytail: deux réservations simultanées peuvent tirer la même adresse ; un verrou ou une
+    contrainte d'unicité sur l'adresse quand le volume le justifiera."""
+    import ipaddress
+
+    b = await backend_de_l_espace(ctx, espace_id) or await depot_backend.trouver(
+        ctx, BACKEND_PAR_DEFAUT
+    )
+    if b is None:
+        return None
+    prises = set()
+    for d in (
+        await ctx.session.execute(
+            select(Ressource.donnees).where(
+                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
+            )
+        )
+    ).scalars():
+        prises.add((d or {}).get("adresse"))
+    for p in sorted(await depot_plage_ip.tous(ctx, parent_id=b.id), key=lambda p: p.cidr):
+        reseau = ipaddress.ip_network(p.cidr)
+        hotes = reseau.hosts()
+        passerelle = next(hotes, None)
+        for h in hotes:
+            if str(h) not in prises:
+                return f"{h}/{reseau.prefixlen}@{passerelle}"
+    return None

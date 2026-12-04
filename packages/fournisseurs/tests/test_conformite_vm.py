@@ -321,3 +321,27 @@ def test_proxmox_sauvegarde_hors_hote() -> None:
     assert not pve.instantane_utilisable(vm.id, ref)
     # Sans stockage de sauvegarde : un instantané, et le dire n'est pas mentir sur le 3-2-1.
     assert ":" not in vms.sauvegarder(vm.id, "x")
+
+
+def test_proxmox_ip_publique_seconde_interface() -> None:
+    from dataclasses import replace
+
+    vms, faux = _proxmox()
+    vm = vms.creer(v.SpecVm("web", "9000", GABARIT))
+    sans_pont = ReseauProxmox(vms.cfg, vms._http)
+    with pytest.raises(erreurs.AppError) as e:
+        sans_pont.reserver_ip({}, "196.201.10.2/28@196.201.10.1")
+    assert e.value.statut == 422
+
+    pil = ReseauProxmox(replace(vms.cfg, pont_public="vmbr1"), vms._http)
+    ip = pil.reserver_ip({}, "196.201.10.2/28@196.201.10.1")
+    assert ip["adresse"] == "196.201.10.2"
+    pil.associer_ip(ip["id"], vm.id)
+    cfg = faux.vms[int(vm.id.split("/")[1])]["config"]
+    assert cfg["net1"] == "virtio,bridge=vmbr1,firewall=1"
+    assert cfg["ipconfig1"] == "ip=196.201.10.2/28,gw=196.201.10.1"
+    pil.dissocier_ip(ip["id"], vm.id)
+    assert cfg["delete"] == "net1,ipconfig1"
+    with pytest.raises(erreurs.AppError) as e:
+        pil.reserver_ip({}, None)  # plages épuisées
+    assert e.value.statut == 409

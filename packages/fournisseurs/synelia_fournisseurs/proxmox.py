@@ -37,7 +37,7 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import SpecEspace
-from synelia_fournisseurs.reseau import RegleFlux
+from synelia_fournisseurs.reseau import IP_DEDIEE, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
@@ -53,6 +53,7 @@ class ConfigProxmox:
     verifier_tls: bool = True
     stockage: str = "local-lvm"
     pont: str = "vmbr0"  # pont ou VNet SDN par défaut quand la spec ne donne pas de réseau
+    pont_public: str | None = None  # pont relié au lien amont qui porte les plages publiques
     disque: str = "scsi0"
     pool: str | None = None  # pool Proxmox de l'Espace : la frontière de tenance (ACL)
     zone_sdn: str = "synelia"
@@ -436,7 +437,52 @@ class EspaceProxmox(_Pve):
 class ReseauProxmox(_Pve):
     """VNets SDN supplémentaires et groupes de pare-feu de cluster."""
 
-    capacites: frozenset[str] = frozenset()  # ni IP dédiée ni LB : pas de Neutron, pas d'Octavia
+    capacites: frozenset[str] = frozenset({IP_DEDIEE})  # pas de LB : pas d'Octavia
+
+    # IP publique : une seconde interface sur `pont_public`, adresse fixe posée par cloud-init
+    # (décision du 2026-12-04). La passerelle publique devient la route par défaut (métrique 0,
+    # contre 100 pour le DHCP privé) : les réponses repartent par où la requête est entrée. Une
+    # configuration réseau cloud-init ne s'applique qu'au démarrage : attacher ou détacher
+    # **redémarre la VM**, et le portail le dit.
+    ip_depuis_plages = True
+
+    def reserver_ip(self, espace: dict[str, str], adresse: str | None) -> dict[str, str | None]:
+        if not self.cfg.pont_public:
+            raise erreurs.non_porte("Ce socle Proxmox n'a pas de pont public déclaré.", IP_DEDIEE)
+        if not adresse:
+            raise erreurs.conflit(
+                "Plus aucune adresse libre dans les plages de ce socle.", "plages_epuisees"
+            )
+        return {"id": adresse, "adresse": adresse.partition("/")[0]}
+
+    def liberer_ip(self, ip_id: str) -> None:
+        return None  # l'adresse retourne à la plage avec la ligne qui la portait
+
+    def associer_ip(self, ip_id: str, vm_id: str) -> None:
+        cidr, _, passerelle = ip_id.partition("@")
+        self._api(
+            "PUT",
+            self._qemu(vm_id) + "/config",
+            net1=f"virtio,bridge={self.cfg.pont_public},firewall=1",
+            ipconfig1=f"ip={cidr},gw={passerelle}",
+        )
+        self._redemarrer_si_allumee(vm_id)
+
+    def dissocier_ip(self, ip_id: str, vm_id: str | None) -> None:
+        if not vm_id:
+            return
+        try:
+            self._api("PUT", self._qemu(vm_id) + "/config", delete="net1,ipconfig1")
+        except erreurs.AppError as exc:
+            if exc.statut == 404:
+                return
+            raise
+        self._redemarrer_si_allumee(vm_id)
+
+    def _redemarrer_si_allumee(self, vm_id: str) -> None:
+        etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+        if etat.get("status") == "running":
+            self._attendre(self._api("POST", self._qemu(vm_id) + "/status/reboot"))
 
     def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
         vnet = _nom_vnet(f"{espace.get('proxmox_pool')}/{nom}")

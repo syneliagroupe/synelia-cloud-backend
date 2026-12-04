@@ -11,7 +11,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 
-from synelia.cibles import pilote_espace
+from synelia.cibles import adresse_libre, pilote_espace
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -81,18 +81,23 @@ async def supprimer_reseau_amont(ctx: Contexte, reseau_id_local: str) -> None:
 async def reserver_ip_amont(ctx: Contexte, espace_id: str) -> dict[str, str]:
     """Alloue une IP flottante amont ; le simulé ne renvoie pas d'adresse plausible-mais-stable
     (pas d'accès à la base), on retombe alors sur l'allocation séquentielle locale."""
-    (await pilote_reseau(ctx, espace_id)).exiger(IP_DEDIEE, "IP publique dédiée")
-    projet_id = await _projet_id(ctx, espace_id)
-    fip = await asyncio.to_thread(amont_identite().creer_ip_flottante, projet_id)
-    adresse = fip.get("adresse") or await prochaine_ip(ctx, espace_id)
-    return {"id": fip["id"], "adresse": adresse}
+    p = await pilote_reseau(ctx, espace_id)
+    p.exiger(IP_DEDIEE, "IP publique dédiée")
+    tiree = await adresse_libre(ctx, espace_id) if p.ip_depuis_plages else None
+    ip = await p.reserver_ip(await _secrets_espace(ctx, espace_id), tiree)
+    return {"id": ip["id"], "adresse": ip.get("adresse") or await prochaine_ip(ctx, espace_id)}
+
+
+async def _ip_amont(ctx: Contexte, ip_id_local: str):
+    secrets = await depot_ip.secrets(ctx, ip_id_local)
+    ip = await depot_ip.obtenir(ctx, ip_id_local)
+    return await pilote_reseau(ctx, ip.espaceId), secrets.get("ip_flottante_id"), ip
 
 
 async def liberer_ip_amont(ctx: Contexte, ip_id_local: str) -> None:
-    secrets = await depot_ip.secrets(ctx, ip_id_local)
-    fid = secrets.get("ip_flottante_id")
+    p, fid, _ = await _ip_amont(ctx, ip_id_local)
     if fid:
-        await asyncio.to_thread(amont_identite().supprimer_ip_flottante, fid)
+        await p.liberer_ip(fid)
 
 
 async def resoudre_cible_attachement_ip(ctx: Contexte, cible_id: str) -> tuple[str, str]:
@@ -134,8 +139,7 @@ async def associer_ip_amont(
     vivait que côté DB (constaté en direct : `openstack floating ip show` restait sans port
     associé après un `PUT .../attachement` réussi sur une VM ; un load balancer, lui,
     échouait carrément avec un 404 avant même d'atteindre ce point)."""
-    secrets = await depot_ip.secrets(ctx, ip_id_local)
-    fid = secrets.get("ip_flottante_id")
+    p, fid, _ = await _ip_amont(ctx, ip_id_local)
     if not fid:
         return None
     if cible_type == "load_balancer":
@@ -146,15 +150,17 @@ async def associer_ip_amont(
         return await asyncio.to_thread(amont().associer_ip_flottante_lb_existante, fid, lb_id)
     from synelia.modules.vms.service import serveur_id
 
-    sid = await serveur_id(ctx, cible_id)
-    return await asyncio.to_thread(amont_identite().associer_ip_flottante, fid, sid)
+    await p.associer_ip(fid, await serveur_id(ctx, cible_id))
+    return None
 
 
 async def dissocier_ip_amont(ctx: Contexte, ip_id_local: str) -> None:
-    secrets = await depot_ip.secrets(ctx, ip_id_local)
-    fid = secrets.get("ip_flottante_id")
+    from synelia.modules.vms.service import serveur_id
+
+    p, fid, ip = await _ip_amont(ctx, ip_id_local)
     if fid:
-        await asyncio.to_thread(amont_identite().dissocier_ip_flottante, fid)
+        vm = await Depot("vm", m.Vm).trouver(ctx, ip.attachedTo) if ip.attachedTo else None
+        await p.dissocier_ip(fid, await serveur_id(ctx, vm.id) if vm else None)
 
 
 # ── Réconciliation à la lecture ──────────────────────────────────────────
