@@ -19,7 +19,8 @@ from typing import Any
 from synelia_kernel import erreurs
 
 from synelia_fournisseurs import vm as v
-from synelia_fournisseurs.espace import PiloteEspace
+from synelia_fournisseurs.espace import PiloteEspace, PiloteVpn
+from synelia_fournisseurs.kubernetes import PiloteKubernetes
 from synelia_fournisseurs.reseau import PiloteReseau
 
 
@@ -77,6 +78,23 @@ def _reseau(c: Cible) -> PiloteReseau:
     return openstack.ReseauOpenStack() if c.type == "openstack" else simule.ReseauSimule()
 
 
+def _k8s(c: Cible) -> PiloteKubernetes:
+    from synelia_openstack.magnum import MagnumOpenStack, MagnumSimule
+
+    from synelia_fournisseurs import proxmox
+    from synelia_fournisseurs.kubernetes import KubernetesMagnum
+
+    if c.type == "proxmox":
+        return proxmox.K8sProxmox(c.config)
+    return KubernetesMagnum(MagnumOpenStack() if c.type == "openstack" else MagnumSimule(), c.type)
+
+
+def _vpn_proxmox(c: Cible) -> PiloteVpn:
+    from synelia_fournisseurs.proxmox import VpnProxmox
+
+    return VpnProxmox(c.config)
+
+
 PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     ("simule", v.PiloteVm): lambda _c: _vm_simulee(),
     ("openstack", v.PiloteVm): _vm_openstack,
@@ -85,6 +103,8 @@ PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     ("openstack", PiloteEspace): _espace_openstack,
     ("proxmox", PiloteEspace): _espace_proxmox,
     **{(t, PiloteReseau): _reseau for t in ("simule", "openstack", "proxmox")},
+    **{(t, PiloteKubernetes): _k8s for t in ("simule", "openstack", "proxmox")},
+    ("proxmox", PiloteVpn): _vpn_proxmox,
 }
 
 
@@ -130,11 +150,11 @@ def cible_par_defaut(identifiants: dict[str, Any] | None = None) -> Cible:
     return Cible(mode(), identifiants=identifiants or {})
 
 
-# Ce que chaque type de backend sait faire hors des ports pilotés ici (Kubernetes, volumes…) :
-# ce sont encore les modules OpenStack historiques.
+# Ce que chaque type de backend sait faire hors des ports pilotés ici (volumes…) : ce sont
+# encore les modules OpenStack historiques.
 _HORS_PORTS = {
-    "openstack": frozenset({"k8s", "volume_detache"}),
-    "simule": frozenset({"k8s", "volume_detache"}),
+    "openstack": frozenset({"volume_detache"}),
+    "simule": frozenset({"volume_detache"}),
 }
 
 
@@ -143,11 +163,18 @@ def capacites_du_type(type_: str) -> frozenset[str]:
     from synelia_fournisseurs import openstack as o
     from synelia_fournisseurs import proxmox as px
     from synelia_fournisseurs import simule as si
+    from synelia_fournisseurs.kubernetes import KubernetesMagnum
 
     classes = {
-        "openstack": (o.VmOpenStack, o.EspaceOpenStack, o.ReseauOpenStack),
-        "proxmox": (px.VmProxmox, px.EspaceProxmox, px.ReseauProxmox),
-        "simule": (si.VmSimulee, si.EspaceSimule, si.ReseauSimule),
+        "openstack": (o.VmOpenStack, o.EspaceOpenStack, o.ReseauOpenStack, KubernetesMagnum),
+        "proxmox": (
+            px.VmProxmox,
+            px.EspaceProxmox,
+            px.ReseauProxmox,
+            px.K8sProxmox,
+            px.VpnProxmox,
+        ),
+        "simule": (si.VmSimulee, si.EspaceSimule, si.ReseauSimule, KubernetesMagnum),
     }
     return frozenset().union(
         _HORS_PORTS.get(type_, ()), *(c.capacites for c in classes.get(type_, ()))

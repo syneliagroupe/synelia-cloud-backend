@@ -7,7 +7,8 @@ tout l'existant, qui tourne sur le lab OpenStack.
 
 OpenStack lit encore sa connexion dans les réglages du processus (un seul OpenStack à ce jour) ;
 Proxmox lit la sienne sur la ligne Backend — clés `url`, `jeton_id`, `jeton_secret`, `noeud`,
-et facultativement `stockage`, `pont`, `pool`, `verifier_tls`.
+et facultativement `stockage`, `pont`, `pool`, `verifier_tls`, `pont_public`,
+`modele_linux` (VMID du gabarit des appliances : nœuds k3s, passerelle VPN).
 """
 
 from __future__ import annotations
@@ -78,6 +79,7 @@ def config_proxmox(secrets: dict[str, str], pool: str | None = None) -> ConfigPr
         pool=pool or secrets.get("pool") or None,
         stockage_sauvegarde=secrets.get("stockage_sauvegarde") or None,
         pont_public=secrets.get("pont_public") or None,
+        modele_linux=secrets.get("modele_linux") or None,
         gabarits=_CATALOGUE,
     )
 
@@ -109,8 +111,16 @@ async def cible_espace(ctx: Contexte, espace_id: str | None) -> Cible:
     if backend.type == "proxmox":
         sec = await depot_backend.secrets(ctx, backend.id)
         conf = config_proxmox(sec, secrets_espace.get("proxmox_pool"))
-        return Cible("proxmox", conf, desactivees=eteintes)
+        return Cible("proxmox", conf, desactivees=eteintes | _sans_pont_public(backend, sec))
     return Cible(backend.type)  # `pilote()` répondra 422 non_porte : cloud non piloté
+
+
+def _sans_pont_public(b: m.Backend, sec: dict[str, str]) -> frozenset[str]:
+    """Sur Proxmox, IP publique et passerelle VPN passent par le pont public du socle : sans
+    lui, ces deux capacités n'existent pas sur ce socle."""
+    if b.type != "proxmox" or sec.get("pont_public"):
+        return frozenset()
+    return frozenset({"ip_dediee", "vpn"})
 
 
 # ── socles : ce que le super admin déclare, ce qu'une organisation peut choisir ──
@@ -121,6 +131,19 @@ def autorise(b: m.Backend, org_id: str | None) -> bool:
 
 def capacites_effectives(b: m.Backend) -> list[str]:
     return sorted(capacites_du_type(b.type) - set(b.capacitesDesactivees or ()))
+
+
+async def capacites_du_socle(ctx: Contexte, b: m.Backend) -> list[str]:
+    """Ce que le socle offre vraiment : son type, moins ce que le super admin a éteint, moins
+    ce que sa connexion ne permet pas (pas de pont public). Les socles imités pour les e2e
+    n'ont pas de connexion : ils montrent tout leur type."""
+    if ctx.reglages.simuler_socles:
+        return capacites_effectives(b)
+    try:
+        sec = await depot_backend.secrets(ctx, b.id)
+    except erreurs.AppError:
+        sec = {}
+    return sorted(set(capacites_effectives(b)) - _sans_pont_public(b, sec))
 
 
 async def presenter_backend(ctx: Contexte, b: m.Backend) -> m.Backend:
@@ -192,12 +215,13 @@ async def socle_de_l_espace(ctx: Contexte, e: m.EspaceCloud) -> m.EspaceCloud:
     b = await backend_de_l_espace(ctx, e.id) or await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
     if b is None:
         return e
+    capacites = await capacites_du_socle(ctx, b)
     return e.model_copy(
         update={
             "backendId": b.id,
             "backendType": b.type,
             "isolation": ISOLATION.get(b.type),
-            "capacites": capacites_effectives(b),
+            "capacites": capacites,
         }
     )
 

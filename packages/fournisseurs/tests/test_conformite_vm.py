@@ -37,9 +37,11 @@ class FauxPve:
         self.groupes: dict[str, list[dict]] = {}
         self.archives: list[dict] = []
         self.restaurations: list[str] = []
+        self.executions: list[tuple[int, str]] = []  # (vmid, script) passés à l'agent QEMU
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
-        corps = {k: x[0] for k, x in parse_qs(req.content.decode()).items()}
+        multi = parse_qs(req.content.decode())
+        corps = {k: x[0] for k, x in multi.items()}
         chemin = req.url.path.removeprefix("/api2/json")
         self.appels.append((req.method, chemin, corps))
         p = chemin.strip("/").split("/")
@@ -140,6 +142,14 @@ class FauxPve:
         if reste[:1] == ["status"]:
             vm["status"] = "running" if reste[1] in ("start", "reboot") else "stopped"
             return tache()
+        if reste == ["agent", "exec"]:
+            assert multi["command"][:2] == ["/bin/sh", "-c"]
+            self.executions.append((vmid, multi["command"][2]))
+            return ok({"pid": len(self.executions)})
+        if reste == ["agent", "exec-status"]:
+            return ok({"exited": 1, "exitcode": 0, "out-data": "client\nremote x 1194\n"})
+        if reste == ["agent", "file-read"]:
+            return ok({"content": "server: https://127.0.0.1:6443\n"})
         if reste == ["agent", "network-get-interfaces"]:
             ips = [{"ip-address-type": "ipv4", "ip-address": f"10.0.0.{vmid}"}]
             return ok({"result": [{"name": "lo"}, {"name": "eth0", "ip-addresses": ips}]})
@@ -345,3 +355,53 @@ def test_proxmox_ip_publique_seconde_interface() -> None:
     with pytest.raises(erreurs.AppError) as e:
         pil.reserver_ip({}, None)  # plages épuisées
     assert e.value.statut == 409
+
+
+def test_proxmox_k3s_sur_vms_clonees() -> None:
+    from synelia_fournisseurs.kubernetes import PiloteKubernetes, PoolSpec, SpecCluster
+    from synelia_fournisseurs.proxmox import K8sProxmox
+
+    vms, faux = _proxmox()
+    k8s = K8sProxmox(vms.cfg, vms._http)
+    assert isinstance(k8s, PiloteKubernetes)
+    cl = k8s.creer(
+        SpecCluster(
+            "prod", maitres=3, pools=(PoolSpec("w", 2, gabarit_id="g1.large"),), cidr="10.9.0.0/24"
+        )
+    )
+    ids = cl["id"].split(";")
+    assert len(ids) == 5 and k8s.statut(cl["id"]) == "CREATE_COMPLETE"
+    scripts = [s for _, s in faux.executions]
+    premier = ids[0].split("/")[1]
+    assert "--cluster-init" in scripts[0] and "server --server https://10.0.0." in scripts[1]
+    assert all(f"agent --server https://10.0.0.{premier}:6443" in s for s in scripts[3:])
+    assert len({s.split("K3S_TOKEN=")[1].split()[0] for s in scripts}) == 1  # un seul jeton
+    w = faux.vms[int(ids[3].split("/")[1])]
+    assert w["config"]["cores"] == "4" and w["regles"][0]["source"] == "10.9.0.0/24"
+    assert k8s.kubeconfig(cl["id"]) == f"server: https://10.0.0.{premier}:6443\n"
+    k8s.supprimer(cl["id"])
+    assert k8s.statut(cl["id"]) == "DELETE_COMPLETE"
+    k8s.supprimer(cl["id"])  # idempotent
+
+
+def test_proxmox_passerelle_vpn() -> None:
+    from dataclasses import replace
+
+    from synelia_fournisseurs.espace import PiloteVpn, SpecVpn
+    from synelia_fournisseurs.proxmox import VpnProxmox
+
+    vms, faux = _proxmox()
+    spec = SpecVpn("prod", "10.20.0.0/24", "196.201.10.2/28@196.201.10.1", reseau_id="evnet")
+    with pytest.raises(erreurs.AppError) as e:
+        VpnProxmox(vms.cfg, vms._http).creer(spec)  # sans pont public : pas de passerelle
+    assert e.value.statut == 422
+    vpn = VpnProxmox(replace(vms.cfg, pont_public="vmbr1"), vms._http)
+    assert isinstance(vpn, PiloteVpn)
+    sec = vpn.creer(spec)
+    assert sec["vpn_endpoint"] == "196.201.10.2"
+    vm = faux.vms[int(sec["vpn_serveur_id"].split("/")[1])]
+    assert vm["config"]["ipconfig1"] == "ip=196.201.10.2/28,gw=196.201.10.1"
+    assert vm["regles"][0]["dport"] == "1194" and "-d 10.20.0.0/24" in faux.executions[0][1]
+    assert vpn.emettre_profil(sec, "alice", "196.201.10.2", "1194").startswith("client")
+    vpn.supprimer(sec)
+    assert int(sec["vpn_serveur_id"].split("/")[1]) not in faux.vms

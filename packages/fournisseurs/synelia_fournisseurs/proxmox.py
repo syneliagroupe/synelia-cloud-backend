@@ -28,6 +28,7 @@ import itertools
 import re
 import time
 from dataclasses import dataclass, field
+from shlex import quote as shq
 from typing import Any
 from urllib.parse import quote
 
@@ -36,7 +37,8 @@ from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 
 from synelia_fournisseurs import vm as v
-from synelia_fournisseurs.espace import SpecEspace
+from synelia_fournisseurs.espace import VPN, SpecEspace
+from synelia_fournisseurs.kubernetes import K8S
 from synelia_fournisseurs.reseau import IP_DEDIEE, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
@@ -56,10 +58,11 @@ class ConfigProxmox:
     pont_public: str | None = None  # pont relié au lien amont qui porte les plages publiques
     disque: str = "scsi0"
     pool: str | None = None  # pool Proxmox de l'Espace : la frontière de tenance (ACL)
-    zone_sdn: str = "synelia"
-    stockage_sauvegarde: str | None = (
-        None  # PBS ou stockage `backup` : vzdump hors de l'hôte  # zone SDN « simple » (SNAT, dnsmasq) où naissent les VNets
-    )
+    zone_sdn: str = "synelia"  # zone SDN « simple » (SNAT, dnsmasq) où naissent les VNets
+    stockage_sauvegarde: str | None = None  # PBS ou stockage `backup` : vzdump hors de l'hôte
+    # VMID du gabarit Linux (cloud-init + qemu-guest-agent) des appliances : nœuds k3s,
+    # passerelle VPN. Sans lui, le premier gabarit dont le nom dit ubuntu ou debian.
+    modele_linux: str | None = None
     gabarits: tuple[v.Gabarit, ...] = field(default_factory=tuple)
 
 
@@ -127,6 +130,56 @@ class _Pve:
 
     def _appliquer_sdn(self) -> None:
         self._attendre(self._api("PUT", "/cluster/sdn"))
+
+    # ── dans l'invité, par l'agent QEMU : ni SSH, ni IP publique ─────────
+    def executer(self, vm_id: str, script: str, delai_s: float = _ATTENTE_TACHE_S) -> str:
+        """Lance `script` en root et rend sa sortie. Attend que l'agent réponde (invité qui
+        démarre) ; un code de sortie non nul est une erreur."""
+        fin = time.monotonic() + delai_s
+        while True:
+            try:
+                r = self._api(
+                    "POST", self._qemu(vm_id) + "/agent/exec", command=["/bin/sh", "-c", script]
+                )
+                break
+            except erreurs.AppError as exc:
+                if exc.statut == 404 or time.monotonic() > fin:
+                    raise
+                time.sleep(5)
+        while time.monotonic() < fin:
+            s = self._api("GET", self._qemu(vm_id) + "/agent/exec-status", pid=r["pid"])
+            if s.get("exited"):
+                if s.get("exitcode"):
+                    raise erreurs.amont_indisponible(
+                        "proxmox",
+                        f"Commande en échec ({s['exitcode']}) : {(s.get('err-data') or '')[-300:]}",
+                    )
+                return s.get("out-data") or ""
+            time.sleep(2)
+        raise erreurs.amont_indisponible("proxmox", "Commande dans l'invité non terminée à temps.")
+
+    def lire_fichier(self, vm_id: str, chemin: str) -> str:
+        return (self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}).get(
+            "content", ""
+        )
+
+    def _modele_linux(self) -> str:
+        if self.cfg.modele_linux:
+            return self.cfg.modele_linux
+        for x in self._api("GET", f"/nodes/{self.cfg.noeud}/qemu") or []:
+            if x.get("template") and re.search(r"ubuntu|debian", x.get("name") or "", re.I):
+                return str(x["vmid"])
+        raise erreurs.amont_indisponible(
+            "proxmox", "Aucun gabarit Linux (ubuntu, debian) sur ce socle pour les appliances."
+        )
+
+    def _attendre_ip(self, vm_id: str, delai_s: float = 300) -> str:
+        fin = time.monotonic() + delai_s
+        while time.monotonic() < fin:
+            if ip := VmProxmox(self.cfg, self._http).ip_privee(vm_id):
+                return ip
+            time.sleep(5)
+        raise erreurs.amont_indisponible("proxmox", "L'agent QEMU ne donne pas d'adresse.")
 
 
 class VmProxmox(_Pve):
@@ -372,7 +425,8 @@ class VmProxmox(_Pve):
 class EspaceProxmox(_Pve):
     """Pool + groupe avec ACL sur le pool + VNet SDN et son sous-réseau. Isolation applicative."""
 
-    capacites: frozenset[str] = frozenset()  # pas de VPN : il faudrait une IP publique (phase IP)
+    # La passerelle elle-même est `VpnProxmox` ; il lui faut un pont public (cf. `cibles`).
+    capacites: frozenset[str] = frozenset({VPN})
 
     def creer(self, spec: SpecEspace) -> dict[str, str]:
         pool = f"espace-{_nom_dns(spec.code)}"[:40]
@@ -614,3 +668,154 @@ def _json(r: httpx.Response) -> bool:
 def _nom_dns(nom: str) -> str:
     """Proxmox n'accepte qu'un nom DNS valide pour une VM ou un instantané."""
     return re.sub(r"[^a-z0-9-]+", "-", nom.lower()).strip("-")[:60] or "vm"
+
+
+# ── appliances : des VM clonées du gabarit Linux, configurées par l'agent QEMU ──
+_GABARIT_CP = v.Gabarit("k8s-cp", "k8s-cp", 2, 4, 40)
+_GABARIT_VPN = v.Gabarit("vpn", "vpn", 1, 1, 10)
+_K3S = "curl -sfL https://get.k3s.io | K3S_TOKEN={jeton} sh -s - {role}"
+
+
+class K8sProxmox(_Pve):
+    """k3s sur des VM clonées (décision du 2026-12-04) : un serveur, ou trois en etcd
+    embarqué pour le mode HA, puis les workers. L'id du cluster est la liste de ses VM.
+
+    ponytail: installation synchrone (~5 à 10 min dans le thread du travail) et par
+    `get.k3s.io` : l'invité doit joindre Internet (SNAT de la zone). Un gabarit avec k3s
+    pré-installé et un dépôt local quand le volume le justifiera."""
+
+    est_reel = True
+    capacites = frozenset({K8S})
+
+    def creer(self, spec: Any) -> dict[str, str]:
+        import secrets as sec
+
+        vms = VmProxmox(self.cfg, self._http)
+        image, jeton = self._modele_linux(), sec.token_hex(24)
+        catalogue = {g.id: g for g in self.cfg.gabarits}
+        noeuds = [(f"{spec.nom}-cp{i}", _GABARIT_CP) for i in range(max(1, spec.maitres))]
+        for p in spec.pools:
+            g = catalogue.get(p.gabarit_id or "") or v.Gabarit(
+                p.nom, p.nom, p.vcpu, p.ram_go, p.disque_go
+            )
+            noeuds += [(f"{spec.nom}-{p.nom}-{j}", g) for j in range(p.noeuds)]
+        ids: list[str] = []
+        try:
+            for nom, g in noeuds:
+                vm = vms.creer(
+                    v.SpecVm(
+                        nom=nom,
+                        image_id=image,
+                        gabarit=g,
+                        reseau_id=spec.reseau_id,
+                        cles_ssh_publiques=spec.cles_ssh_publiques,
+                        etiquettes={**spec.etiquettes, "k8s": _nom_dns(spec.nom)},
+                    )
+                )
+                ids.append(vm.id)
+                if spec.cidr:  # API, kubelet, flannel : tout est ouvert entre nœuds de l'Espace
+                    self._api(
+                        "POST",
+                        self._qemu(vm.id) + "/firewall/rules",
+                        type="in",
+                        action="ACCEPT",
+                        source=spec.cidr,
+                        enable=1,
+                        comment="synelia:k8s",
+                    )
+            maitres = ids[: max(1, spec.maitres)]
+            ip = self._attendre_ip(maitres[0])
+            serveur = f"server --tls-san {ip} --write-kubeconfig-mode 600"
+            if len(maitres) > 1:
+                serveur += " --cluster-init"
+            self.executer(maitres[0], _K3S.format(jeton=jeton, role=serveur))
+            for m_id in maitres[1:]:
+                role = f"server --server https://{ip}:6443"
+                self.executer(m_id, _K3S.format(jeton=jeton, role=role))
+            for w_id in ids[len(maitres) :]:
+                role = f"agent --server https://{ip}:6443"
+                self.executer(w_id, _K3S.format(jeton=jeton, role=role))
+        except Exception:
+            for vm_id in ids:
+                try:
+                    vms.supprimer(vm_id)
+                except Exception:  # noqa: BLE001, S110 — best effort, l'erreur d'origine prime
+                    pass
+            raise
+        return {"id": ";".join(ids), "statut": "CREATE_COMPLETE"}
+
+    def statut(self, cluster_id: str) -> str:
+        vms = VmProxmox(self.cfg, self._http)
+        etats = [vms.statut(x) for x in cluster_id.split(";")]
+        if etats[0] == v.StatutVm.absente:
+            return "DELETE_COMPLETE"
+        if all(e == v.StatutVm.en_marche for e in etats):
+            return "CREATE_COMPLETE"
+        return "UPDATE_IN_PROGRESS" if v.StatutVm.en_cours in etats else "UPDATE_FAILED"
+
+    def supprimer(self, cluster_id: str) -> None:
+        vms = VmProxmox(self.cfg, self._http)
+        for vm_id in cluster_id.split(";"):
+            vms.supprimer(vm_id)
+
+    def kubeconfig(self, cluster_id: str) -> str | None:
+        cp = cluster_id.split(";", maxsplit=1)[0]
+        ip = self._attendre_ip(cp, delai_s=30)
+        brut = self.lire_fichier(cp, "/etc/rancher/k3s/k3s.yaml")
+        return brut.replace("https://127.0.0.1:6443", f"https://{ip}:6443")
+
+
+class VpnProxmox(_Pve):
+    """Passerelle OpenVPN de l'Espace : une VM clonée, configurée par l'agent QEMU, et une
+    adresse des plages publiques du socle sur `pont_public` (même script qu'OpenStack)."""
+
+    est_reel = True
+    capacites = frozenset({VPN})
+
+    def creer(self, spec: Any) -> dict[str, str]:
+        from synelia_openstack.openvpn_cloudinit import script_installation
+
+        if not self.cfg.pont_public:
+            raise erreurs.non_porte("Ce socle Proxmox n'a pas de pont public déclaré.", VPN)
+        vms = VmProxmox(self.cfg, self._http)
+        vm = vms.creer(
+            v.SpecVm(
+                nom=f"vpn-{spec.code}",
+                image_id=self._modele_linux(),
+                gabarit=_GABARIT_VPN,
+                reseau_id=spec.reseau_id,
+                cles_ssh_publiques=spec.cles_ssh_publiques,
+                etiquettes=spec.etiquettes,
+            )
+        )
+        try:
+            self.executer(vm.id, script_installation(spec.cidr))
+            self._api(
+                "POST",
+                self._qemu(vm.id) + "/firewall/rules",
+                type="in",
+                action="ACCEPT",
+                proto="udp",
+                dport="1194",
+                enable=1,
+                comment="synelia:vpn",
+            )
+            ReseauProxmox(self.cfg, self._http).associer_ip(spec.adresse, vm.id)
+        except Exception:
+            try:
+                vms.supprimer(vm.id)
+            except Exception:  # noqa: BLE001, S110 — best effort, l'erreur d'origine prime
+                pass
+            raise
+        return {"vpn_serveur_id": vm.id, "vpn_endpoint": spec.adresse.partition("/")[0]}
+
+    def emettre_profil(self, secrets: dict[str, str], nom: str, hote: str, port: str) -> str:
+        return self.executer(
+            secrets["vpn_serveur_id"],
+            f"export SYNELIA_VPN_PUBLIC_HOST={shq(hote)} SYNELIA_VPN_PUBLIC_PORT={shq(port)}; "
+            f"/usr/local/bin/synelia-vpn-issue-client {shq(nom)}",
+        )
+
+    def supprimer(self, secrets: dict[str, str]) -> None:
+        if vm_id := secrets.get("vpn_serveur_id"):
+            VmProxmox(self.cfg, self._http).supprimer(vm_id)

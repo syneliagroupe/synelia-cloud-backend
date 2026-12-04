@@ -1,9 +1,8 @@
 """Cloud-init pour la passerelle OpenVPN d'un Espace Cloud (accès nomade)."""
 
 
-def construire_cloud_init(cidr_espace: str, cle_publique_ssh: str) -> str:
-    """Installe OpenVPN + easy-rsa, pousse la route vers `cidr_espace`, expose un script d'émission
-    de profils client (`synelia-vpn-issue-client`) invoqué par l'API via SSH."""
+def _scripts(cidr_espace: str) -> tuple[str, str]:
+    """(installation, émission de profils) : OpenVPN + easy-rsa, route vers `cidr_espace`."""
     script_setup = f"""#!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -40,7 +39,7 @@ OVPN
 systemctl enable openvpn-server@server
 systemctl restart openvpn-server@server
 echo 1 > /proc/sys/net/ipv4/ip_forward
-iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE
+iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -d {cidr_espace} -j MASQUERADE
 iptables-save >/etc/iptables/rules.v4
 """
     script_issue = """#!/bin/bash
@@ -79,6 +78,25 @@ $(cat /etc/openvpn/ta.key)
 key-direction 1
 CFG
 """
+    return script_setup, script_issue
+
+
+def script_installation(cidr_espace: str) -> str:
+    """Le même travail en un script shell, pour un invité sans cloud-init libre (Proxmox,
+    lancé par l'agent QEMU) : pose le script d'émission, puis installe."""
+    setup, issue = _scripts(cidr_espace)
+    return (
+        "cat >/usr/local/bin/synelia-vpn-issue-client <<'SYNELIA_ISSUE'\n"
+        f"{issue}SYNELIA_ISSUE\n"
+        "chmod 0755 /usr/local/bin/synelia-vpn-issue-client\n"
+        f"bash <<'SYNELIA_SETUP'\n{setup}SYNELIA_SETUP\n"
+    )
+
+
+def construire_cloud_init(cidr_espace: str, cle_publique_ssh: str) -> str:
+    """Installe OpenVPN + easy-rsa, pousse la route vers `cidr_espace`, expose un script d'émission
+    de profils client (`synelia-vpn-issue-client`) invoqué par l'API via SSH."""
+    script_setup, script_issue = _scripts(cidr_espace)
     return (
         "#cloud-config\n"
         "disable_root: false\n"

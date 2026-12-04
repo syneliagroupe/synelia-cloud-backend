@@ -292,7 +292,7 @@ async def _defaire_tenance(ctx: Contexte, espace_id: str, contexte: dict) -> Non
 
     secrets = {**contexte, **(await depot.secrets(ctx, espace_id))}
     if secrets.get("vpn_serveur_id") or secrets.get("vpn_tunnel_id"):
-        await openvpn.supprimer_passerelle_openvpn(ctx, secrets)
+        await openvpn.supprimer_passerelle_openvpn(ctx, secrets, espace_id)
     await (await pilote_espace(ctx, espace_id, PiloteEspace)).supprimer(secrets)
 
 

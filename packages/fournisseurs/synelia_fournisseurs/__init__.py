@@ -3,7 +3,8 @@
 # Traduction des exceptions du SDK OpenStack (les pilotes Proxmox lèvent déjà des AppError).
 from synelia_openstack.erreurs import traduire
 
-from synelia_fournisseurs.espace import PiloteEspace, SpecEspace
+from synelia_fournisseurs.espace import PiloteEspace, PiloteVpn, SpecEspace, SpecVpn
+from synelia_fournisseurs.kubernetes import PiloteKubernetes, PoolSpec, SpecCluster
 from synelia_fournisseurs.registre import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.reseau import PiloteReseau, RegleFlux
 from synelia_fournisseurs.vm import Gabarit, ImageOs, PiloteVm, SpecVm, StatutVm, VmAmont
@@ -13,11 +14,16 @@ __all__ = [
     "Gabarit",
     "ImageOs",
     "PiloteEspace",
+    "PiloteKubernetes",
     "PiloteReseau",
     "PiloteVm",
+    "PiloteVpn",
+    "PoolSpec",
     "RegleFlux",
+    "SpecCluster",
     "SpecEspace",
     "SpecVm",
+    "SpecVpn",
     "StatutVm",
     "VmAmont",
     "cible_par_defaut",

@@ -107,7 +107,7 @@ async def lister_socles_disponibles(
                 type=b.type,
                 site=b.site,
                 isolation=cibles.ISOLATION[b.type],
-                capacites=cibles.capacites_effectives(b),
+                capacites=await cibles.capacites_du_socle(ctx, b),
                 ipPubliquesLibres=libres,
                 parDefaut=defaut is not None and b.id == defaut.id,
             )

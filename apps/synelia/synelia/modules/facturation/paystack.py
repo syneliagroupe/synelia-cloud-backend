@@ -51,9 +51,9 @@ def simule() -> bool:
     l'amont simulé, où retombe un déploiement à qui il manque ses identifiants OpenStack — et
     jamais avec une clé configurée."""
     from synelia_kernel.config import reglages
-    from synelia_openstack.fabrique import mode
 
-    return not cle_secrete() and reglages().simuler_socles and mode() == "simule"
+    r = reglages()
+    return not cle_secrete() and r.simuler_socles and r.fournisseur == "simule"
 
 
 def verifier_signature(corps_brut: bytes, signature: str | None) -> bool:

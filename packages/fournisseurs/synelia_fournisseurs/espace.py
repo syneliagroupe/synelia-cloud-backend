@@ -17,10 +17,10 @@ lui : pas de tenance à moitié faite dont personne n'a les identifiants.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-VPN = "vpn"  # passerelle OpenVPN de l'Espace (OpenStack : VM + IP flottante)
+VPN = "vpn"  # passerelle OpenVPN de l'Espace (OpenStack : VM + IP flottante ; Proxmox : VM + plage)
 
 
 @dataclass(frozen=True)
@@ -42,3 +42,28 @@ class PiloteEspace(Protocol):
 
     def creer(self, spec: SpecEspace) -> dict[str, str]: ...
     def supprimer(self, secrets: dict[str, str]) -> None: ...  # idempotent
+
+
+@dataclass(frozen=True)
+class SpecVpn:
+    code: str  # de l'Espace
+    cidr: str  # réseau annoncé aux clients
+    adresse: str  # IP publique tirée des plages du socle, `adresse/préfixe@passerelle`
+    reseau_id: str | None = None
+    cles_ssh_publiques: tuple[str, ...] = ()
+    etiquettes: dict[str, str] = field(default_factory=dict)
+
+
+@runtime_checkable
+class PiloteVpn(Protocol):
+    """La passerelle VPN comme pilote. Porté par Proxmox ; sur OpenStack, la passerelle vit
+    encore dans `modules/espaces/openvpn.py` (VM Nova + IP flottante + SSH).
+
+    ponytail: un seul chemin quand OpenStack passera lui aussi par ce port."""
+
+    type: str
+    capacites: frozenset[str]
+
+    def creer(self, spec: SpecVpn) -> dict[str, str]: ...  # vpn_serveur_id, vpn_endpoint
+    def emettre_profil(self, secrets: dict[str, str], nom: str, hote: str, port: str) -> str: ...
+    def supprimer(self, secrets: dict[str, str]) -> None: ...

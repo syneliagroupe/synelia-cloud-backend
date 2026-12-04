@@ -461,10 +461,9 @@ async def test_attendre_issue_ignore_un_inconnu_trop_tot(monkeypatch):
 
     lus = iter(["DELETE_COMPLETE", "CREATE_COMPLETE"])
 
-    class Amont:
-        def cluster_statut(self, _mid):
+    class Pilote:
+        async def statut(self, _mid):
             return next(lus)
 
-    monkeypatch.setattr(k8s_service, "amont", lambda: Amont())
     monkeypatch.setattr(k8s_service, "_DELAI_CREATION_SONDE_S", 0.01)
-    assert await k8s_service._attendre_issue_creation("x") == "CREATE_COMPLETE"
+    assert await k8s_service._attendre_issue_creation(Pilote(), "x") == "CREATE_COMPLETE"

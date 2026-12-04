@@ -110,7 +110,7 @@ def ecarts() -> Counter[tuple[str, str]]:
 TOLERES: dict[tuple[str, str], int] = {
     ("isinstance-sur-pilote", "bases/router.py"): 1,
     ("isinstance-sur-pilote", "espaces/openvpn.py"): 1,
-    ("isinstance-sur-pilote", "kubernetes/service.py"): 2,
+    ("isinstance-sur-pilote", "kubernetes/service.py"): 1,
     ("isinstance-sur-pilote", "projets/service.py"): 4,
     ("isinstance-sur-pilote", "reseau/service.py"): 2,
     ("isinstance-sur-pilote", "web_drive/service.py"): 2,
