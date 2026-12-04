@@ -400,3 +400,22 @@ async def test_prepaiement_simule_sans_paystack(client, monkeypatch):
     monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test")
     init = (await client.post("/v1/facturation/paystack/prepayer", json={"montant": 5000})).json()
     assert init["simule"] is False
+
+
+async def test_paiement_de_facture_simule(client, monkeypatch):
+    """Démo simulée : une facture se paie sans popup, au montant de la facture."""
+    from synelia_kernel.config import reglages
+
+    monkeypatch.delenv("PAYSTACK_SECRET_KEY", raising=False)
+    monkeypatch.setattr(reglages(), "simuler_socles", True)
+    fid = (await client.get("/v1/facturation/factures")).json()["donnees"][0]["id"]
+    init = (await client.post(f"/v1/facturation/factures/{fid}/paystack/initier")).json()
+    assert init["simule"] is True
+    r = await client.get(f"/v1/facturation/paystack/verifier/{init['reference']}")
+    assert r.status_code == 200 and r.json()["statut"] == "payee", r.text
+    facture = next(
+        f
+        for f in (await client.get("/v1/facturation/factures")).json()["donnees"]
+        if f["id"] == fid
+    )
+    assert facture["statut"] == "payee"

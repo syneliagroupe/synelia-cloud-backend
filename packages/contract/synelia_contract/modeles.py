@@ -1965,6 +1965,32 @@ class Incident(BaseModel):
     mises_a_jour: list[MisesAJourItem]
 
 
+class InitiationPaystack(BaseModel):
+    """
+    De quoi ouvrir la fenêtre de paiement Paystack côté client.
+    """
+
+    reference: Annotated[
+        str, Field(description="Référence propre à Synelia, à repasser à la vérification.")
+    ]
+    clePublique: Annotated[
+        str, Field(description="Clé publique Paystack ; vide quand Paystack n’est pas configuré.")
+    ]
+    montant: int
+    montantMineur: Annotated[
+        int, Field(description="Montant × 100 : ce que l’API Paystack attend, même en XOF.")
+    ]
+    devise: Literal["XOF", "EUR", "USD"]
+    email: str
+    canaux: Annotated[list[str], Field(description="`card`, `mobile_money`.")]
+    simule: Annotated[
+        bool | None,
+        Field(
+            description="Amont simulé, sans clé : pas de fenêtre de paiement, la vérification suffit."
+        ),
+    ] = None
+
+
 class InstanceParc(BaseModel):
     id: str
     orgId: str
@@ -5027,6 +5053,16 @@ class FacturationMoyensPaiementMoyenIdPatchRequest(BaseModel):
     libelle: str | None = None
 
 
+class FacturationPaystackPrepayerPostRequest(BaseModel):
+    montant: Annotated[int, Field(description="En XOF, supérieur à zéro.")]
+    libelle: str | None = None
+
+
+class FacturationPaystackVerifierReferenceGetResponse(BaseModel):
+    reference: str
+    statut: Literal["payee", "en_attente"]
+
+
 class FacturationPrepayeRechargementPostResponse(BaseModel):
     solde: int | None = None
     urlRedirection: str | None = None
@@ -5245,6 +5281,19 @@ class MoiPatchRequest(BaseModel):
     nom: str | None = None
     fonction: str | None = None
     telephone: str | None = None
+
+
+class MoiAppareilsPostRequest(BaseModel):
+    jeton: Annotated[str, Field(description="Jeton push Expo.")]
+    plateforme: Literal["ios", "android"]
+    nom: Annotated[str | None, Field(description="Nom lisible, « Pixel 9 de Awa ».")] = None
+
+
+class MoiAppareilsPostResponse(BaseModel):
+    id: str
+    plateforme: Literal["ios", "android"]
+    nom: str | None = None
+    enregistreLe: AwareDatetime
 
 
 class MoiClesSshGetResponse(RootModel[list[CleSshCompte]]):

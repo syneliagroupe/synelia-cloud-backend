@@ -12193,6 +12193,67 @@
         }
       }
     },
+    "/facturation/factures/{factureId}/paystack/initier": {
+      "post": {
+        "tags": [
+          "Facturation"
+        ],
+        "operationId": "initierPaiementPaystack",
+        "summary": "Préparer le paiement Paystack d’une facture",
+        "description": "Ne débite rien : rend la référence et la clé publique pour ouvrir la fenêtre de paiement. `409 facture_deja_payee` si la facture est déjà réglée.",
+        "x-rbac": "payment.update",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "factureId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant ou numéro de facture.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InitiationPaystack"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/facturation/factures/{factureId}/pdf": {
       "get": {
         "tags": [
@@ -12496,6 +12557,142 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/facturation/paystack/prepayer": {
+      "post": {
+        "tags": [
+          "Facturation"
+        ],
+        "operationId": "initierPrepaiementPaystack",
+        "summary": "Préparer un paiement Paystack sans facture",
+        "description": "Paiement exigé avant la création d’un Espace Cloud ou d’un domaine : aucune facture n’existe encore pour ce montant.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "montant": {
+                    "type": "integer",
+                    "format": "int32",
+                    "description": "En XOF, supérieur à zéro."
+                  },
+                  "libelle": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "montant"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InitiationPaystack"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/facturation/paystack/verifier/{reference}": {
+      "get": {
+        "tags": [
+          "Facturation"
+        ],
+        "operationId": "verifierPaiementPaystack",
+        "summary": "Vérifier un paiement Paystack",
+        "description": "Appelé au retour de la fenêtre de paiement : le backend revérifie auprès de Paystack, puis crédite. Public à dessein — c’est la vérification, pas l’appelant, qui fait foi.",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "reference",
+            "in": "path",
+            "required": true,
+            "description": "Référence rendue à l’initiation.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "reference": {
+                      "type": "string"
+                    },
+                    "statut": {
+                      "type": "string",
+                      "enum": [
+                        "payee",
+                        "en_attente"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "reference",
+                    "statut"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -18872,6 +19069,159 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/moi/appareils": {
+      "post": {
+        "tags": [
+          "Compte & organisation active"
+        ],
+        "operationId": "enregistrerUnAppareil",
+        "summary": "Enregistrer un appareil pour les notifications push",
+        "description": "Le jeton est celui d’Expo (`ExponentPushToken[…]`). Idempotent : réenregistrer le même jeton rend le même appareil, rattaché à l’utilisateur courant. Le jeton n’est jamais renvoyé.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "jeton": {
+                    "type": "string",
+                    "description": "Jeton push Expo."
+                  },
+                  "plateforme": {
+                    "type": "string",
+                    "enum": [
+                      "ios",
+                      "android"
+                    ]
+                  },
+                  "nom": {
+                    "type": "string",
+                    "description": "Nom lisible, « Pixel 9 de Awa »."
+                  }
+                },
+                "required": [
+                  "jeton",
+                  "plateforme"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "plateforme": {
+                      "type": "string",
+                      "enum": [
+                        "ios",
+                        "android"
+                      ]
+                    },
+                    "nom": {
+                      "type": "string"
+                    },
+                    "enregistreLe": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "plateforme",
+                    "enregistreLe"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/moi/appareils/{appareilId}": {
+      "delete": {
+        "tags": [
+          "Compte & organisation active"
+        ],
+        "operationId": "retirerUnAppareil",
+        "summary": "Ne plus notifier un appareil",
+        "description": "À appeler à la déconnexion de l’application mobile.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "appareilId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant rendu à l’enregistrement.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Supprimé. Aucun corps."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -47797,6 +48147,60 @@
           "services",
           "sites",
           "mises_a_jour"
+        ]
+      },
+      "InitiationPaystack": {
+        "type": "object",
+        "description": "De quoi ouvrir la fenêtre de paiement Paystack côté client.",
+        "properties": {
+          "reference": {
+            "type": "string",
+            "description": "Référence propre à Synelia, à repasser à la vérification."
+          },
+          "clePublique": {
+            "type": "string",
+            "description": "Clé publique Paystack ; vide quand Paystack n’est pas configuré."
+          },
+          "montant": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "montantMineur": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Montant × 100 : ce que l’API Paystack attend, même en XOF."
+          },
+          "devise": {
+            "type": "string",
+            "enum": [
+              "XOF",
+              "EUR",
+              "USD"
+            ]
+          },
+          "email": {
+            "type": "string"
+          },
+          "canaux": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`card`, `mobile_money`."
+          },
+          "simule": {
+            "type": "boolean",
+            "description": "Amont simulé, sans clé : pas de fenêtre de paiement, la vérification suffit."
+          }
+        },
+        "required": [
+          "reference",
+          "clePublique",
+          "montant",
+          "montantMineur",
+          "devise",
+          "email",
+          "canaux"
         ]
       },
       "Inscription": {

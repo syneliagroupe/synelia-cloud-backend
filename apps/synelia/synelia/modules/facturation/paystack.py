@@ -127,7 +127,7 @@ class _ContexteService:
 
 
 async def confirmer_paiement(
-    org_id: str, facture_id: str, *, montant_paye: int, moyen: str, reference: str
+    org_id: str, facture_id: str, *, montant_paye: int | None, moyen: str, reference: str
 ) -> bool:
     """Idempotent. Renvoie True si la facture vient d'être marquée payée, False si elle
     l'était déjà ou si son montant ne correspond pas (Paystack sandbox permet de fabriquer
@@ -141,7 +141,7 @@ async def confirmer_paiement(
             if facture.statut == "payee":
                 log.info("paystack.deja_payee", facture_id=facture_id, reference=reference)
                 return False
-            if montant_paye != facture.total:
+            if montant_paye is not None and montant_paye != facture.total:
                 log.warning(
                     "paystack.montant_incoherent",
                     facture_id=facture_id,
@@ -245,7 +245,7 @@ async def traiter_evenement_charge_reussie(donnees: dict[str, Any]) -> bool:
         return False
     canal = donnees.get("channel", "card")
     moyen = _MOYEN_PAR_CANAL.get(canal, "carte")
-    montant_paye = int(donnees.get("amount", 0)) // 100
+    montant_paye: int | None = int(donnees.get("amount") or 0) // 100
     if cible.startswith(f"{_MARQUEUR_PREPAIEMENT}."):
         montant_attendu = int(cible.split(".", 1)[1])
         if montant_paye != montant_attendu:
@@ -256,6 +256,9 @@ async def traiter_evenement_charge_reussie(donnees: dict[str, Any]) -> bool:
             )
             return False
         return await confirmer_prepaiement(org_id, montant_paye, moyen=moyen, reference=reference)
+    # Démo simulée : le montant de la facture fait foi (aucun paiement n'a eu lieu).
+    if donnees.get("simule") and simule():
+        montant_paye = None
     return await confirmer_paiement(
         org_id, cible, montant_paye=montant_paye, moyen=moyen, reference=reference
     )
@@ -267,8 +270,10 @@ async def verifier_aupres_de_paystack(reference: str) -> dict[str, Any] | None:
     secret = cle_secrete()
     if simule():
         decode = _decoder_reference(reference)
-        if decode is None or not decode[1].startswith(f"{_MARQUEUR_PREPAIEMENT}."):
-            return None  # ponytail: prépaiement seul ; une facture se paie hors démo
+        if decode is None:
+            return None
+        if not decode[1].startswith(f"{_MARQUEUR_PREPAIEMENT}."):  # une facture
+            return {"reference": reference, "status": "success", "simule": True}
         montant = int(decode[1].split(".", 1)[1])
         return {"reference": reference, "status": "success", "amount": montant * 100}
     if not secret:

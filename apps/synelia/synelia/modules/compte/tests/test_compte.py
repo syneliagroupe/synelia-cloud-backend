@@ -57,3 +57,15 @@ async def test_cles_ssh_du_compte(client):
     assert [c["id"] for c in (await client.get("/v1/moi/cles-ssh")).json()] == [cle["id"]]
     assert (await client.delete(f"/v1/moi/cles-ssh/{cle['id']}")).status_code == 204
     assert (await client.delete(f"/v1/moi/cles-ssh/{cle['id']}")).status_code == 404
+
+
+async def test_appareils_push(client):
+    corps = {"jeton": "ExponentPushToken[abc]", "plateforme": "android", "nom": "Pixel"}
+    r = await client.post("/v1/moi/appareils", json=corps)
+    assert r.status_code == 201, r.text
+    a = r.json()
+    assert "jeton" not in a and a["plateforme"] == "android" and a["enregistreLe"]
+    r = await client.post("/v1/moi/appareils", json={**corps, "nom": "Pixel 9"})
+    assert r.json()["id"] == a["id"] and r.json()["nom"] == "Pixel 9"  # idempotent
+    assert (await client.delete(f"/v1/moi/appareils/{a['id']}")).status_code == 204
+    assert (await client.delete(f"/v1/moi/appareils/{a['id']}")).status_code == 404

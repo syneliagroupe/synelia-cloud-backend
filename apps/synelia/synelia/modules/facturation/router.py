@@ -227,6 +227,7 @@ async def initier_paiement_paystack(
         # x100 — vérifié en sandbox : envoyer la valeur brute la divise par cent à l'affichage.
         "montantMineur": facture.total * 100,
         "canaux": ["card", "mobile_money"],
+        "simule": paystack.simule(),
     }
 
 
