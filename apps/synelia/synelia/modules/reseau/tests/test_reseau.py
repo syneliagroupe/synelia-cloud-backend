@@ -515,3 +515,87 @@ async def test_cycle_vpn(client):
 
     r = await client.delete(f"/v1/vpn/{tid}", params={"confirmation": "vpn-site-2"})
     assert r.status_code == 204
+
+
+def test_configuration_traefik() -> None:
+    """Ce que relit un répartiteur Traefik : membres actifs, santé, affinité, règles L7."""
+    from synelia_contract import modeles as m
+
+    from synelia.modules.reseau.traefik import configuration
+
+    lb = m.LoadBalancer.model_validate(
+        {
+            "id": "lb",
+            "espaceId": ESPACE,
+            "nom": "web",
+            "layer": "l7",
+            "exposure": "public",
+            "vip": "",
+            "algo": "weighted",
+            "sticky": "cookie",
+            "listeners": [{"protocole": "https", "port": 443}],
+            "pool": [
+                {"targetId": "a", "targetLabel": "a", "poids": 3, "sante": "ok"},
+                {"targetId": "b", "targetLabel": "b", "poids": 1, "sante": "drain"},
+                {"targetId": "c", "targetLabel": "c", "poids": 1, "sante": "ok"},
+            ],
+            "healthCheck": {
+                "protocole": "http",
+                "chemin": "/sante",
+                "intervalleS": 10,
+                "seuilKo": 3,
+                "seuilOk": 2,
+            },
+            "metriques": {
+                "rps": 0,
+                "p50": 0,
+                "p95": 0,
+                "p99": 0,
+                "taux4xx": 0,
+                "taux5xx": 0,
+                "connexions": 0,
+            },
+            "reglesL7": [{"hote": "api.example.ci", "cible": "a"}],
+        }
+    )
+    conf = configuration(lb, {"a": "10.0.0.5", "b": "10.0.0.6"})  # c : adresse inconnue
+    assert set(conf) == {"http"}
+    pool = conf["http"]["services"]["pool"]["loadBalancer"]
+    assert pool["servers"] == [{"url": "http://10.0.0.5:443", "weight": 3}]
+    assert pool["healthCheck"]["path"] == "/sante" and pool["sticky"]["cookie"]
+    regle = conf["http"]["routers"]["tcp-443-regle-0"]
+    assert regle["rule"] == "Host(`api.example.ci`)" and regle["service"] == "regle-0"
+    assert regle["tls"] == {"certResolver": "le"}
+
+
+async def test_configuration_traefik_exige_le_jeton(client):
+    from types import SimpleNamespace
+
+    from synelia_contract import modeles as m
+    from synelia_db.session import fabrique
+    from synelia_kernel.config import reglages
+
+    from synelia.depot import Depot
+    from synelia.deps.contexte import Contexte
+
+    assert (await _creer_lb(client, nom="lb-traefik", exposure="interne")).status_code == 202
+    lbid = next(
+        x["id"]
+        for x in (await client.get("/v1/load-balancers")).json()["donnees"]
+        if x["nom"] == "lb-traefik"
+    )
+    async with fabrique()() as s:
+        req = SimpleNamespace(headers={}, client=None, state=SimpleNamespace(correlation_id="-"))
+        ctx = Contexte(request=req, session=s, reglages=reglages(), correlation_id="-")
+        d = Depot("load_balancer", m.LoadBalancer, plateforme=True)
+        org = (await d.ligne(ctx, lbid)).org_id
+        await d.definir_secrets(ctx, lbid, {"traefik_jeton": "le-bon"})
+        await s.commit()
+
+    url = f"/v1/interne/lb/{org}/{lbid}/traefik"
+    for jeton in ("", "Bearer autre"):
+        r = await client.get(url, headers={"Authorization": jeton})
+        assert r.status_code == 401, r.text
+    r = await client.get(url, headers={"Authorization": "Bearer le-bon"})
+    assert r.status_code == 200 and "pool" in r.json()["http"]["services"], r.text
+    assert "/interne" not in (await client.get("/v1/openapi.json")).text

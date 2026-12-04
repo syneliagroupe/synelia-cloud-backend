@@ -39,7 +39,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import VPN, SpecEspace
 from synelia_fournisseurs.kubernetes import K8S
-from synelia_fournisseurs.reseau import IP_DEDIEE, RegleFlux
+from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
@@ -818,4 +818,149 @@ class VpnProxmox(_Pve):
 
     def supprimer(self, secrets: dict[str, str]) -> None:
         if vm_id := secrets.get("vpn_serveur_id"):
+            VmProxmox(self.cfg, self._http).supprimer(vm_id)
+
+
+TRAEFIK = "v3.8.0"  # 2026-11-23 ; une montée de version se fait en recréant le répartiteur
+
+
+def _point_entree(protocole: str, port: int) -> str:
+    return f"{'udp' if protocole == 'udp' else 'tcp'}-{port}"
+
+
+def _traefik_statique(spec: Any) -> str:
+    """Configuration statique : points d'entrée et fournisseur HTTP. Tout le reste (routeurs,
+    services, membres, santé) vient du portail à chaque lecture."""
+    import json
+
+    points = {
+        _point_entree(proto, port): {"address": f":{port}" + ("/udp" if proto == "udp" else "")}
+        for proto, port in spec.ecouteurs
+    }
+    conf: dict[str, Any] = {
+        "entryPoints": points,
+        "providers": {
+            "http": {
+                "endpoint": spec.url_config,
+                "pollInterval": "5s",
+                "headers": {"Authorization": f"Bearer {spec.jeton}"},
+            }
+        },
+    }
+    if any(proto == "https" for proto, _ in spec.ecouteurs):
+        conf["certificatesResolvers"] = {
+            "le": {"acme": {"storage": "/var/lib/traefik/acme.json", "tlsChallenge": {}}}
+        }
+    return json.dumps(conf)  # le YAML est un sur-ensemble du JSON : traefik.yml le lit
+
+
+def _script_traefik(spec: Any) -> str:
+    url = (
+        f"https://github.com/traefik/traefik/releases/download/{TRAEFIK}/"
+        f"traefik_{TRAEFIK}_linux_amd64.tar.gz"
+    )
+    return f"""set -eu
+mkdir -p /etc/traefik /var/lib/traefik
+if [ ! -x /usr/local/bin/traefik ]; then
+  curl -fsSL {shq(url)} | tar -xz -C /usr/local/bin traefik
+fi
+cat >/etc/traefik/traefik.yml <<'SYNELIA'
+{_traefik_statique(spec)}
+SYNELIA
+cat >/etc/systemd/system/traefik.service <<'SYNELIA'
+[Unit]
+Description=Traefik (configuré par Synelia Cloud)
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/bin/traefik --configFile=/etc/traefik/traefik.yml
+Restart=always
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+[Install]
+WantedBy=multi-user.target
+SYNELIA
+systemctl daemon-reload
+systemctl enable traefik
+systemctl restart traefik
+"""
+
+
+class LbProxmox(_Pve):
+    """Répartiteur Traefik : une VM clonée, configurée par l'agent QEMU, qui lit ses routeurs
+    et ses membres sur le portail (fournisseur HTTP). Sans haute disponibilité : une VM."""
+
+    est_reel = True
+    capacites = frozenset({LB})
+
+    def creer(self, spec: Any) -> dict[str, str]:
+        vms = VmProxmox(self.cfg, self._http)
+        if spec.adresse and not self.cfg.pont_public:
+            raise erreurs.non_porte("Ce socle Proxmox n'a pas de pont public déclaré.", LB)
+        vm = vms.creer(
+            v.SpecVm(
+                nom=f"lb-{spec.nom}",
+                image_id=self._modele_linux(),
+                gabarit=_GABARIT_VPN,
+                reseau_id=spec.reseau_id,
+                cles_ssh_publiques=spec.cles_ssh_publiques,
+                etiquettes=spec.etiquettes,
+            )
+        )
+        try:
+            prive = self._attendre_ip(vm.id)
+            self.executer(vm.id, _script_traefik(spec))
+            self._ouvrir_ecouteurs(vm.id, spec)
+            if spec.adresse:
+                ReseauProxmox(self.cfg, self._http).associer_ip(spec.adresse, vm.id)
+        except Exception:
+            try:
+                vms.supprimer(vm.id)
+            except Exception:  # noqa: BLE001, S110 — best effort, l'erreur d'origine prime
+                pass
+            raise
+        vip = spec.adresse.partition("/")[0] if spec.adresse else prive
+        return {"lb_vm_id": vm.id, "vip": vip, "lb_ip_privee": prive}
+
+    def ecouteurs(self, secrets: dict[str, str], spec: Any) -> None:
+        """Les points d'entrée sont statiques chez Traefik : on réécrit et on redémarre."""
+        vm_id = secrets["lb_vm_id"]
+        self.executer(vm_id, _script_traefik(spec))
+        regles = self._api("GET", self._qemu(vm_id) + "/firewall/rules") or []
+        for r in sorted(regles, key=lambda r: -int(r["pos"])):
+            if r.get("comment") == "synelia:lb":
+                self._api("DELETE", self._qemu(vm_id) + f"/firewall/rules/{r['pos']}")
+        self._ouvrir_ecouteurs(vm_id, spec)
+
+    def _ouvrir_ecouteurs(self, vm_id: str, spec: Any) -> None:
+        for proto, port in spec.ecouteurs:
+            self._api(
+                "POST",
+                self._qemu(vm_id) + "/firewall/rules",
+                type="in",
+                action="ACCEPT",
+                proto="udp" if proto == "udp" else "tcp",
+                dport=str(port),
+                source=None if spec.adresse else spec.cidr,
+                enable=1,
+                comment="synelia:lb",
+            )
+
+    def ouvrir_membre(self, vm_id: str, source: str, port: int, proto: str = "tcp") -> None:
+        """Le pare-feu d'une VM refuse tout en entrée : le répartiteur doit y être admis.
+        ponytail: la règle reste quand la cible quitte le pool ; elle n'admet que le
+        répartiteur, la retirer quand une cible changera souvent de pool."""
+        self._api(
+            "POST",
+            self._qemu(vm_id) + "/firewall/rules",
+            type="in",
+            action="ACCEPT",
+            proto="udp" if proto == "udp" else "tcp",
+            dport=str(port),
+            source=source,
+            enable=1,
+            comment="synelia:lb-membre",
+        )
+
+    def supprimer(self, secrets: dict[str, str]) -> None:
+        if vm_id := secrets.get("lb_vm_id"):
             VmProxmox(self.cfg, self._http).supprimer(vm_id)

@@ -4,15 +4,15 @@ OpenStack : réseaux Neutron dans le projet de l'Espace, groupes de sécurité N
 le port de la VM. Proxmox : un VNet SDN de plus dans la zone, et des **groupes de pare-feu de
 cluster** référencés par la VM (règle `type=group`). Proxmox n'a pas de « groupe distant » :
 une règle dont la cible est un autre groupe lève `422 non_porte` — seules les cibles CIDR
-passent. Les IP publiques et les load balancers ne sont pas dans ce port : capacités
-`ip_dediee` et `lb`, OpenStack seulement à ce jour.
+passent. Les IP publiques passent par ce port (`ip_dediee`) ; les load balancers Proxmox ont
+le leur, `PiloteLb` (Octavia vit encore dans `modules/reseau`).
 
 `existe()` rend `None` quand le pilote ne sait pas (simulé) : « inconnu » n'est pas « perdu ».
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
 
 IP_DEDIEE = "ip_dediee"
@@ -57,3 +57,31 @@ class PiloteReseau(Protocol):
     def liberer_ip(self, ip_id: str) -> None: ...
     def associer_ip(self, ip_id: str, vm_id: str) -> None: ...
     def dissocier_ip(self, ip_id: str, vm_id: str | None) -> None: ...
+
+
+@dataclass(frozen=True)
+class SpecLb:
+    nom: str
+    ecouteurs: tuple[tuple[str, int], ...]  # (protocole, port) : les points d'entrée
+    url_config: str  # où le répartiteur lit sa configuration (fournisseur HTTP de Traefik)
+    jeton: str  # porteur envoyé à chaque lecture de la configuration
+    reseau_id: str | None = None
+    cidr: str | None = None  # source admise quand le répartiteur est interne
+    adresse: str | None = None  # IP publique des plages (`adresse/préfixe@passerelle`)
+    cles_ssh_publiques: tuple[str, ...] = ()
+    etiquettes: dict[str, str] = field(default_factory=dict)
+
+
+@runtime_checkable
+class PiloteLb(Protocol):
+    """Un répartiteur que le portail configure par son API : sur Proxmox, une VM Traefik qui
+    relit sa configuration dynamique sur le portail toutes les 5 s (décision du 2026-12-04).
+    Le pilote ne pousse donc que ce qui est statique : points d'entrée, pare-feu, adresse."""
+
+    type: str
+    capacites: frozenset[str]
+
+    def creer(self, spec: SpecLb) -> dict[str, str]: ...  # lb_vm_id, vip, lb_ip_privee
+    def ecouteurs(self, secrets: dict[str, str], spec: SpecLb) -> None: ...
+    def ouvrir_membre(self, vm_id: str, source: str, port: int, proto: str = "tcp") -> None: ...
+    def supprimer(self, secrets: dict[str, str]) -> None: ...

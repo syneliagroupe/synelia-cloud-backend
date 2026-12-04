@@ -21,7 +21,7 @@ from synelia_kernel import erreurs
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import PiloteEspace, PiloteVpn
 from synelia_fournisseurs.kubernetes import PiloteKubernetes
-from synelia_fournisseurs.reseau import PiloteReseau
+from synelia_fournisseurs.reseau import PiloteLb, PiloteReseau
 
 
 @dataclass(frozen=True)
@@ -89,6 +89,12 @@ def _k8s(c: Cible) -> PiloteKubernetes:
     return KubernetesMagnum(MagnumOpenStack() if c.type == "openstack" else MagnumSimule(), c.type)
 
 
+def _lb_proxmox(c: Cible) -> PiloteLb:
+    from synelia_fournisseurs.proxmox import LbProxmox
+
+    return LbProxmox(c.config)
+
+
 def _vpn_proxmox(c: Cible) -> PiloteVpn:
     from synelia_fournisseurs.proxmox import VpnProxmox
 
@@ -105,6 +111,7 @@ PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     **{(t, PiloteReseau): _reseau for t in ("simule", "openstack", "proxmox")},
     **{(t, PiloteKubernetes): _k8s for t in ("simule", "openstack", "proxmox")},
     ("proxmox", PiloteVpn): _vpn_proxmox,
+    ("proxmox", PiloteLb): _lb_proxmox,
 }
 
 
@@ -173,6 +180,7 @@ def capacites_du_type(type_: str) -> frozenset[str]:
             px.ReseauProxmox,
             px.K8sProxmox,
             px.VpnProxmox,
+            px.LbProxmox,
         ),
         "simule": (si.VmSimulee, si.EspaceSimule, si.ReseauSimule, KubernetesMagnum),
     }

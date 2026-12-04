@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+from secrets import token_urlsafe
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
 from synelia_fournisseurs import PiloteReseau, RegleFlux
 from synelia_fournisseurs.reseau import IP_DEDIEE
 from synelia_kernel import erreurs
+from synelia_kernel.ids import nouvel_id
 from synelia_openstack import fournisseur
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
@@ -15,6 +18,7 @@ from synelia.cibles import adresse_libre, pilote_espace
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.reseau import traefik
 from synelia.travaux import Executeur, executeur
 
 depot_reseau = Depot("reseau", m.Reseau, libelle="Réseau")
@@ -55,6 +59,59 @@ async def _projet_id(ctx: Contexte, espace_id: str) -> str | None:
 
 async def pilote_reseau(ctx: Contexte, espace_id: str | None):
     return await pilote_espace(ctx, espace_id, PiloteReseau)
+
+
+async def pilote_lb(ctx: Contexte, espace_id: str | None):
+    """Le pilote de répartiteur du socle quand il en a un (Proxmox : Traefik), sinon `None` :
+    Octavia passe encore par `amont()`, plus bas."""
+    from synelia_fournisseurs import PiloteLb, pilote
+    from synelia_fournisseurs.registre import PILOTES
+
+    from synelia.cibles import cible_espace
+
+    if not espace_id:
+        return None
+    cible = await cible_espace(ctx, espace_id)
+    return pilote(cible, PiloteLb) if (cible.type, PiloteLb) in PILOTES else None
+
+
+async def spec_traefik(ctx: Contexte, lb: m.LoadBalancer, secrets_lb: dict[str, str]):
+    """Ce que la VM Traefik doit savoir : ses points d'entrée et où relire le reste."""
+    from synelia_fournisseurs import SpecLb
+
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    espace = await depot_espaces.obtenir(ctx, lb.espaceId)
+    r = ctx.reglages
+    return SpecLb(
+        nom=lb.nom,
+        ecouteurs=tuple((ln.protocole, ln.port) for ln in lb.listeners),
+        url_config=f"{r.url_publique}{r.prefixe_api}/interne/lb/{ctx.org_id}/{lb.id}/traefik",
+        jeton=secrets_lb["traefik_jeton"],
+        reseau_id=(await depot_espaces.secrets(ctx, lb.espaceId)).get("reseau_id"),
+        cidr=espace.cidr,
+        adresse=secrets_lb.get("lb_adresse") or None,
+        etiquettes={"org": ctx.org_id, "espace": lb.espaceId},
+    )
+
+
+async def configuration_traefik(
+    ctx: Contexte, org_id: str, lb_id: str, autorisation: str | None
+) -> dict:
+    """Lue par le répartiteur toutes les 5 s : jeton du répartiteur exigé, comparé en temps
+    constant. Les cibles sont relues ici, une VM qui change d'adresse suit sans action."""
+    lb = await depot_lb.trouver(ctx, lb_id, org_id=org_id)
+    jeton = (await depot_lb.secrets(ctx, lb_id, org_id=org_id)).get("traefik_jeton") if lb else None
+    recu = (autorisation or "").removeprefix("Bearer ")
+    if lb is None or not jeton or not hmac.compare_digest(recu.encode(), jeton.encode()):
+        raise erreurs.non_authentifie("Jeton de répartiteur invalide.")
+    vms = Depot("vm", m.Vm)
+    adresses: dict[str, str] = {}
+    for p in lb.pool:
+        vm = await vms.trouver(ctx, p.targetId, org_id=org_id)
+        if vm and (ip := _ip_privee(vm)):
+            adresses[p.targetId] = ip
+    return traefik.configuration(lb, adresses)
 
 
 async def _secrets_espace(ctx: Contexte, espace_id: str) -> dict[str, str]:
@@ -293,6 +350,16 @@ async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: lis
 
 async def supprimer_lb_amont(ctx: Contexte, lb_id_local: str) -> None:
     secrets = await depot_lb.secrets(ctx, lb_id_local)
+    if secrets.get("traefik_jeton"):
+        lb = await depot_lb.obtenir(ctx, lb_id_local)
+        if p := await pilote_lb(ctx, lb.espaceId):
+            await p.supprimer(secrets)
+        if ip_id := secrets.get("lb_ip_id"):
+            try:
+                await depot_ip.supprimer(ctx, ip_id)
+            except erreurs.AppError:
+                pass
+        return
     oid = secrets.get("octavia_lb_id")
     if oid:
         # `cascade=True` (côté NetworkOpenStack.supprimer_load_balancer) fait tomber avec lui
@@ -340,10 +407,18 @@ async def synchroniser_pool_amont(
                 # recréerait jamais de membre Octavia réel.
                 nouveaux_secrets[f"membre_{retire}"] = ""
 
+    p_lb = await pilote_lb(ctx, lb.espaceId) if secrets.get("lb_ip_privee") else None
+    proto = "udp" if lb.listeners and lb.listeners[0].protocole == "udp" else "tcp"
     items: list[m.PoolItem] = []
     for c in cibles:
         vm = await Depot("vm", m.Vm).trouver(ctx, c.targetId)
         label = vm.nom if vm else c.targetId
+        if p_lb and vm is not None and c.targetId not in anciens_ids:
+            # Traefik relit le pool sur le portail ; reste à l'admettre sur la cible.
+            from synelia.modules.vms.service import serveur_id
+
+            sid = await serveur_id(ctx, c.targetId)
+            await p_lb.ouvrir_membre(sid, secrets["lb_ip_privee"], port, proto)
         membre_id = secrets.get(f"membre_{c.targetId}")
         if pool_id and not membre_id and vm is not None:
             adresse = _ip_privee(vm)
@@ -388,6 +463,20 @@ def metriques_vides() -> m.Metriques:
     return m.Metriques(rps=0, p50=0, p95=0, p99=0, taux4xx=0, taux5xx=0, connexions=0)
 
 
+async def _cibles_initiales(ctx: Contexte, travail: Travail) -> None:
+    """Les cibles données à la création rejoignent le pool une fois le répartiteur posé."""
+    cibles_entree = (travail.entree or {}).get("cibles")
+    if not cibles_entree:
+        return
+    cibles = [
+        m.Cible2(targetId=c.get("targetId"), poids=c.get("poids"), drain=False)
+        for c in cibles_entree
+    ]
+    lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
+    pool = await synchroniser_pool_amont(ctx, lb, cibles)
+    await depot_lb.modifier(ctx, lb.id, {"pool": [p.model_dump() for p in pool]})
+
+
 @executeur("lb.create")
 class ExecuteurLbCreate(Executeur):
     compensable = True
@@ -396,6 +485,8 @@ class ExecuteurLbCreate(Executeur):
         if index == 1:
             lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
             entree = travail.entree or {}
+            if p := await pilote_lb(ctx, lb.espaceId):
+                return await self._traefik(ctx, travail, lb, p)
             from synelia.modules.espaces.service import depot as depot_espaces
 
             secrets_espace = await depot_espaces.secrets(ctx, lb.espaceId)
@@ -438,26 +529,42 @@ class ExecuteurLbCreate(Executeur):
                 await depot_lb.definir_secrets(ctx, lb.id, {"octavia_moniteur_id": mon["id"]})
                 # Si des cibles ont été fournies à la création, les ajouter au pool maintenant
                 # que le pool Octavia existe (sinon elles seraient ignorées).
-                cibles_entree = entree.get("cibles")
-                if cibles_entree:
-                    # Convertir les Cible en Cible2 (ajouter le champ drain par défaut)
-                    cibles = [
-                        m.Cible2(
-                            targetId=c.get("targetId"),
-                            poids=c.get("poids"),
-                            drain=False,
-                        )
-                        for c in cibles_entree
-                    ]
-                    # Actualiser le LB en base avec le pool synchronisé
-                    lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
-                    pool = await synchroniser_pool_amont(ctx, lb, cibles)
-                    await depot_lb.modifier(ctx, lb.id, {"pool": [p.model_dump() for p in pool]})
+                await _cibles_initiales(ctx, travail)
             c = dict(travail.contexte)
             c["vip"] = res["vip"]
             travail.contexte = c
             return f"Load balancer amont {res['id']} créé ({res['statut']})"
         return None
+
+    async def _traefik(self, ctx: Contexte, travail: Travail, lb: m.LoadBalancer, p) -> str:
+        """Proxmox : une VM Traefik qui relit routeurs et membres sur le portail. L'adresse
+        publique est inscrite avant la création (longue) pour qu'aucune autre réservation
+        ne la tire entre-temps."""
+        from synelia.cibles import adresse_libre
+
+        sec = {"traefik_jeton": token_urlsafe(32), "lb_adresse": ""}
+        if lb.exposure == "public":
+            adresse = await adresse_libre(ctx, lb.espaceId)
+            if adresse is None:
+                raise erreurs.conflit(
+                    "Plus aucune adresse libre dans les plages de ce socle pour le load balancer.",
+                    "plages_epuisees",
+                )
+            ip = m.IpPublique(
+                id=nouvel_id(),
+                espaceId=lb.espaceId,
+                adresse=adresse.partition("/")[0],
+                attachedTo=lb.id,
+                attachedLabel="Load balancer",
+            )
+            await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": adresse})
+            sec |= {"lb_adresse": adresse, "lb_ip_id": ip.id}
+        await depot_lb.definir_secrets(ctx, lb.id, sec)
+        res = await p.creer(await spec_traefik(ctx, lb, sec))
+        await depot_lb.definir_secrets(ctx, lb.id, res)
+        await _cibles_initiales(ctx, travail)
+        travail.contexte = {**travail.contexte, "vip": res["vip"]}
+        return f"Répartiteur Traefik {res['lb_vm_id']} créé"
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         lb = await depot_lb.obtenir(ctx, travail.cible_id or "")

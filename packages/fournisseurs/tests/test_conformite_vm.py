@@ -405,3 +405,52 @@ def test_proxmox_passerelle_vpn() -> None:
     assert vpn.emettre_profil(sec, "alice", "196.201.10.2", "1194").startswith("client")
     vpn.supprimer(sec)
     assert int(sec["vpn_serveur_id"].split("/")[1]) not in faux.vms
+
+
+def test_proxmox_repartiteur_traefik() -> None:
+    import json
+    from dataclasses import replace
+
+    from synelia_fournisseurs.proxmox import LbProxmox
+    from synelia_fournisseurs.reseau import PiloteLb, SpecLb
+
+    vms, faux = _proxmox()
+    spec = SpecLb(
+        "web",
+        (("https", 443), ("udp", 53)),
+        "https://api/v1/interne/lb/o/l/traefik",
+        "jeton",
+        reseau_id="evnet",
+        cidr="10.20.0.0/24",
+    )
+    lb = LbProxmox(vms.cfg, vms._http)
+    assert isinstance(lb, PiloteLb)
+    with pytest.raises(erreurs.AppError) as e:
+        lb.creer(replace(spec, adresse="196.201.10.3/28@196.201.10.1"))  # pas de pont public
+    assert e.value.statut == 422
+
+    sec = lb.creer(spec)  # interne : pas d'IP publique, écouteurs ouverts au seul réseau
+    vm = faux.vms[int(sec["lb_vm_id"].split("/")[1])]
+    assert sec["vip"] == sec["lb_ip_privee"] and "ipconfig1" not in vm["config"]
+    assert {(r["proto"], r["dport"], r["source"]) for r in vm["regles"]} == {
+        ("tcp", "443", "10.20.0.0/24"),
+        ("udp", "53", "10.20.0.0/24"),
+    }
+    script = faux.executions[-1][1]
+    statique = json.loads(script.split("<<'SYNELIA'\n")[1].split("\nSYNELIA")[0])
+    assert statique["providers"]["http"]["headers"]["Authorization"] == "Bearer jeton"
+    assert statique["entryPoints"]["udp-53"]["address"] == ":53/udp"
+    assert "le" in statique["certificatesResolvers"]
+
+    lb.ouvrir_membre(sec["lb_vm_id"], sec["lb_ip_privee"], 8080)
+    assert any(r["comment"] == "synelia:lb-membre" for r in vm["regles"])
+
+    lb.supprimer(sec)
+    assert int(sec["lb_vm_id"].split("/")[1]) not in faux.vms
+
+    vms, faux = _proxmox()
+    public = LbProxmox(replace(vms.cfg, pont_public="vmbr1"), vms._http)
+    sec = public.creer(replace(spec, adresse="196.201.10.3/28@196.201.10.1"))
+    vm = faux.vms[int(sec["lb_vm_id"].split("/")[1])]
+    assert sec["vip"] == "196.201.10.3" and vm["config"]["ipconfig1"].startswith("ip=196.201.10.3")
+    assert all("source" not in r for r in vm["regles"])  # public : ouvert à tous
