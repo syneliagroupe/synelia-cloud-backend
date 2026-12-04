@@ -4276,6 +4276,10 @@ class Volume(BaseModel):
     ephemere: bool
     iops: int
     montage: str | None = None
+    statut: Annotated[
+        Literal["creation", "disponible", "erreur"] | None,
+        Field(description="Absent : disponible."),
+    ] = None
 
 
 class VolumeCreation(BaseModel):

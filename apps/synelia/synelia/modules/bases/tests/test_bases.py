@@ -217,3 +217,62 @@ async def test_restauration_refuse_si_pitr_desactive(client_org):
     )
     assert r.status_code == 409, r.text
     assert r.json()["erreur"]["code"] == "pitr_desactive"
+
+
+async def test_base_sur_proxmox_pilotee_par_l_agent(client_org, monkeypatch):
+    """Espace sur Proxmox : une VM clonée, le moteur lancé par l'agent invité, le port ouvert
+    aux seules sources autorisées ; plus jamais un serveur Nova à côté."""
+    from synelia.modules.bases import service
+
+    class FauxHote:
+        def __init__(self) -> None:
+            self.crees, self.scripts, self.ouverts, self.supprimes = [], [], [], []
+
+        async def creer(self, nom, gabarit, reseau_id, etiquettes):
+            self.crees.append((nom, gabarit.vcpu, gabarit.ram_go))
+            return {"hote_id": "pve/301", "ip_privee": "10.20.0.7"}
+
+        async def executer(self, hote_id, script):
+            self.scripts.append(script)
+            return ""
+
+        async def ouvrir(self, hote_id, source, port):
+            self.ouverts.append((source, port))
+
+        async def supprimer(self, hote_id):
+            self.supprimes.append(hote_id)
+
+    faux = FauxHote()
+
+    async def _hote(ctx, espace_id):
+        return faux
+
+    monkeypatch.setattr(service, "hote", _hote)
+
+    def _nova(*a, **k):
+        raise AssertionError("Nova appelé pour un Espace Proxmox")
+
+    monkeypatch.setattr(service, "amont", _nova)
+    espace_id = await _espace(client_org)
+    corps = {
+        "espaceId": espace_id,
+        "nom": "pve-db",
+        "moteur": "mariadb",
+        "version": "11",
+        "palier": "s2",
+        "sourcesAutorisees": ["10.10.1.0/24"],
+    }
+    r = await client_org.post("/v1/bases", json=corps)
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+    bid = next(b["id"] for b in (await client_org.get("/v1/bases")).json()["donnees"])
+    assert faux.crees == [(f"db-{bid[:8]}", 2, 4)]
+    assert "docker run" in faux.scripts[0] and "mariadb:11" in faux.scripts[0]
+    assert faux.ouverts == [("10.10.1.0/24", 3306)]
+    assert (await client_org.get(f"/v1/bases/{bid}/identifiants")).json()["host"] == "10.20.0.7"
+
+    r = await client_org.post(f"/v1/bases/{bid}/identifiants/rotation", json={})
+    assert r.status_code == 424  # l'ancien mot de passe resterait valide sur le moteur
+
+    r = await client_org.delete(f"/v1/bases/{bid}", params={"confirmation": "pve-db"})
+    assert r.status_code == 202, r.text
+    assert faux.supprimes == ["pve/301"]

@@ -240,6 +240,15 @@ async def pilote_espace[P](ctx: Contexte, espace_id: str | None, port: type[P]):
     return pilote(await cible_espace(ctx, espace_id), port)
 
 
+async def pilote_espace_si[P](ctx: Contexte, espace_id: str | None, port: type[P]):
+    """Le pilote de ce port quand le socle de l'Espace le porte, sinon `None` : le module garde
+    alors son chemin historique (OpenStack, ou simulé)."""
+    from synelia_fournisseurs.registre import PILOTES
+
+    cible = await cible_espace(ctx, espace_id)
+    return pilote(cible, port) if (cible.type, port) in PILOTES else None
+
+
 async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
     """Un appel réel, en lecture, avec la connexion déposée : `424` si l'amont ne répond pas."""
     import asyncio

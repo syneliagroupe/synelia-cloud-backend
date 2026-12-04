@@ -55365,6 +55365,15 @@
           },
           "montage": {
             "type": "string"
+          },
+          "statut": {
+            "type": "string",
+            "enum": [
+              "creation",
+              "disponible",
+              "erreur"
+            ],
+            "description": "Absent : disponible."
           }
         },
         "required": [

@@ -197,7 +197,9 @@ async def rotationner_identifiants_base(
     # que l'ancien mot de passe (potentiellement fuité) vient d'être révoqué — cf. `web_hebergement.
     # executer_commande_vps`, même discipline (424 franc quand le canal d'exécution n'existe pas).
     base = await depot.obtenir(ctx, baseId)
-    if isinstance(service.amont(), ComputeOpenStack):
+    # ponytail: sur Proxmox l'agent invité pourrait appliquer le mot de passe (ALTER USER par
+    # moteur) ; refusé comme sur OpenStack tant qu'une rotation n'est pas demandée là-bas.
+    if await service.hote(ctx, base.espaceId) or isinstance(service.amont(), ComputeOpenStack):
         raise erreurs.amont_indisponible(
             "base (rotation moteur)",
             "Le mot de passe n'a pas été appliqué au moteur en cours d'exécution : aucun canal "

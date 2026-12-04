@@ -21,8 +21,7 @@ from secrets import token_urlsafe
 from typing import Any
 
 from synelia_contract import modeles as m
-from synelia_fournisseurs import Gabarit, PiloteHote, PiloteLb, PiloteVm, SpecLb, pilote
-from synelia_fournisseurs.registre import PILOTES
+from synelia_fournisseurs import Gabarit, PiloteHote, PiloteLb, PiloteVm, SpecLb
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id, slug_court
 
@@ -42,12 +41,10 @@ def _zone_id(ctx: Contexte) -> str | None:
 async def pilote_zone[P](ctx: Contexte, port: type[P]) -> Any:
     """Le pilote du socle de la zone VPS pour ce port, ou `None` quand la zone n'est pas sur
     un socle qui le porte (OpenStack : chemin Nova + SSH de `service.py`)."""
-    from synelia.cibles import cible_espace
+    from synelia.cibles import pilote_espace_si
 
-    if not (zid := _zone_id(ctx)):
-        return None
-    cible = await cible_espace(ctx, zid)
-    return pilote(cible, port) if (cible.type, port) in PILOTES else None
+    zid = _zone_id(ctx)
+    return await pilote_espace_si(ctx, zid, port) if zid else None
 
 
 async def partage_disponible(ctx: Contexte) -> bool:

@@ -26,15 +26,12 @@ def amont_cinder() -> BlockStorageSimule:
 
 async def bloc(ctx: Contexte, espace_id: str):
     """Le pilote de volumes du socle de l'Espace (Proxmox : disques de VM), sinon Cinder."""
-    from synelia_fournisseurs import PiloteVolume, pilote
-    from synelia_fournisseurs.registre import PILOTES
+    from synelia_fournisseurs import PiloteVolume
 
-    from synelia.cibles import cible_espace
+    from synelia.cibles import pilote_espace_si
 
-    cible = await cible_espace(ctx, espace_id)
-    if (cible.type, PiloteVolume) in PILOTES:
-        return pilote(cible, PiloteVolume).synchrone
-    return amont_cinder()
+    p = await pilote_espace_si(ctx, espace_id, PiloteVolume)
+    return p.synchrone if p is not None else amont_cinder()
 
 
 async def exiger_attache_si_besoin(ctx: Contexte, espace_id: str, vm_id: str | None) -> None:
