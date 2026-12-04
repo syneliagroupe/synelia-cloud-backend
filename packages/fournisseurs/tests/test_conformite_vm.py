@@ -454,3 +454,20 @@ def test_proxmox_repartiteur_traefik() -> None:
     vm = faux.vms[int(sec["lb_vm_id"].split("/")[1])]
     assert sec["vip"] == "196.201.10.3" and vm["config"]["ipconfig1"].startswith("ip=196.201.10.3")
     assert all("source" not in r for r in vm["regles"])  # public : ouvert à tous
+
+
+def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
+    from synelia_fournisseurs.proxmox import HoteProxmox
+    from synelia_fournisseurs.vm import Gabarit, PiloteHote
+
+    vms, faux = _proxmox()
+    hote = HoteProxmox(vms.cfg, vms._http)
+    assert isinstance(hote, PiloteHote)
+    h = hote.creer("paas-partage", Gabarit("p", "p", 4, 8, 80), "evnet", {"zone": "paas"})
+    vm = faux.vms[int(h["hote_id"].split("/")[1])]
+    assert h["ip_privee"] and str(vm["config"]["cores"]) == "4"
+    assert hote.executer(h["hote_id"], "docker ps").startswith("client")  # sortie du faux
+    hote.ouvrir(h["hote_id"], "10.0.0.9", 80)
+    assert vm["regles"][-1]["source"] == "10.0.0.9" and vm["regles"][-1]["dport"] == "80"
+    hote.supprimer(h["hote_id"])
+    assert int(h["hote_id"].split("/")[1]) not in faux.vms

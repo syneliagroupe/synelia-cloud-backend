@@ -9,6 +9,7 @@ from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
+from synelia_fournisseurs import PiloteHote
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import slug_court
@@ -21,7 +22,7 @@ from synelia_openstack.ssh import SshReel, SshSimule
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
-from synelia.modules.projets import entree_dev01
+from synelia.modules.projets import entree_dev01, hote_pve
 from synelia.modules.web_hebergement import service as web_heb
 from synelia.travaux import Executeur, executeur
 
@@ -83,6 +84,7 @@ INGRESS = [
 # rendant multi-VM, sans réécrire cette partie.
 
 RACINE_DOCKER_VM_PROJET = "/srv/synelia"
+CIBLES_DOCKER = ("vm", "vm_partagee")  # dédiée ou hôte partagé : mêmes services Compose
 GABARIT_PALIER_VM_PROJET = "starter"  # 1 vCPU / 2 Go — tient sur le lab quand le parc est saturé
 
 
@@ -130,14 +132,7 @@ def expose_http_vm(service: m.ServiceProjet) -> bool:
     return service.type != "base"
 
 
-def construire_cloud_init_vm_projet(cle_publique: str | None) -> str:
-    """`#cloud-config` d'une VM de projet en cible `vm` : Docker + Traefik (provider fichier —
-    même bug de compatibilité API Docker déjà rencontré et évité pour `web_hebergement`, cf.
-    son `construire_cloud_init`), sans aucun service par défaut. Chaque service du projet est
-    ajouté après coup par SSH (`_installer_service_vm`), exactement comme
-    `web_hebergement.ExecuteurSiteInstaller` installe une application supplémentaire sur une VM
-    d'hébergement déjà en service."""
-    compose = f"""services:
+COMPOSE_TRAEFIK_VM = f"""services:
   traefik:
     image: traefik:v3.5
     restart: unless-stopped
@@ -156,6 +151,15 @@ networks:
   synelia:
     name: synelia
 """
+
+
+def construire_cloud_init_vm_projet(cle_publique: str | None) -> str:
+    """`#cloud-config` d'une VM de projet en cible `vm` : Docker + Traefik (provider fichier —
+    même bug de compatibilité API Docker déjà rencontré et évité pour `web_hebergement`, cf.
+    son `construire_cloud_init`), sans aucun service par défaut. Chaque service du projet est
+    ajouté après coup par SSH (`_installer_service_vm`), exactement comme
+    `web_hebergement.ExecuteurSiteInstaller` installe une application supplémentaire sur une VM
+    d'hébergement déjà en service."""
     acces_ssh = (
         f"disable_root: false\nssh_authorized_keys:\n  - {cle_publique}\n" if cle_publique else ""
     )
@@ -168,7 +172,7 @@ networks:
         "  - docker-compose-v2\n"
         "write_files:\n"
         f"  - path: {RACINE_DOCKER_VM_PROJET}/docker-compose.yml\n"
-        "    content: |\n" + web_heb.indenter(compose, 6) + "\n"
+        "    content: |\n" + web_heb.indenter(COMPOSE_TRAEFIK_VM, 6) + "\n"
         f"{web_heb.DROP_IN_CONTAINERD}"
         "runcmd:\n"
         "  - systemctl daemon-reload\n"
@@ -178,7 +182,12 @@ networks:
 
 
 def construire_service_stack_vm(
-    service: m.ServiceProjet, image: str, env: dict[str, str], port: int, hote: str | None
+    service: m.ServiceProjet,
+    image: str,
+    env: dict[str, str],
+    port: int,
+    hote: str | None,
+    reseau: str = "synelia",
 ) -> tuple[str, str | None]:
     """`docker-compose.yml` (+ route Traefik si `hote`) pour un service de plus sur une VM de
     projet déjà en service — même patron que `web_hebergement.construire_site_stack`. Pas de
@@ -192,12 +201,12 @@ def construire_service_stack_vm(
     restart: unless-stopped
 {"    environment:\n" + lignes_env if env else ""}
     networks:
-      - synelia
+      - {reseau}
 
 networks:
-  synelia:
+  {reseau}:
     external: true
-    name: synelia
+    name: {reseau}
 """
     if not hote:
         return compose, None
@@ -454,6 +463,9 @@ async def _installer_service_vm(
     """Installe (ou réinstalle, idempotent) `service` comme service Docker Compose de plus sur
     la VM partagée du projet, par SSH — même patron que
     `web_hebergement.ExecuteurSiteInstaller`."""
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        await _installer_service_pve(ctx, service, projet, image)
+        return
     secrets_projet = await _assurer_vm_projet(ctx, projet)
     zone = await web_heb.zone_vps_secrets(ctx)
     cle_privee = zone.get("ssh_prive")
@@ -510,6 +522,35 @@ async def _installer_service_vm(
             )
 
 
+async def _installer_service_pve(
+    ctx: Contexte, service: m.ServiceProjet, projet: m.Projet, image: str
+) -> None:
+    """Zone sur Proxmox : même pile Compose, posée par l'agent invité (`hote_pve`)."""
+    env = env_projet(projet, service)
+    if service.type == "base" and service.moteur:
+        env = {**env, **env_base(service, await depot_service.secrets(ctx, service.id))}
+    hote = domaine_service_vm(service.id) if expose_http_vm(service) else None
+    compose, routage = construire_service_stack_vm(
+        service,
+        image,
+        env,
+        service.portConteneur or PORT_DEFAUT_SERVICE,
+        hote,
+        hote_pve.reseau_projet(projet),
+    )
+    route = f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/service-{service.id}.yml"
+    await hote_pve.installer_service(
+        ctx,
+        projet,
+        COMPOSE_TRAEFIK_VM,
+        dossier_service_vm(service.id),
+        compose,
+        (route, routage) if routage else None,
+        service.id,
+        hote,
+    )
+
+
 async def _appliquer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> bool:
     """Équivalent VM+Docker de `_appliquer_service_k8s` : installe réellement `service` comme
     conteneur Docker Compose sur la VM dédiée du projet (provisionnée au besoin). Renvoie si
@@ -522,6 +563,10 @@ async def _appliquer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet:
 
 
 async def _arreter_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        racine = dossier_service_vm(service.id)
+        await hote_pve.executer(ctx, projet, f"cd {racine} && docker compose stop")
+        return
     secrets_projet = await depot_projet.secrets(ctx, projet.id)
     ip = secrets_projet.get("vm_ssh_ip")
     if not secrets_projet.get("vm_serveur_id") or not ip:
@@ -546,6 +591,12 @@ async def journaux_service_vm(
     héberger plusieurs services : le seul journal honnête est celui du conteneur concerné, pas
     celui de toute la VM). Même discipline IP/clé que `_installer_service_vm` : 424 franc en
     réel si l'accès SSH backend manque, repli simulé sinon."""
+    conteneur = nom_conteneur_service_vm(service.id)
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        sortie = await hote_pve.executer(
+            ctx, projet, f"docker logs --tail {int(lignes)} {conteneur} 2>&1 || true"
+        )
+        return [ligne for ligne in (sortie or "").splitlines() if ligne]
     secrets_projet = await depot_projet.secrets(ctx, projet.id)
     if not secrets_projet.get("vm_serveur_id"):
         return []  # jamais provisionnée réellement (aucun service n'a jamais tourné) : rien à lire
@@ -571,6 +622,19 @@ async def journaux_service_vm(
 
 
 async def _supprimer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        await hote_pve.retirer_route(ctx, service.id)
+        racine = dossier_service_vm(service.id)
+        try:
+            await hote_pve.executer(
+                ctx,
+                projet,
+                f"cd {racine} 2>/dev/null && docker compose down -v; rm -rf {racine} "
+                f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/service-{service.id}.yml",
+            )
+        except Exception:  # noqa: BLE001, S110 — hôte injoignable : on purge quand même la fiche
+            pass
+        return
     try:
         secrets_service = await depot_service.secrets(ctx, service.id)
     except Exception:  # noqa: BLE001
@@ -603,6 +667,9 @@ async def _supprimer_vm_projet(ctx: Contexte, projet: m.Projet) -> None:
     contient plus aucun service (le router l'exige avant suppression) : plus aucune règle L7
     de service ne reste donc à défaire ici, seulement la VM elle-même et le pool/membre du
     load balancer partagé."""
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        await hote_pve.supprimer_hote_projet(ctx, projet)
+        return
     try:
         secrets = await depot_projet.secrets(ctx, projet.id)
     except Exception:  # noqa: BLE001
@@ -626,7 +693,7 @@ async def _supprimer_vm_projet(ctx: Contexte, projet: m.Projet) -> None:
 
 
 def hote_interne(service: m.ServiceProjet, projet: m.Projet) -> str:
-    if projet.cible == "vm":
+    if projet.cible in CIBLES_DOCKER:
         # Résoluble seulement entre conteneurs de la MÊME VM de projet (réseau Docker
         # `synelia`, DNS interne de Compose par nom de conteneur) — jamais depuis
         # l'extérieur, exactement la même portée qu'un `ClusterIP` Kubernetes en cible k8s.
@@ -879,7 +946,7 @@ class ExecuteurServiceCreate(Executeur):
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
         projet = await depot_projet.obtenir(ctx, service.projetId)
         try:
-            if projet.cible == "vm":
+            if projet.cible in CIBLES_DOCKER:
                 tourne = await _appliquer_service_vm(ctx, service, projet)
             else:
                 tourne = await _appliquer_service_k8s(ctx, service, projet)
@@ -899,7 +966,7 @@ class ExecuteurServiceStopped(Executeur):
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
         projet = await depot_projet.obtenir(ctx, service.projetId)
         image = image_service(service)
-        if image and projet.cible == "vm":
+        if image and projet.cible in CIBLES_DOCKER:
             await _arreter_service_vm(ctx, service, projet)
         elif image:
             # Ramène les réplicas à 0 plutôt que de supprimer le Deployment : un
@@ -920,7 +987,7 @@ class ExecuteurServiceDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
         projet = await depot_projet.obtenir(ctx, service.projetId)
-        if projet.cible == "vm":
+        if projet.cible in CIBLES_DOCKER:
             await _supprimer_service_vm(ctx, service, projet)
         else:
             await _retirer_entrees(ctx, lambda d: d.serviceId == service.id)
@@ -934,7 +1001,7 @@ class ExecuteurServiceDelete(Executeur):
 class ExecuteurProjetDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         projet = await depot_projet.obtenir(ctx, travail.cible_id or "")
-        if projet.cible == "vm":
+        if projet.cible in CIBLES_DOCKER:
             await _supprimer_vm_projet(ctx, projet)
         else:
             ids = {s.id for s in await depot_service.tous(ctx) if s.projetId == projet.id}

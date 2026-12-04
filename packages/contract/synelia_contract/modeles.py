@@ -2963,9 +2963,9 @@ class Projet(BaseModel):
         ),
     ] = None
     cible: Annotated[
-        Literal["vm", "k8s"] | None,
+        Literal["vm", "k8s", "vm_partagee"] | None,
         Field(
-            description="Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut) ou `vm` (une VM Nova dédiée, ses services en conteneurs Docker Compose). Fixée à la création."
+            description="Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut), `vm` (une VM Docker dédiée, ses services en conteneurs Docker Compose) ou `vm_partagee` : conteneurs Docker Compose sur l’hôte Docker partagé de la plateforme (réseau Docker propre au projet) ; moins cher, noyau partagé. Fixée à la création."
         ),
     ] = "k8s"
     variables: Annotated[
@@ -2991,7 +2991,7 @@ class ProjetCreation(BaseModel):
         Field(description="Cluster Kubernetes à rattacher, existant ou en cours de provisioning."),
     ] = None
     cible: Annotated[
-        Literal["vm", "k8s"] | None,
+        Literal["vm", "k8s", "vm_partagee"] | None,
         Field(
             description="Par défaut `k8s`. Ignoré en modification (non modifiable après création)."
         ),

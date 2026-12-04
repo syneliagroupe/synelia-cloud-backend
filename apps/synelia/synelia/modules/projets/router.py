@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Header, Response, status
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
@@ -13,10 +13,10 @@ from synelia_kernel.ids import jeton_opaque, nouvel_id
 
 from synelia.audit import journaliser
 from synelia.depot import Depot
-from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
 from synelia.modules.facturation.metrologie import mensuel
 from synelia.modules.modeles import service as modeles_service
-from synelia.modules.projets import entree_dev01
+from synelia.modules.projets import entree_dev01, hote_pve
 from synelia.modules.projets import service as s
 from synelia.modules.web_hebergement.sftp_dev01 import _edge_actif
 from synelia.travaux import demarrer_travail
@@ -27,6 +27,16 @@ router_projets = APIRouter(prefix="/projets")
 router_domaines = APIRouter(prefix="/domaines-applicatifs")
 router_zone = APIRouter(prefix="/zone-applicative")
 router_routage = APIRouter(prefix="/routage")
+# Hors contrat : seul le répartiteur Traefik de la zone PaaS (Proxmox) l'appelle, avec son jeton.
+router_interne = APIRouter(prefix="/interne", include_in_schema=False)
+
+
+@router_interne.get("/paas/traefik")
+async def lire_configuration_traefik_paas(
+    ctx: CtxMachine, authorization: str | None = Header(None)
+) -> dict[str, Any]:
+    return await hote_pve.configuration_traefik(ctx, authorization)
+
 
 PORT_DEFAUT = 8080
 
@@ -106,8 +116,13 @@ async def creer_projet(
         variables=[],
         cible=corps.cible or "k8s",
     )
+    if projet.cible == "vm_partagee" and not await hote_pve.partage_disponible(ctx):
+        raise erreurs.non_porte(
+            "L'hôte Docker partagé n'est pas encore disponible sur ce socle : choisissez une "
+            "VM dédiée ou Kubernetes."
+        )
     await s.depot_projet.creer(ctx, projet, parent_id=corps.espaceId)
-    if projet.cible == "vm":
+    if projet.cible in s.CIBLES_DOCKER:
         # Provisionnement paresseux : contrairement à un namespace Kubernetes (objet API sans
         # coût réel propre, créé ici sans attendre un premier service), la VM Nova dédiée
         # d'un projet en cible `vm` a un coût réel — elle n'est provisionnée qu'au premier
@@ -963,4 +978,4 @@ async def lister_regles_routage(
     )
 
 
-routers = [router_projets, router_domaines, router_zone, router_routage]
+routers = [router_projets, router_domaines, router_zone, router_routage, router_interne]

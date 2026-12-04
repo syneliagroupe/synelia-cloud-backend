@@ -7,13 +7,22 @@ from synelia_fournisseurs.espace import PiloteEspace, PiloteVpn, SpecEspace, Spe
 from synelia_fournisseurs.kubernetes import PiloteKubernetes, PoolSpec, SpecCluster
 from synelia_fournisseurs.registre import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.reseau import PiloteLb, PiloteReseau, RegleFlux, SpecLb
-from synelia_fournisseurs.vm import Gabarit, ImageOs, PiloteVm, SpecVm, StatutVm, VmAmont
+from synelia_fournisseurs.vm import (
+    Gabarit,
+    ImageOs,
+    PiloteHote,
+    PiloteVm,
+    SpecVm,
+    StatutVm,
+    VmAmont,
+)
 
 __all__ = [
     "Cible",
     "Gabarit",
     "ImageOs",
     "PiloteEspace",
+    "PiloteHote",
     "PiloteKubernetes",
     "PiloteLb",
     "PiloteReseau",

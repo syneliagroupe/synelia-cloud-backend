@@ -93,3 +93,19 @@ class PiloteVm(Protocol):
     def console(self, vm_id: str) -> str: ...
     def journaux(self, vm_id: str, lignes: int = 20) -> list[str]: ...
     def migrer(self, vm_id: str) -> str: ...  # rend l'hôte d'arrivée
+
+
+@runtime_checkable
+class PiloteHote(Protocol):
+    """Une VM Linux que le portail configure lui-même, sans SSH (agent invité) : hôte Docker
+    des projets PaaS. Proxmox seulement ; OpenStack garde son chemin cloud-init + SSH."""
+
+    type: str
+    capacites: frozenset[str]
+
+    def creer(
+        self, nom: str, gabarit: Gabarit, reseau_id: str | None, etiquettes: dict[str, str]
+    ) -> dict[str, str]: ...  # hote_id, ip_privee
+    def executer(self, hote_id: str, script: str) -> str: ...  # sortie ; échec = AppError
+    def ouvrir(self, hote_id: str, source: str, port: int) -> None: ...
+    def supprimer(self, hote_id: str) -> None: ...  # idempotent

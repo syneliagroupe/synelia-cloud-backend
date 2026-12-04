@@ -475,3 +475,33 @@ async def test_routage(client_org):
     assert len(corps["donnees"]) == 1
     assert corps["donnees"][0]["serviceNom"] == "web"
     assert corps["donnees"][0]["actif"] is True
+
+
+async def test_projet_hote_docker_partage(client_org, monkeypatch):
+    """`vm_partagee` : en simulation, le chemin simulé des VM de projet le joue ; sur le lab
+    OpenStack réel (zone hors Proxmox), refusé franchement en 422."""
+    from synelia_testing import sur_lab_reel
+
+    if sur_lab_reel():
+        pytest.skip("le lab réel refuse vm_partagee : couvert par la seconde moitié")
+    espace_id = await _espace(client_org)
+    corps = {"nom": "Partage", "espaceId": espace_id, "cible": "vm_partagee"}
+    r = await client_org.post("/v1/projets", json=corps)
+    assert r.status_code == 201 and r.json()["cible"] == "vm_partagee", r.text
+    r = await client_org.post(
+        f"/v1/projets/{r.json()['id']}/services",
+        json={
+            "nom": "web",
+            "type": "application",
+            "environnement": "production",
+            "ressources": {"cpu": 1, "ramMo": 512, "diskGo": 10},
+            "source": {"type": "image", "ref": "nginx:alpine"},
+        },
+    )
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+
+    from synelia_fournisseurs.simule import VmSimulee
+
+    monkeypatch.setattr(VmSimulee, "est_reel", True)  # comme le lab OpenStack réel
+    r = await client_org.post("/v1/projets", json={**corps, "nom": "Partage 2"})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", r.text

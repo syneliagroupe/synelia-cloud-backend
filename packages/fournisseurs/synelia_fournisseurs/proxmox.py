@@ -885,6 +885,49 @@ systemctl restart traefik
 """
 
 
+class HoteProxmox(_Pve):
+    """VM clonée du gabarit Linux que le portail pilote par l'agent invité : l'hôte Docker
+    d'un projet PaaS. Le pare-feu de la VM refuse tout en entrée sauf ce qu'on y ouvre."""
+
+    est_reel = True
+    capacites: frozenset[str] = frozenset()
+
+    def creer(
+        self, nom: str, gabarit: Any, reseau_id: str | None, etiquettes: dict[str, str]
+    ) -> dict[str, str]:
+        vms = VmProxmox(self.cfg, self._http)
+        vm = vms.creer(
+            v.SpecVm(
+                nom=nom,
+                image_id=self._modele_linux(),
+                gabarit=gabarit,
+                reseau_id=reseau_id,
+                etiquettes=etiquettes,
+            )
+        )
+        try:
+            return {"hote_id": vm.id, "ip_privee": self._attendre_ip(vm.id)}
+        except Exception:
+            vms.supprimer(vm.id)
+            raise
+
+    def ouvrir(self, hote_id: str, source: str, port: int) -> None:
+        self._api(
+            "POST",
+            self._qemu(hote_id) + "/firewall/rules",
+            type="in",
+            action="ACCEPT",
+            proto="tcp",
+            dport=str(port),
+            source=source,
+            enable=1,
+            comment="synelia:hote",
+        )
+
+    def supprimer(self, hote_id: str) -> None:
+        VmProxmox(self.cfg, self._http).supprimer(hote_id)
+
+
 class LbProxmox(_Pve):
     """Répartiteur Traefik : une VM clonée, configurée par l'agent QEMU, qui lit ses routeurs
     et ses membres sur le portail (fournisseur HTTP). Sans haute disponibilité : une VM."""

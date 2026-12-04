@@ -95,6 +95,12 @@ def _lb_proxmox(c: Cible) -> PiloteLb:
     return LbProxmox(c.config)
 
 
+def _hote_proxmox(c: Cible) -> v.PiloteHote:
+    from synelia_fournisseurs.proxmox import HoteProxmox
+
+    return HoteProxmox(c.config)
+
+
 def _vpn_proxmox(c: Cible) -> PiloteVpn:
     from synelia_fournisseurs.proxmox import VpnProxmox
 
@@ -112,6 +118,7 @@ PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     **{(t, PiloteKubernetes): _k8s for t in ("simule", "openstack", "proxmox")},
     ("proxmox", PiloteVpn): _vpn_proxmox,
     ("proxmox", PiloteLb): _lb_proxmox,
+    ("proxmox", v.PiloteHote): _hote_proxmox,
 }
 
 
