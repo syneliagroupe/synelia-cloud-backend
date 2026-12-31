@@ -14,7 +14,7 @@ class IdentiteSimule:
     def creer_domaine(self, nom: str) -> str:
         return f"dom-{nouvel_id()[:8]}"
 
-    def creer_projet(self, domaine_id: str, nom: str, region: str) -> str:
+    def creer_projet(self, domaine_id: str, nom: str) -> str:
         return f"proj-{nouvel_id()[:8]}"
 
     def poser_quotas(self, projet_id: str, vcpu: int, ram_go: int, stockage_to: float) -> None:
@@ -71,18 +71,18 @@ class IdentiteSimule:
 class IdentiteOpenStack(IdentiteSimule):
     """openstacksdk : Keystone + Neutron + quotas Nova/Cinder/Neutron."""
 
-    def _conn(self, region: str | None = None):
+    def _conn(self):
         from synelia_openstack.fabrique import connexion
 
-        return connexion(region)
+        return connexion()
 
     def creer_domaine(self, nom: str) -> str:
         c = self._conn()
         d = c.identity.find_domain(nom) or c.identity.create_domain(name=nom, enabled=True)
         return d.id
 
-    def creer_projet(self, domaine_id: str, nom: str, region: str) -> str:
-        c = self._conn(region)
+    def creer_projet(self, domaine_id: str, nom: str) -> str:
+        c = self._conn()
         p = c.identity.find_project(nom, domain_id=domaine_id) or c.identity.create_project(
             name=nom, domain_id=domaine_id, enabled=True
         )
@@ -212,8 +212,7 @@ class IdentiteOpenStack(IdentiteSimule):
     ) -> dict[str, str]:
         """Un utilisateur de service par projet (jamais d'humain dans Keystone), rôle `member`,
         puis une *application credential* scellée au projet : c'est elle que le backend utilisera."""
-        import openstack  # type: ignore[import-not-found]
-        from synelia_kernel.config import reglages
+        from synelia_openstack.fabrique import _ouvrir, cible_auth
 
         c = self._conn()
         projet = c.identity.get_project(projet_id)
@@ -231,17 +230,13 @@ class IdentiteOpenStack(IdentiteSimule):
         )
         role = c.identity.find_role("member") or c.identity.find_role("Member")
         c.identity.assign_project_role_to_user(projet, user, role)
-        r = reglages()
-        scope = openstack.connect(
-            load_yaml_config=False,
-            load_envvars=False,
+        scope = _ouvrir(
             auth_type="v3password",
-            auth_url=r.os_auth_url,
             username=nom,
             password=mdp,
             user_domain_id=dom,
             project_id=projet_id,
-            region_name=r.os_region,
+            **cible_auth(),
         )
         # Nom unique : évite le 409 Duplicate sur rejeu seed/pytest, et évite de lister/
         # supprimer les AC (certains déploiements Keystone renvoient 401 sur ce list).

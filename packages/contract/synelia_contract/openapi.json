@@ -46482,6 +46482,10 @@
             "format": "date-time",
             "description": "Date de dépôt du secret."
           },
+          "region": {
+            "type": "string",
+            "description": "OpenStack : région visée. Absente, `RegionOne`."
+          },
           "noeud": {
             "type": "string",
             "description": "Proxmox : nœud d’accueil."
@@ -46525,8 +46529,13 @@
             "description": "Accepté en écriture, chiffré, jamais renvoyé.",
             "writeOnly": true
           },
+          "region": {
+            "type": "string",
+            "description": "OpenStack : région visée. Absente, `RegionOne`."
+          },
           "noeud": {
-            "type": "string"
+            "type": "string",
+            "description": "Proxmox : nœud d’accueil."
           },
           "stockage": {
             "type": "string"

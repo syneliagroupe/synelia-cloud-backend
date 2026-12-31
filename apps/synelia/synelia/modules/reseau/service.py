@@ -14,7 +14,7 @@ from synelia_openstack import fournisseur, octavia
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 
-from synelia.cibles import adresse_libre, pilote_espace
+from synelia.cibles import adresse_libre, pilote_espace, sur_socle, sur_son_socle
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -264,7 +264,9 @@ async def associer_ip_amont(
             raise erreurs.non_porte(
                 "Sur ce socle, l'adresse d'un load balancer se choisit à sa création (exposition)."
             )
-        return await asyncio.to_thread(amont().associer_ip_flottante_lb_existante, fid, lb_id)
+        lb = await depot_lb.obtenir(ctx, cible_id)
+        async with sur_socle(ctx, lb.espaceId):
+            return await asyncio.to_thread(amont().associer_ip_flottante_lb_existante, fid, lb_id)
     from synelia.modules.vms.service import serveur_id
 
     await p.associer_ip(fid, await serveur_id(ctx, cible_id))
@@ -314,6 +316,7 @@ async def reconcilier_groupe(ctx: Contexte, groupe: m.GroupeSecurite) -> m.Group
     return groupe
 
 
+@sur_son_socle
 async def reconcilier_ip(ctx: Contexte, ip: m.IpPublique) -> m.IpPublique:
     """404 si Neutron ne connaît plus cette IP ; sinon, un détachement hors bande
     (port libéré côté Neutron alors que la fiche dit `attachedTo`) est reflété et
@@ -335,6 +338,7 @@ async def reconcilier_ip(ctx: Contexte, ip: m.IpPublique) -> m.IpPublique:
     return ip
 
 
+@sur_son_socle
 async def reconcilier_lb(ctx: Contexte, lb: m.LoadBalancer) -> m.LoadBalancer:
     """404 si Octavia ne connaît plus ce LB ; sinon la VIP réelle est reflétée et
     persistée quand elle a changé (même en `ERROR`/`OFFLINE` — état réel courant
@@ -414,9 +418,13 @@ async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: lis
 
 
 async def supprimer_lb_amont(ctx: Contexte, lb_id_local: str) -> None:
-    secrets = await depot_lb.secrets(ctx, lb_id_local)
+    await _supprimer_lb_amont(ctx, await depot_lb.obtenir(ctx, lb_id_local))
+
+
+@sur_son_socle
+async def _supprimer_lb_amont(ctx: Contexte, lb: m.LoadBalancer) -> None:
+    secrets = await depot_lb.secrets(ctx, lb.id)
     if secrets.get("traefik_jeton"):
-        lb = await depot_lb.obtenir(ctx, lb_id_local)
         if p := await pilote_lb(ctx, lb.espaceId):
             await p.supprimer(secrets)
         if ip_id := secrets.get("lb_ip_id"):
@@ -441,6 +449,7 @@ def _ip_privee(vm: m.Vm) -> str | None:
     return next((ip.adresse for ip in vm.ips if ip.type == "privee"), None)
 
 
+@sur_son_socle
 async def appliquer_lb(ctx: Contexte, lb: m.LoadBalancer, *, creation: bool = False) -> None:
     """Amène le répartiteur réel à l'état de `lb`, avant que la base ne le dise. Octavia est
     configuré ici ; Traefik relit le portail, il ne reste qu'à l'admettre sur les cibles."""
@@ -583,15 +592,16 @@ class ExecuteurLbCreate(Executeur):
             secrets_espace = await depot_espaces.secrets(ctx, lb.espaceId)
             # Octavia (création d'amphore incluse) : appel openstacksdk synchrone, souvent
             # lent — déchargé via `asyncio.to_thread` pour ne pas geler la boucle asyncio.
-            res = await asyncio.to_thread(
-                amont().creer_load_balancer,
-                projet_id=secrets_espace.get("projet_id"),
-                nom=lb.nom,
-                reseau_id=secrets_espace.get("reseau_id"),
-                layer=lb.layer,
-                exposure=lb.exposure,
-                listeners=[x.model_dump() for x in lb.listeners],
-            )
+            async with sur_socle(ctx, lb.espaceId):
+                res = await asyncio.to_thread(
+                    amont().creer_load_balancer,
+                    projet_id=secrets_espace.get("projet_id"),
+                    nom=lb.nom,
+                    reseau_id=secrets_espace.get("reseau_id"),
+                    layer=lb.layer,
+                    exposure=lb.exposure,
+                    listeners=[x.model_dump() for x in lb.listeners],
+                )
             secrets_lb = {"octavia_lb_id": res["id"]}
             if res.get("listener_id"):
                 secrets_lb["octavia_listener_id"] = res["listener_id"]

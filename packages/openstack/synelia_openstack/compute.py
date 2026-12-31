@@ -245,7 +245,6 @@ class ComputeOpenStack(ComputeSimule):
                     "ramGo": max(1, f.ram // 1024),
                     "diskGo": f.disk,
                     "famille": extra.get("synelia:famille", "generique"),
-                    "sitesDisponibles": ["ABJ"],
                 }
             )
         return out
@@ -270,7 +269,6 @@ class ComputeOpenStack(ComputeSimule):
                     "version": i.os_version or "",
                     "architecture": i.architecture or "x86_64",
                     "tailleGo": max(1, (i.size or 0) // 2**30),
-                    "sitesDisponibles": ["ABJ"],
                 }
             )
         return out

@@ -177,7 +177,7 @@ async def declarer_backend(
     if any(b.code == corps.code for b in await depot_backend.tous(ctx)):
         raise erreurs.nom_deja_pris(corps.code)
     b = m.Backend(
-        id=f"backend-{nouvel_id()[:8]}",
+        id=f"backend-{nouvel_id()[-12:]}",
         code=corps.code,
         type=corps.type,
         site=corps.site,
@@ -202,6 +202,10 @@ async def tester_backend(
 ) -> Any:  # noqa: N803
     b = await depot_backend.obtenir(ctx, backendId)
     resultat = await cibles.tester_backend(ctx, b)
+    if (absentes := resultat.pop("absentes", None)) is not None:
+        await depot_backend.definir_secrets(ctx, b.id, {"absentes": " ".join(absentes)})
+    if b.type == "openstack" and (releve := await cibles.capacite_openstack(ctx, b)):
+        await depot_backend.modifier(ctx, b.id, releve)
     # Un Proxmox naît sans capacité : le premier test réussi la relève. Une capacité déjà
     # saisie (grappe de plusieurs nœuds) n'est jamais écrasée.
     if b.type == "proxmox" and not b.capacite.vcpu:
@@ -1292,6 +1296,13 @@ async def _refuser_demenagement(ctx: Contexte, placements: list) -> None:
 
     for p in placements:
         actuel = await backend_de_l_espace(ctx, p.espaceId)
+        if p.espaceId == ctx.reglages.vps_zone_espace_id and await cibles.openstack_du_socle(
+            ctx, await depot_backend.trouver(ctx, p.backendId)
+        ):
+            raise erreurs.non_porte(
+                "La zone web partagée vit sur l'OpenStack de la plateforme ou sur Proxmox VE, "
+                "pas sur un OpenStack déclaré avec sa propre connexion."
+            )
         ancien = actuel.id if actuel else service.BACKEND_REEL_ID
         vms = select(func.count()).where(
             Ressource.type == "vm",
