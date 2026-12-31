@@ -91,10 +91,11 @@ async def etape(ctx: Contexte, travail: Travail, installation: str, index: int) 
     if type_ == "web_drive":
         hote = (await drive.depot.obtenir(ctx, id_)).hote
         hebergement_id = (await drive.depot.secrets(ctx, id_))["hebergement_id"]
+        await web.attendre_reponse(ctx, hebergement_id, hote)
     else:
         site = await web.depot_sites.obtenir(ctx, id_)
-        hote, hebergement_id = site.hote, site.hebergementId
-    await web.attendre_reponse(ctx, hebergement_id, hote)
+        hote = site.hote
+        await web.attendre_site(ctx, site)
     # Ici et non dans `terminer` : une publication ratée doit être défaite comme le reste.
     await _deleguer(ctx, travail, id_, installer.terminer)
     return f"{hote} répond"

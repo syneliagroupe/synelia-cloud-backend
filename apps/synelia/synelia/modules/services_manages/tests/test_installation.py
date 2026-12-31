@@ -126,8 +126,10 @@ async def test_commande_installe_puis_retire(client_org, vps, slug):
 
 
 @pytest.mark.parametrize("slug", ["prestashop", "drive-pro"])
-@pytest.mark.parametrize("panne", ["docker compose up", "curl"])
+@pytest.mark.parametrize("panne", ["docker compose up", "curl", "127.0.0.1/admin-"])
 async def test_installation_ratee_est_defaite_puis_relancee(client_org, vps, slug, panne):
+    if slug != "prestashop" and "admin-" in panne:
+        pytest.skip("seul PrestaShop a un dossier d'administration à lui")
     await _heberger(client_org)
     vps.panne = panne
     r = await _commander(client_org, slug)
@@ -177,3 +179,14 @@ async def test_demo_simulee_sans_hebergement(client_org, monkeypatch):
     monkeypatch.setattr(reglages(), "simuler_socles", True)
     r = await _commander(client_org, "wordpress", domaine=None)
     assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+
+
+async def test_site_pose_depuis_le_web_cloud_attend_que_l_application_reponde(client_org, vps):
+    await _heberger(client_org)
+    hid = (await client_org.get("/v1/web/hebergements")).json()["donnees"][0]["id"]
+    corps = {"hebergementId": hid, "site": {"hote": f"moodle.{DOMAINE}", "type": "php"}}
+    vps.panne = "curl"
+    r = await client_org.post("/v1/web/sites", json=corps)
+    assert r.json()["statut"] == "rolled_back", r.json()
+    vps.panne = None
+    assert (await client_org.post("/v1/web/sites", json=corps)).json()["statut"] == "done"
