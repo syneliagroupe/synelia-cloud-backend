@@ -11,6 +11,7 @@ from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.bases import service
 from synelia.modules.bases.service import PORTS, depot
+from synelia.modules.observabilite.mesures import series_ressource
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/bases", tags=["Bases managées"])
@@ -191,14 +192,6 @@ async def rotationner_identifiants_base(
     )
 
 
-_SERIES_BASE: tuple[tuple[str, str], ...] = (
-    ("cpu", "%"),
-    ("ram", "Go"),
-    ("disque", "Go"),
-    ("connexions", "conn"),
-)
-
-
 @router.get(
     "/{baseId}/metriques",
     response_model=m.BasesBaseIdMetriquesGetResponse,
@@ -208,16 +201,7 @@ async def obtenir_metriques_base(
     baseId: str, fenetre: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     await depot.obtenir(ctx, baseId)
-    fen = fenetre if fenetre in ("24h", "7j", "30j") else "24h"
-    # Pas d'intégration de supervision temps réel pour les bases managées aujourd'hui (même
-    # limite que services_manages) : on déclare les séries attendues, avec `fenetre` honorée,
-    # plutôt qu'un stub vide qui ignore le paramètre. Aucun point historique n'est encore
-    # disponible tant qu'aucun amont de métriques n'est branché.
-    series = [
-        m.Serie(metrique=metrique, unite=unite, fenetre=fen, points=[])
-        for metrique, unite in _SERIES_BASE
-    ]
-    return m.BasesBaseIdMetriquesGetResponse(series=series)
+    return {"series": await series_ressource(ctx, baseId, fenetre, "base_managee")}
 
 
 @router.post(

@@ -5,11 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from synelia_contract import modeles as m
-from synelia_db.modeles import Travail
+from synelia_kernel import pdf
 
 from synelia.depot import Depot
-from synelia.deps.contexte import Contexte
-from synelia.travaux import Executeur, executeur
 
 detenteur_bac = Depot("bac_a_sable", m.BacASable, libelle="Bac à sable", champ_nom="statut")
 detenteur_progression = Depot(
@@ -20,10 +18,26 @@ detenteur_progression = Depot(
 )
 
 
-@executeur("docs.bac_a_sable")
-class ExecuteurBacASable(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        await detenteur_bac.definir_statut(ctx, travail.cible_id or "", "actif")
+def certificat(
+    nom: str, email: str, parcours: dict[str, Any], prog: m.ProgressionFormation
+) -> bytes:
+    """Attestation de suivi. Elle dit ce que la plateforme sait : des modules cochés par la
+    personne elle-même, pas un examen."""
+    assert prog.termine is not None
+    return pdf.document(
+        "Attestation de suivi de formation",
+        [
+            f"Participant : {nom} ({email})",
+            f"Parcours : {parcours['titre']}",
+            f"Terminé le : {prog.termine:%d/%m/%Y}",
+            "",
+            "Modules marqués comme terminés par le participant :",
+            *(f"- {mo['titre']}" for mo in parcours["modules"]),
+            "",
+            "Ce document constate un suivi déclaré par le participant sur Synelia Cloud. "
+            "Aucun examen n'a été passé : il ne vaut ni certification ni diplôme.",
+        ],
+    )
 
 
 PARCOURS: list[dict[str, Any]] = [
@@ -34,7 +48,7 @@ PARCOURS: list[dict[str, Any]] = [
         "niveau": "debutant",
         "publicVise": ["org_admin", "espace_admin"],
         "dureeMinutes": 120,
-        "certifiant": True,
+        "certifiant": False,
         "modules": [
             {
                 "slug": "mod-premiers-pas",
@@ -42,7 +56,6 @@ PARCOURS: list[dict[str, Any]] = [
                 "format": "article",
                 "dureeMinutes": 15,
                 "articleId": "kb-01",
-                "bacASableRequis": True,
             },
             {
                 "slug": "mod-espace",
@@ -50,7 +63,6 @@ PARCOURS: list[dict[str, Any]] = [
                 "format": "atelier",
                 "dureeMinutes": 30,
                 "articleId": "kb-01",
-                "bacASableRequis": True,
             },
             {
                 "slug": "mod-vm",
@@ -58,7 +70,6 @@ PARCOURS: list[dict[str, Any]] = [
                 "format": "atelier",
                 "dureeMinutes": 30,
                 "articleId": "kb-02",
-                "bacASableRequis": True,
             },
             {
                 "slug": "mod-securite",
@@ -77,7 +88,7 @@ PARCOURS: list[dict[str, Any]] = [
         "niveau": "intermediaire",
         "publicVise": ["org_admin", "super_admin"],
         "dureeMinutes": 180,
-        "certifiant": True,
+        "certifiant": False,
         "modules": [
             {
                 "slug": "mod-membres",
@@ -140,7 +151,7 @@ PARCOURS: list[dict[str, Any]] = [
 SECTIONS: list[dict[str, Any]] = [
     {
         "titre": "Prise en main",
-        "articles": ["Créer un Espace Cloud", "Lancer une VM", "Bac à sable"],
+        "articles": ["Créer un Espace Cloud", "Lancer une VM"],
     },
     {"titre": "Administration", "articles": ["Gérer les membres", "Facturation", "Support"]},
     {"titre": "Sécurité", "articles": ["Second facteur", "Clés SSH", "Sauvegardes"]},
