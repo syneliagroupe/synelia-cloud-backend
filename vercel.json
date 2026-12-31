@@ -1,6 +1,11 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
+  "git": {
+    "deploymentEnabled": {
+      "claude/**": false
+    }
+  },
   "installCommand": "uv sync --no-dev",
   "buildCommand": "",
   "functions": {
