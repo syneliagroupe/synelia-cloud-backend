@@ -444,7 +444,9 @@ def test_proxmox_passerelle_vpn() -> None:
     assert sec["vpn_endpoint"] == "196.201.10.2"
     vm = faux.vms[int(sec["vpn_serveur_id"].split("/")[1])]
     assert vm["config"]["ipconfig1"] == "ip=196.201.10.2/28,gw=196.201.10.1"
-    assert vm["regles"][0]["dport"] == "500,1194,4500" and "-d 10.20.0.0/24" in faux.executions[0][1]
+    assert (
+        vm["regles"][0]["dport"] == "500,1194,4500" and "-d 10.20.0.0/24" in faux.executions[0][1]
+    )
     assert vpn.emettre_profil(sec, "alice", "196.201.10.2", "1194").startswith("client")
     vpn.supprimer(sec)
     assert int(sec["vpn_serveur_id"].split("/")[1]) not in faux.vms

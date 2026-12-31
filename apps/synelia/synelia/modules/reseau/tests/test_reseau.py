@@ -439,24 +439,17 @@ async def test_cycle_load_balancer(client):
     r = await client.get(f"/v1/load-balancers/{lbid}")
     assert r.status_code == 200 and r.json()["exposure"] == "public"
 
-    r = await client.patch(
-        f"/v1/load-balancers/{lbid}",
-        json={
-            "espaceId": ESPACE,
-            "nom": "lb-api-2",
-            "layer": "l7",
-            "exposure": "interne",
-            "algo": "least_conn",
-        },
-    )
-    assert r.status_code == 200 and r.json()["exposure"] == "interne"
+    corps = {"espaceId": ESPACE, "nom": "lb-api-2", "layer": "l7", "exposure": "public"}
+    r = await client.patch(f"/v1/load-balancers/{lbid}", json={**corps, "algo": "least_conn"})
+    assert r.status_code == 200 and r.json()["algo"] == "least_conn", r.text
 
     # Modifier sans renommer : le nom du LB lui-même n'est pas « déjà pris ».
-    r = await client.patch(
-        f"/v1/load-balancers/{lbid}",
-        json={"espaceId": ESPACE, "nom": "lb-api-2", "layer": "l7", "exposure": "public"},
-    )
-    assert r.status_code == 200 and r.json()["exposure"] == "public", r.text
+    r = await client.patch(f"/v1/load-balancers/{lbid}", json=corps)
+    assert r.status_code == 200 and r.json()["algo"] == "least_conn", r.text
+
+    # L'adresse est posée à la création : changer d'exposition n'aurait aucun effet.
+    r = await client.patch(f"/v1/load-balancers/{lbid}", json={**corps, "exposure": "interne"})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
 
     r = await client.put(
         f"/v1/load-balancers/{lbid}/pool",
@@ -546,7 +539,7 @@ def test_configuration_traefik() -> None:
             "vip": "",
             "algo": "weighted",
             "sticky": "cookie",
-            "listeners": [{"protocole": "https", "port": 443}],
+            "listeners": [{"protocole": "HTTPS", "port": 443}],
             "pool": [
                 {"targetId": "a", "targetLabel": "a", "poids": 3, "sante": "ok"},
                 {"targetId": "b", "targetLabel": "b", "poids": 1, "sante": "drain"},
@@ -568,17 +561,27 @@ def test_configuration_traefik() -> None:
                 "taux5xx": 0,
                 "connexions": 0,
             },
-            "reglesL7": [{"hote": "api.example.ci", "cible": "a"}],
+            "reglesL7": [
+                {"hote": "api.example.ci", "cible": "a"},
+                {"chemin": "/admin/*", "cible": "refus-403"},
+                {"entete": "X-Canary: oui", "cible": "b"},
+            ],
         }
     )
     conf = configuration(lb, {"a": "10.0.0.5", "b": "10.0.0.6"})  # c : adresse inconnue
     assert set(conf) == {"http"}
     pool = conf["http"]["services"]["pool"]["loadBalancer"]
-    assert pool["servers"] == [{"url": "http://10.0.0.5:443", "weight": 3}]
+    assert pool["servers"] == [{"url": "http://10.0.0.5:80", "weight": 3}]
     assert pool["healthCheck"]["path"] == "/sante" and pool["sticky"]["cookie"]
     regle = conf["http"]["routers"]["tcp-443-regle-0"]
     assert regle["rule"] == "Host(`api.example.ci`)" and regle["service"] == "regle-0"
     assert regle["tls"] == {"certResolver": "le"}
+    refus = conf["http"]["routers"]["tcp-443-regle-1"]
+    assert refus["rule"] == "PathPrefix(`/admin`)" and refus["priority"] < regle["priority"]
+    assert refus["middlewares"] == ["refus-403"] and "refus-403" in conf["http"]["middlewares"]
+    canari = conf["http"]["routers"]["tcp-443-regle-2"]
+    assert canari["rule"] == "Header(`X-Canary`, `oui`)"
+    assert canari["service"] == "pool"  # cible en drainage : le pool commun répond
 
 
 async def test_configuration_traefik_exige_le_jeton(client):
