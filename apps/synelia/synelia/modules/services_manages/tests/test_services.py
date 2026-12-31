@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pytest
+from synelia.modules.audit.service import details_lus
+from synelia_db.modeles import Audit
 from synelia_kernel.config import reglages
 
 CORPS = {
@@ -86,6 +88,15 @@ async def test_cycle_souscription(client_org, demo):
         f"/v1/services/{sid}/configuration", json={"valeurs": {"motDePasseObligatoire": True}}
     )
     assert r.status_code == 200 and r.json()["configuration"]["slug"] == "drive-pro"
+
+    r = await client_org.get("/v1/audit")
+    assert r.status_code == 200 and any(
+        "motDePasseObligatoire" in (e.get("detail") or "") for e in r.json()["donnees"]
+    )
+    # Les lignes d'avant portent une liste, et le journal ne se réécrit pas.
+    assert details_lus(Audit(details=["motDePasseObligatoire"])) == {
+        "champs": ["motDePasseObligatoire"]
+    }
 
     r = await client_org.get(f"/v1/services/{sid}/configuration")
     assert r.status_code == 200
