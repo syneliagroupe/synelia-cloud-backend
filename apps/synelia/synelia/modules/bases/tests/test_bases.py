@@ -1,5 +1,14 @@
 """Bases managées : cycle de vie, identifiants, réplicas, restauration."""
 
+import base64
+import re
+import subprocess
+
+import pytest
+from synelia.modules.bases import installation as inst
+from synelia.modules.bases import service
+from synelia_kernel import erreurs
+from synelia_openstack.compute import ComputeSimule
 from synelia_testing import connexion_lab, corriger_amont, sur_lab_reel
 
 
@@ -82,7 +91,7 @@ async def test_cycle_base(client_org):
 
     r = await client_org.post(
         f"/v1/bases/{bid}/restauration",
-        json={"instant": "2026-09-01T10:00:00Z", "nomCible": "app-prod-restore"},
+        json={"instant": "2026-01-01T10:00:00Z", "nomCible": "app-prod-restore"},
     )
     assert r.status_code == 202 and r.json()["statut"] == "done"
 
@@ -92,8 +101,11 @@ async def test_cycle_base(client_org):
     r = await client_org.delete(f"/v1/bases/{bid}", params={"confirmation": "app-prod"})
     assert r.status_code == 202 and r.json()["statut"] == "done"
 
+    # La base restaurée est une autre base, que la suppression de l'originale ne touche pas.
     r = await client_org.get("/v1/bases")
-    assert r.json()["pagination"]["total"] == 0
+    assert [(b["nom"], b["statut"]) for b in r.json()["donnees"]] == [
+        ("app-prod-restore", "running")
+    ]
 
 
 async def test_rotation_identifiants_refuse_franchement_en_amont_reel(client_org, monkeypatch):
@@ -211,66 +223,342 @@ async def test_restauration_refuse_si_pitr_desactive(client_org):
 
     r = await client_org.post(
         f"/v1/bases/{bid}/restauration",
-        json={"instant": "2026-09-01T10:00:00Z", "nomCible": "sans-pitr-restore"},
+        json={"instant": "2026-01-01T10:00:00Z", "nomCible": "sans-pitr-restore"},
     )
     assert r.status_code == 409, r.text
     assert r.json()["erreur"]["code"] == "pitr_desactive"
 
 
-async def test_base_sur_proxmox_pilotee_par_l_agent(client_org, monkeypatch):
-    """Espace sur Proxmox : une VM clonée, le moteur lancé par l'agent invité, le port ouvert
-    aux seules sources autorisées ; plus jamais un serveur Nova à côté."""
-    from synelia.modules.bases import service
+class FauxHote:
+    """Un socle Proxmox dont chaque VM répond comme `base.sh etat`. `echecs` : opération →
+    raison de l'échec ; `refus` : méthodes que la plateforme refuse."""
 
-    class FauxHote:
-        def __init__(self) -> None:
-            self.crees, self.scripts, self.ouverts, self.supprimes = [], [], [], []
+    def __init__(self) -> None:
+        self.crees, self.scripts, self.ouverts, self.supprimes, self.tailles = [], [], [], [], []
+        self.op: dict[str, tuple[str, str]] = {}  # hôte → (opération, son identifiant)
+        self.echecs: dict[str, str] = {}
+        self.refus: set[str] = set()
+        self.service = "ok"
 
-        async def creer(self, nom, gabarit, reseau_id, etiquettes):
-            self.crees.append((nom, gabarit.vcpu, gabarit.ram_go))
-            return {"hote_id": "pve/301", "ip_privee": "10.20.0.7"}
+    def _refuser(self, quoi):
+        if quoi in self.refus:
+            raise erreurs.amont_indisponible("proxmox", f"{quoi} refusé")
 
-        async def executer(self, hote_id, script):
-            self.scripts.append(script)
-            return ""
+    async def creer(self, nom, gabarit, reseau_id, etiquettes, source=None):
+        self._refuser("creer")
+        n = len(self.crees) + 1
+        self.crees.append((nom, gabarit.vcpu, gabarit.ram_go, source))
+        return {"hote_id": f"pve/30{n}", "ip_privee": f"10.20.0.{n}"}
 
-        async def ouvrir(self, hote_id, source, port):
-            self.ouverts.append((source, port))
+    async def executer(self, hote_id, script):
+        self._refuser("executer")
+        if script == inst.ETAT:
+            operation, op = self.op[hote_id]
+            raison = self.echecs.get(operation, "")
+            etat = "echec" if raison else "ok"
+            return (
+                f"SYNELIA-BASE ts=9999999999 op={op} etat={etat} service={self.service} "
+                f"depuis=1767261600 raison={raison}\n"
+            )
+        self.scripts.append(script)
+        self.op[hote_id] = (
+            re.findall(r"base\.sh faire (\w+)", script)[-1],
+            re.search(r"^OP=(\S+?)'?$", script, re.M)[1],
+        )
+        return ""
 
-        async def supprimer(self, hote_id):
-            self.supprimes.append(hote_id)
+    async def ouvrir(self, hote_id, source, port):
+        self.ouverts.append((hote_id, source, port))
 
+    async def redimensionner(self, hote_id, gabarit):
+        self._refuser("redimensionner")
+        self.tailles.append((hote_id, gabarit.vcpu, gabarit.ram_go, gabarit.disque_go))
+
+    async def supprimer(self, hote_id):
+        self.supprimes.append(hote_id)
+
+
+@pytest.fixture
+def pve(monkeypatch):
     faux = FauxHote()
 
     async def _hote(ctx, espace_id):
         return faux
 
-    monkeypatch.setattr(service, "hote", _hote)
-
     def _nova(*a, **k):
         raise AssertionError("Nova appelé pour un Espace Proxmox")
 
+    monkeypatch.setattr(service, "hote", _hote)
     monkeypatch.setattr(service, "amont", _nova)
-    espace_id = await _espace(client_org)
+    monkeypatch.setattr(service, "_PAUSE_S", 0)
+    return faux
+
+
+async def _creer(client_org, **autres) -> tuple[dict, dict]:
+    """La demande de création et la base qui en sort."""
     corps = {
-        "espaceId": espace_id,
+        "espaceId": await _espace(client_org),
         "nom": "pve-db",
         "moteur": "mariadb",
-        "version": "11",
+        "version": "11.4",
         "palier": "s2",
-        "sourcesAutorisees": ["10.10.1.0/24"],
+        "pitr": True,
+        **autres,
     }
     r = await client_org.post("/v1/bases", json=corps)
-    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
-    bid = next(b["id"] for b in (await client_org.get("/v1/bases")).json()["donnees"])
-    assert faux.crees == [(f"db-{bid[:8]}", 2, 4)]
-    assert "docker run" in faux.scripts[0] and "mariadb:11" in faux.scripts[0]
-    assert faux.ouverts == [("10.10.1.0/24", 3306)]
-    assert (await client_org.get(f"/v1/bases/{bid}/identifiants")).json()["host"] == "10.20.0.7"
+    assert r.status_code == 202, r.text
+    return corps, await _base(client_org, corps["nom"])
 
-    r = await client_org.post(f"/v1/bases/{bid}/identifiants/rotation", json={})
+
+async def _base(client_org, nom: str) -> dict:
+    return next(b for b in (await client_org.get("/v1/bases")).json()["donnees"] if b["nom"] == nom)
+
+
+async def _dernier_travail(client_org, type_: str) -> dict:
+    ts = (await client_org.get("/v1/travaux?parPage=100")).json()["donnees"]
+    return next(t for t in ts if t["type"] == type_)
+
+
+async def test_base_sur_proxmox_pilotee_par_l_agent(client_org, pve):
+    """Espace sur Proxmox : une VM clonée, le moteur lancé par l'agent invité, le port ouvert
+    aux seules sources autorisées ; plus jamais un serveur Nova à côté."""
+    _, base = await _creer(client_org, sourcesAutorisees=["10.10.1.0/24"], replicas=1)
+    assert base["statut"] == "running" and base["replicas"] == 1
+    assert pve.crees[0] == (f"db-{base['id'][:8]}", 2, 4, None)
+    assert "MOTEUR=mariadb\nVERSION=11.4" in pve.scripts[0]
+    # Le réplica : ouvert aux mêmes sources, et la primaire ouverte à lui seul.
+    assert pve.ouverts == [
+        ("pve/301", "10.10.1.0/24", 3306),
+        ("pve/302", "10.10.1.0/24", 3306),
+        ("pve/301", "10.20.0.2/32", 3306),
+        ("pve/302", "10.20.0.1/32", 3306),
+    ]
+    assert "faire repliquer 10.20.0.1" in pve.scripts[1] and "ROLE=replica" in pve.scripts[1]
+    ident = (await client_org.get(f"/v1/bases/{base['id']}/identifiants")).json()
+    assert ident["host"] == "10.20.0.1"
+
+    r = await client_org.post(f"/v1/bases/{base['id']}/identifiants/rotation", json={})
     assert r.status_code == 424  # l'ancien mot de passe resterait valide sur le moteur
 
-    r = await client_org.delete(f"/v1/bases/{bid}", params={"confirmation": "pve-db"})
+    r = await client_org.delete(f"/v1/bases/{base['id']}", params={"confirmation": "pve-db"})
     assert r.status_code == 202, r.text
-    assert faux.supprimes == ["pve/301"]
+    assert sorted(pve.supprimes) == ["pve/301", "pve/302"]
+
+
+@pytest.mark.parametrize("panne", ["creer", "executer", "moteur"])
+async def test_creation_en_echec_ne_laisse_ni_vm_ni_base_en_service(client_org, pve, panne):
+    if panne == "moteur":
+        pve.echecs["installer"] = "L'image mariadb:11.4 n'a pas pu être téléchargée."
+    else:
+        pve.refus.add(panne)
+    _, base = await _creer(client_org)
+    assert base["statut"] == "degraded"
+    t = await _dernier_travail(client_org, "base.create")
+    assert t["statut"] == "rolled_back"
+    assert ("téléchargée" if panne == "moteur" else "refusé") in t["erreur"]["message"]
+    assert pve.supprimes == ([] if panne == "creer" else ["pve/301"])
+
+
+async def test_replica_refuse_par_le_moteur_laisse_la_primaire(client_org, pve):
+    _, base = await _creer(client_org)
+    pve.echecs["repliquer"] = "La copie depuis la primaire a échoué."
+    r = await client_org.post(f"/v1/bases/{base['id']}/replicas", json={})
+    assert r.json()["statut"] == "rolled_back" and "copie" in r.json()["erreur"]["message"]
+    apres = await _base(client_org, "pve-db")
+    assert apres["statut"] == "running" and apres["replicas"] == 0
+    assert pve.supprimes == ["pve/302"]
+    r = await client_org.post(f"/v1/bases/{base['id']}/replicas", json={"site": "ailleurs"})
+    assert r.status_code == 422
+
+
+async def test_restauration_sur_une_nouvelle_instance(client_org, pve):
+    _, base = await _creer(client_org)
+    url = f"/v1/bases/{base['id']}/restauration"
+    corps = {"instant": "2026-06-01T10:00:00Z", "nomCible": "pve-db-juin"}
+    r = await client_org.post(url, json=corps)
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+    nouvelle = await _base(client_org, "pve-db-juin")
+    assert r.json()["cibleId"] == nouvelle["id"] != base["id"]
+    assert nouvelle["statut"] == "running" and nouvelle["host"] == "10.20.0.2"
+    assert pve.crees[1][3] == "pve/301"  # copie de la VM d'origine
+    assert "faire restaurer 1780308000" in pve.scripts[1]
+    # La copie contient la base SQL d'origine, avec ses identifiants.
+    ident = (await client_org.get(f"/v1/bases/{nouvelle['id']}/identifiants")).json()
+    assert ident["base"] == "pve-db"
+    ids = [re.search(r"^SERVEUR_ID=(\d+)", s, re.M)[1] for s in pve.scripts]
+    assert ids[0] != ids[1]
+    assert (await _base(client_org, "pve-db"))["host"] == base["host"]
+
+    # Nom pris, instant à venir : refusés tout de suite. Avant la première sauvegarde : rien créé.
+    assert (await client_org.post(url, json=corps)).status_code == 409
+    r = await client_org.post(url, json={"instant": "2999-01-01T00:00:00Z", "nomCible": "x-1"})
+    assert r.status_code == 422
+    r = await client_org.post(url, json={"instant": "2020-01-01T00:00:00Z", "nomCible": "x-2"})
+    assert (
+        r.json()["statut"] == "rolled_back"
+        and "01/01/2026 10:00:00" in r.json()["erreur"]["message"]
+    )
+    assert len(pve.crees) == 2
+
+
+async def test_restauration_en_echec_supprime_la_copie(client_org, pve):
+    _, base = await _creer(client_org)
+    pve.echecs["restaurer"] = "Le rejeu des journaux a échoué."
+    corps = {"instant": "2026-06-01T10:00:00Z", "nomCible": "ratee"}
+    r = await client_org.post(f"/v1/bases/{base['id']}/restauration", json=corps)
+    assert r.json()["statut"] == "rolled_back" and "rejeu" in r.json()["erreur"]["message"]
+    assert pve.supprimes == ["pve/302"]
+    assert (await _base(client_org, "ratee"))["statut"] == "degraded"
+    assert (await _base(client_org, "pve-db"))["statut"] == "running"
+
+
+async def test_changer_taille_et_version_agit_sur_les_vm(client_org, pve):
+    corps, base = await _creer(client_org, replicas=1)
+    url = f"/v1/bases/{base['id']}"
+    neuf = {**corps, "version": "11.8", "palier": "m1", "tailleGo": 40}
+    del neuf["replicas"]
+    r = await client_org.patch(url, json=neuf)
+    assert r.status_code == 200, r.text
+    # Réplica d'abord, primaire ensuite ; la version passe par le moteur, puis le réplica recopie.
+    assert pve.tailles == [("pve/302", 2, 8, 40), ("pve/301", 2, 8, 40)]
+    assert [s.splitlines()[-1].split("faire ")[1] for s in pve.scripts[2:]] == [
+        "appliquer",
+        "repliquer 10.20.0.1",
+    ]
+    assert "VERSION=11.8" in pve.scripts[2] and "MAJEURE=1" in pve.scripts[2]
+    b = await _base(client_org, "pve-db")
+    assert (b["version"], b["palier"], b["tailleGo"], b["statut"]) == ("11.8", "m1", 40, "running")
+    assert b["connexions"]["max"] == 100
+
+    for refus in (
+        {"nom": "autre"},
+        {"moteur": "mysql"},
+        {"tailleGo": 10},
+        {"version": "10.11"},
+        {"version": "11.8; reboot"},
+        {"palier": "inconnu"},
+        {"ha": True},
+        {"replicas": 3},
+    ):
+        r = await client_org.patch(url, json={**neuf, **refus})
+        assert r.status_code == 422, (refus, r.text)
+    assert len(pve.scripts) == 4 and len(pve.tailles) == 2
+
+
+@pytest.mark.parametrize(("service_apres", "statut"), [("ok", "running"), ("ko", "degraded")])
+async def test_version_en_echec_garde_l_ancienne(client_org, pve, service_apres, statut):
+    corps, base = await _creer(client_org)
+    pve.echecs["appliquer"] = "la version 11.4 est rétablie, sans perte."
+    pve.service = service_apres
+    r = await client_org.patch(f"/v1/bases/{base['id']}", json={**corps, "version": "11.8"})
+    assert r.status_code == 200, r.text
+    b = await _base(client_org, "pve-db")
+    assert b["version"] == "11.4" and b["statut"] == statut
+    t = await _dernier_travail(client_org, "base.update")
+    assert t["statut"] == "rolled_back" and "rétablie" in t["erreur"]["message"]
+
+
+async def test_taille_refusee_par_la_plateforme(client_org, pve):
+    corps, base = await _creer(client_org)
+    pve.refus.add("redimensionner")
+    r = await client_org.patch(f"/v1/bases/{base['id']}", json={**corps, "palier": "l1"})
+    assert r.status_code == 200, r.text
+    b = await _base(client_org, "pve-db")
+    assert b["palier"] == "s2" and b["statut"] == "running"
+    assert (await _dernier_travail(client_org, "base.update"))["statut"] == "rolled_back"
+
+
+async def test_openstack_attend_le_battement_de_la_console(client_org, monkeypatch):
+    """Sans agent invité : l'état se lit sur la console série, et seul le palier change."""
+
+    class Nova(ComputeSimule):
+        est_reel = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.demandes, self.copies, self.vues, self.redim = [], [], 0, []
+
+        def creer_serveur(self, **kw):
+            self.demandes.append(kw)
+            return {"id": f"srv-{len(self.demandes)}", "ip_privee": "10.0.0.5"}
+
+        def journaux(self, serveur_id, lignes=20):
+            self.vues += 1
+            if self.vues == 1:
+                return ["[    1.0] démarrage"]
+            script = _script_cloud_init(self.demandes[int(serveur_id[-1]) - 1]["cloud_init"])
+            op = re.search(r"^OP=(\S+)", script.replace("'", ""), re.M)[1]
+            return [
+                f"SYNELIA-BASE ts=9999999999 op={op} etat=ok service=ok depuis=1767261600 raison="
+            ]
+
+        def instantane(self, serveur_id, nom, identifiants=None):
+            self.copies.append(serveur_id)
+            return "img-1"
+
+        def supprimer_image(self, image_id, identifiants=None):
+            self.copies.remove("srv-1")
+
+        def redimensionner(self, serveur_id, gabarit_id):
+            self.redim.append((serveur_id, gabarit_id))
+
+        def gabarits(self):
+            return [{"id": n, "nom": n} for n in ("k8s.worker", "k8s.master")]
+
+    nova = Nova()
+    monkeypatch.setattr(service, "amont", lambda: nova)
+    monkeypatch.setattr(service, "_PAUSE_S", 0)
+    corps, base = await _creer(client_org, moteur="postgresql", version="16")
+    assert base["statut"] == "running" and nova.vues == 2
+    assert "CONSOLE=1" in _script_cloud_init(nova.demandes[0]["cloud_init"])
+
+    r = await client_org.post(
+        f"/v1/bases/{base['id']}/restauration",
+        json={"instant": "2026-06-01T10:00:00Z", "nomCible": "os-juin"},
+    )
+    assert r.json()["statut"] == "done", r.text
+    assert nova.demandes[1]["image_id"] == "img-1" and nova.copies == []
+
+    url = f"/v1/bases/{base['id']}"
+    assert (await client_org.patch(url, json={**corps, "version": "17"})).status_code == 422
+    assert (await client_org.patch(url, json={**corps, "palier": "s1"})).status_code == 422
+    r = await client_org.patch(url, json={**corps, "palier": "m1"})
+    assert r.status_code == 200 and nova.redim == [("srv-1", "k8s.master")], r.text
+    assert (await _base(client_org, "pve-db"))["palier"] == "m1"
+
+
+def _script_cloud_init(cloud_init: str) -> str:
+    return base64.b64decode(re.search(r"echo (\S+) \| base64", cloud_init)[1]).decode()
+
+
+def test_reglages_sans_injection_et_etat_relu():
+    """Un nom de base ne sort jamais de sa valeur, quel qu'il soit."""
+    piege = "x'; touch /tmp/pirate; echo '$(id)`id`"
+    r = inst.Reglages("postgresql", "16", 5432, "u", "p'w", piege, "op1", pitr=True)
+    lu = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", r.env() + 'printf %s "$BASE"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert lu.stdout == piege
+    subprocess.run(["/bin/bash", "-n"], input=inst.amorce(r, "installer"), text=True, check=True)  # noqa: S603
+    e = inst.lire_etat(
+        "bruit\nSYNELIA-BASE ts=1 op=a etat=attente service=ko depuis= raison=\r\n"
+        "SYNELIA-BASE ts=2 op=a etat=echec service=ok depuis=5 raison=Plus de place.\r\n"
+    )
+    assert e == inst.Etat(2, "a", "echec", True, 5, "Plus de place.")
+    assert inst.recule("16.4", "15") and not inst.recule("16.4", "16")
+    assert inst.est_majeure("mysql", "8.0", "8.4") and not inst.est_majeure("redis", "7.2", "7.4")
+
+
+async def test_creation_refuse_une_version_mal_ecrite(client_org):
+    corps = {
+        "espaceId": await _espace(client_org),
+        "nom": "version-libre",
+        "moteur": "postgresql",
+        "version": "16 --privileged",
+        "palier": "s1",
+    }
+    r = await client_org.post("/v1/bases", json=corps)
+    assert r.status_code == 422 and "version" in r.json()["erreur"]["champs"], r.text
