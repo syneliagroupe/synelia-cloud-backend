@@ -364,9 +364,9 @@ async def test_releve_horaire_alimente_la_consommation(client):
     assert jours["2026-09-09"] == socle * 24
 
 
-async def test_releve_trafic_et_bases_sans_les_facturer(client, monkeypatch):
-    """Le trafic se lit par différence de compteurs, à cheval sur minuit et malgré un redémarrage.
-    Trafic et bases n'ont pas de prix : relevés, ils ne changent pas le montant."""
+async def test_releve_trafic_sans_le_facturer_et_bases_facturees(client, monkeypatch):
+    """Le trafic se lit par différence de compteurs, à cheval sur minuit et malgré un redémarrage ;
+    sans prix, il ne change pas le montant. Une base se paie comme des VM de sa taille."""
     from synelia_fournisseurs.metriques import MetriquesSimulees
 
     vm = m.Vm(
@@ -423,8 +423,17 @@ async def test_releve_trafic_et_bases_sans_les_facturer(client, monkeypatch):
 
     await _ajouter("vm", vm)
     montant = (await _conso())["total"]
-    await _ajouter("base_managee", base)
     await _ajouter("base_managee", en_creation)
+    assert (await _conso())["total"] == montant
+    await _ajouter("base_managee", base)
+    avec_base = (await _conso())["total"]
+    # Primaire et réplica : deux fois 16 vCPU, 64 Go de RAM et 100 Go, sur les 30 jours de septembre.
+    assert avec_base - montant == pytest.approx(2 * metrologie.mensuel(16, 64, 100), abs=30)
+    estimee = await client.post(
+        "/v1/facturation/estimation",
+        json={"type": "base", "specification": {"palier": "xl1", "tailleGo": 100, "replicas": 1}},
+    )
+    assert estimee.json()["lignes"][0]["prixUnitaire"] == 2 * metrologie.mensuel(16, 64, 100)
 
     await _passer(_le(2026, 9, 10, 20, 5))
     for heure, lu in [
@@ -443,16 +452,13 @@ async def test_releve_trafic_et_bases_sans_les_facturer(client, monkeypatch):
     assert jours["2026-09-10"] == 3 and jours["2026-09-11"] == 0.5
     assert jours["2026-09-12"] is None
     assert cons["nonFacture"]["traficSortantGo"] == 3.5
-    # Deux jours relevés, primaire et réplica ; la base sans adresse ne compte pas.
-    [b] = [b for b in cons["nonFacture"]["bases"] if b["palier"] == "xl1"]
-    assert b == {"palier": "xl1", "heures": 96, "stockageGoMois": 13.33}
-    assert cons["total"] == montant
+    assert cons["total"] == avec_base
 
     r = await client.get("/v1/facturation/consommation", params={"periode": "2026-09"})
     par_jour = {j["date"]: j for j in r.json()["jours"]}
     assert par_jour["2026-09-10"]["egressGo"] == 3 and "egressGo" not in par_jour["2026-09-12"]
     apercu = await planification.apercu(_le(2026, 9, 20))
-    assert any("bases xl1" in x and "trafic sortant des VM 3.5 Go" in x for x in apercu)
+    assert any(x.endswith(" : 3.5 Go") for x in apercu)
 
 
 async def test_ventilation_suit_l_usage_releve(client):
@@ -466,7 +472,7 @@ async def test_ventilation_suit_l_usage_releve(client):
                 org_id=client.org_id,
                 type=metrologie.TYPE_RELEVE,
                 nom="2026-09-01",
-                donnees={"heures": [0], "postes": [ligne], "bases": []},
+                donnees={"heures": [0], "postes": [ligne]},
             )
         )
         await s.commit()

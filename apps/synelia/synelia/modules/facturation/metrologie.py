@@ -6,8 +6,8 @@ disque racine des VM, jamais compté ailleurs), les Load Balancers Octavia (`loa
 tarif plat, pas d'usage horaire mesurable), et les VM d'hébergement Web Cloud (VPS/Drive :
 `web_hebergement`/`web_drive`) qui ont leur propre VM Nova hors du dépôt `vm`.
 
-Relevés mais pas facturés, faute d'un prix arrêté (`nonFacture`) : le trafic sortant et les bases
-managées. Les quantités sont gardées pour pouvoir les chiffrer le jour où le prix existe."""
+Relevé mais pas facturé, faute d'un prix arrêté (`nonFacture`) : le trafic sortant. Les quantités
+sont gardées pour pouvoir les chiffrer le jour où le prix existe."""
 
 from __future__ import annotations
 
@@ -47,6 +47,10 @@ PRIX = {
 
 # Stockage bloc par classe (FCFA / Go / mois) ; NVMe est le tarif de référence `stockage_go_mois`.
 PRIX_CLASSE_GO = {"nvme": 5.4, "ssd": 3.2, "hdd": 1.1, "archive": 0.32}
+
+# Tarif provisoire des bases managées, en multiple du prix d'une VM de même taille : 1 = le même
+# prix, 1.3 = 30 % de plus, 0 = offertes. Facture, consommation et estimation en découlent.
+COEF_BASE = 1.0
 
 
 def mensuel(vcpu: float, ram_go: float, disque_go: float = 0) -> int:
@@ -94,6 +98,24 @@ def _poste(
     }
 
 
+def poste_base(
+    palier: str, go: float, instances: int = 1, *, espace: str | None = None, nom: str | None = None
+) -> dict[str, Any]:
+    """Une base managée et ses réplicas : autant de VM à la taille annoncée du palier.
+
+    ponytail: OpenStack n'a que deux gabarits pour les six paliers ; y créer ceux qui manquent
+    avant d'y facturer, sinon un grand palier se paie plus que la machine livrée."""
+    from synelia.modules.bases.service import _PALIERS_PVE
+
+    vcpu, ram = _PALIERS_PVE.get(palier, _PALIERS_PVE["m1"])
+    p = _poste(espace, None, nom, vcpu=vcpu, ram=ram, go=go)
+    for k in ("vcpu", "ram", "go"):
+        p[k] *= instances
+    for k in ("Calcul", "Stockage"):
+        p[k] = round(p[k] * instances * COEF_BASE)
+    return p
+
+
 async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, Any]]:
     """Coût mensuel de tout ce qui tourne, par poste (espace, site, application) et par famille
     (Calcul / Stockage / Réseau) : l'unique source de la consommation et de la ventilation."""
@@ -134,6 +156,12 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
         ctx, filtre=lambda x: dans(x.espaceId)
     ):
         res.append(_poste(lb.espaceId, None, None, reseau=PRIX["lb_mois"]))
+
+    # En service seulement : une base sans adresse n'a pas encore de VM.
+    for b in await Depot("base_managee", m.BaseManagee).tous(
+        ctx, filtre=lambda b: dans(b.espaceId) and b.host
+    ):
+        res.append(poste_base(b.palier, b.tailleGo, 1 + b.replicas, espace=b.espaceId, nom=b.nom))
 
     for c in await depot_cluster.tous(
         ctx, filtre=lambda c: dans(c.espaceId) and c.statut != "provisioning"
@@ -195,7 +223,6 @@ TYPE_COMPTEURS = "compteurs_trafic"
 FAMILLES = ("Calcul", "Stockage", "Réseau")
 AXES = ("espace", "site", "application")
 _MESURES = ("vcpu", "ram", "go", *FAMILLES)
-_BASES = (("espace", "palier"), ("instances", "go"))  # clés, quantités
 BUDGET_TRAFIC_S = 240  # lire les compteurs ne retient pas le worker plus longtemps
 BUDGET_TRAFIC_ORG_S = 60
 
@@ -217,19 +244,6 @@ def _cumul(
 
 def _somme(lignes: Iterable[dict[str, Any]]) -> dict[str, float]:
     return next(iter(_cumul(lignes, (), _MESURES)), dict.fromkeys(_MESURES, 0.0))
-
-
-async def _bases(ctx: Contexte) -> list[dict[str, Any]]:
-    """Les bases managées en service (une adresse, donc une VM), réplicas compris."""
-    return [
-        {
-            "espace": b.espaceId,
-            "palier": b.palier,
-            "instances": 1 + b.replicas,
-            "go": (1 + b.replicas) * b.tailleGo,
-        }
-        for b in await Depot("base_managee", m.BaseManagee).tous(ctx, filtre=lambda b: b.host)
-    ]
 
 
 async def _ligne(ctx: Contexte, org_id: str, type_: str, nom: str) -> Ressource:
@@ -291,7 +305,6 @@ class ExecuteurReleve(Executeur):
             "postes": _cumul(
                 [*r.donnees.get("postes", []), *await postes(ctx_org)], AXES, _MESURES
             ),
-            "bases": _cumul([*r.donnees.get("bases", []), *await _bases(ctx_org)], *_BASES),
         }
 
     async def _relever_trafic(
@@ -361,7 +374,6 @@ async def consommation(
     releves = await _releves(ctx, TYPE_RELEVE, debut, fin)
     trafic = await _releves(ctx, TYPE_TRAFIC, debut, fin)
     cumul: list[dict[str, Any]] = []
-    bases: list[dict[str, Any]] = []
 
     jours = []
     j = debut
@@ -369,10 +381,6 @@ async def consommation(
         if r := releves.get(j.isoformat()):
             n = len(r["heures"])
             usage = [{**p, **{k: p[k] / n for k in _MESURES}} for p in du_perimetre(r["postes"])]
-            bases += [
-                {"palier": b["palier"], "instances": b["instances"] / n, "go": b["go"] / n}
-                for b in du_perimetre(r["bases"])
-            ]
         # Pas encore créé ce jour-là : pas de fabrication d'usage.
         du_jour = [] if depuis is not None and j < depuis else usage
         cumul = _cumul([*cumul, *du_jour], AXES, _MESURES)
@@ -403,17 +411,7 @@ async def consommation(
         "periode": periode,
         "jours": jours,
         "postes": cumul,
-        "nonFacture": {
-            "traficSortantGo": round(sum(mesures), 3) if mesures else None,
-            "bases": [
-                {
-                    "palier": b["palier"],
-                    "heures": round(b["instances"] * 24, 1),
-                    "stockageGoMois": round(b["go"] / jours_mois, 2),
-                }
-                for b in _cumul(bases, ("palier",), _BASES[1])
-            ],
-        },
+        "nonFacture": {"traficSortantGo": round(sum(mesures), 3) if mesures else None},
         "total": total,
         "prevision": prevision,
         "totalMoisPrecedent": 0,

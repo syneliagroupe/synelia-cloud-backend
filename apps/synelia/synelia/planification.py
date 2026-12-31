@@ -252,15 +252,9 @@ async def apercu(quand: datetime) -> list[str]:
         )
         for org, facture in await cycle.a_emettre(ctx, periode):
             res.append(f"  {org.nom} : {facture['total']} XOF TTC, échéance {facture['echeance']}")
-        res.append("Relevé sans être facturé, faute de prix :")
+        res.append("Trafic sortant des VM, relevé sans être facturé :")
         for org, usage in await cycle.non_facture(ctx, periode):
-            details = [
-                f"bases {b['palier']} {b['heures']} h, {b['stockageGoMois']} Go·mois"
-                for b in usage["bases"]
-            ]
-            if usage["traficSortantGo"]:
-                details.append(f"trafic sortant des VM {usage['traficSortantGo']} Go")
-            res.append(f"  {org.nom} : {' ; '.join(details)}")
+            res.append(f"  {org.nom} : {usage['traficSortantGo']} Go")
         jour = prochaines["facturation.relances"].date()
         res.append(f"Relances du {jour} :")
         for f, palier in await cycle.relances_dues(ctx, jour):

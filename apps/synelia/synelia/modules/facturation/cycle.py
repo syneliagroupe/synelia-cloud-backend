@@ -151,7 +151,7 @@ async def a_emettre(ctx: Contexte, periode: str) -> list[tuple[Organisation, dic
 
 
 async def non_facture(ctx: Contexte, periode: str) -> list[tuple[Organisation, dict[str, Any]]]:
-    """Ce que le cycle `periode` laisse de côté, relevé mais sans prix : trafic et bases."""
+    """Ce que le cycle `periode` laisse de côté, relevé mais sans prix : le trafic."""
     from synelia.modules.organisations.service import contexte_pour
 
     res = []
