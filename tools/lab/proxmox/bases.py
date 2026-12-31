@@ -169,8 +169,7 @@ async def essai(app: Any) -> None:
         await asyncio.sleep(3)
         assert lire(primaire, ip_r) == "1 2 3 4"
 
-        # MongoDB refuse d'avance une autre version majeure : une image absente de la même.
-    t = await modifier(version="7.0.99" if MOTEUR == "mongodb" else "99")
+        t = await modifier(version="99")
         b = await base()
         dire("version impossible :", t["statut"], (t.get("erreur") or {}).get("message"))
         assert (
