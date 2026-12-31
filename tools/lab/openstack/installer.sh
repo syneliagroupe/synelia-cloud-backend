@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # DevStack sur un des 3 nœuds du labo (`ctrl`, `comp1`, `comp2`) ; le rôle vient du nom d'hôte.
 # À lancer en root sur les trois en même temps : les calculs attendent le contrôleur.
+# `solo1` et `solo2` : deux OpenStack séparés, un par machine, sans Octavia ni Designate.
 # Mots de passe sans valeur : réseau privé d'un labo jetable, aucun port exposé.
 set -euo pipefail
 ici=$(cd "$(dirname "$0")" && pwd)
 branche=${BRANCHE:-stable/2026.2}
 ctrl=172.16.0.10
 ip=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+plage=203.0.113
+case $(hostname -s) in
+  solo2) ctrl=$ip plage=198.51.100 ;;
+  solo*) ctrl=$ip ;;
+esac
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update -q
@@ -35,13 +41,25 @@ IP_VERSION=4
 API_WORKERS=1
 GIT_DEPTH=1
 MULTI_HOST=1
-FLOATING_RANGE=203.0.113.0/24
-PUBLIC_NETWORK_GATEWAY=203.0.113.1
-Q_FLOATING_ALLOCATION_POOL=start=203.0.113.10,end=203.0.113.250
+FLOATING_RANGE=$plage.0/24
+PUBLIC_NETWORK_GATEWAY=$plage.1
+Q_FLOATING_ALLOCATION_POOL=start=$plage.10,end=$plage.250
 IPV4_ADDRS_SAFE_TO_USE=10.250.0.0/22
 Q_USE_PROVIDERNET_FOR_PUBLIC=True"
 
-if [ "$(hostname -s)" = ctrl ]; then
+if [[ $(hostname -s) = solo* ]]; then
+  cat > /opt/stack/devstack/local.conf <<EOF
+${commun/MULTI_HOST=1/}
+VNCSERVER_LISTEN=$ip
+VNCSERVER_PROXYCLIENT_ADDRESS=$ip
+disable_service tempest etcd3 dstat horizon
+GLANCE_LIMIT_IMAGE_SIZE_TOTAL=20000
+
+[[post-config|/\$Q_PLUGIN_CONF_FILE]]
+[ovn]
+dns_servers = 1.1.1.1,8.8.8.8
+EOF
+elif [ "$(hostname -s)" = ctrl ]; then
   # Cinder sur le second disque ; sans lui, DevStack se rabat sur un fichier en boucle.
   if [ -b /dev/vdb ] && ! vgs stack-volumes-lvmdriver-1 2>/dev/null; then
     vgcreate stack-volumes-lvmdriver-1 /dev/vdb

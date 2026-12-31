@@ -5,7 +5,11 @@ set -euo pipefail
 cd /root
 set +u; . /opt/stack/devstack/openrc admin admin >/dev/null; set -u
 
-until [ "$(openstack compute service list --service nova-compute -f value -c State | grep -c up)" = 2 ]; do
+ip=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+calculs="comp1 comp2" processus=3
+[[ $(hostname -s) = solo* ]] && calculs="" processus=2
+
+until [ "$(openstack compute service list --service nova-compute -f value -c State | grep -c up)" = "$(set -- $calculs; echo $(($# > 0 ? $# : 1)))" ]; do
   sleep 10
 done
 
@@ -13,7 +17,7 @@ done
 # qui attend Neutron, ne peut plus en recevoir la réponse.
 for f in $(grep -l '^processes = 1$' /etc/{nova/nova-api,glance/glance,neutron/neutron-api,cinder/cinder-api}-uwsgi.ini \
   /etc/keystone/keystone-uwsgi-public.ini); do
-  sed -i 's/^processes = 1$/processes = 3/' "$f"
+  sed -i 's/^processes = 1$/processes = '$processus'/' "$f"
   systemctl restart $(case $f in
     *nova*) echo devstack@n-api ;; *glance*) echo devstack@g-api ;; *cinder*) echo devstack@c-api ;;
     *neutron*) echo devstack@neutron-api ;; *) echo devstack@keystone ;;
@@ -22,7 +26,7 @@ done
 
 # Redimensionner et migrer passent par SSH de calcul à calcul : `stack` (Nova) et root (libvirtd).
 [ -f /root/.ssh/labo ] || ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/labo
-for n in comp1 comp2; do
+for n in $calculs; do
   tar -C /root/.ssh -c labo labo.pub | ssh -o StrictHostKeyChecking=accept-new "$n" '
     set -e; t=$(mktemp -d); tar -C "$t" -x
     for u in root stack; do
@@ -78,7 +82,7 @@ if [ ! -f /root/synelia-lab.env ]; then
   id=$(openstack application credential create "portail-$(date +%s)" --unrestricted --secret "$secret" -f value -c id)
   cat > /root/synelia-lab.env <<EOF
 SYNELIA_FOURNISSEUR=openstack
-SYNELIA_OS_AUTH_URL=http://172.16.0.10/identity/v3
+SYNELIA_OS_AUTH_URL=http://$ip/identity/v3
 SYNELIA_OS_APPLICATION_CREDENTIAL_ID=$id
 SYNELIA_OS_APPLICATION_CREDENTIAL_SECRET=$secret
 SYNELIA_OS_REGION=RegionOne
