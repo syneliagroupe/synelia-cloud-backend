@@ -1,9 +1,10 @@
 """Drive (Web Cloud) : activation 202, sièges 201/409/402, ouverture 201.
 
-import sys
 Un domaine n'a qu'un seul serveur (VPS) : Drive s'installe sur l'hébergement déjà en
 service pour ce domaine, il n'obtient plus sa propre VM — l'activer sans hébergement
 préalable est désormais un vrai refus (409), pas une simulation muette."""
+
+import sys
 
 
 async def _creer_hebergement(client_org, nom: str) -> None:
