@@ -64,5 +64,5 @@ rm -f /etc/network/interfaces.new
 # Sur iximiuz, une policy-rc.d empêche les paquets de lancer leurs services.
 systemctl start rrdcached pve-cluster
 systemctl start networking qmeventd pvedaemon pveproxy pvestatd pvescheduler pve-firewall \
-  pve-lxc-syscalld pve-notify-worker pve-query-machine-capabilities pve-guests
+  pve-lxc-syscalld pve-notify-worker pve-query-machine-capabilities
 pveversion
