@@ -5,6 +5,7 @@
 # `./portail.sh reseau` : adresses, load balancer, VPN et IPsec, vérifiés par du vrai trafic.
 # `./portail.sh declare [bases …|reprise|reseau]` : le même essai, OpenStack déclaré dans
 # l'administration au lieu de l'environnement de l'API.
+# `./portail.sh declare socle` : l'essai de mise en service seul, étape par étape.
 # `./portail.sh interruption` : worker tué pendant une création, puis relancé.
 # `./portail.sh deux` : sur `solo1`, les deux OpenStack déclarés ensemble.
 # `./portail.sh declare k8s_magnum` : après `kubernetes.sh`, un cluster par Magnum.
@@ -16,7 +17,8 @@ command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 set -a; . "${LABO_ENV:-/root/synelia-lab.env}"; set +a
 cd "$(dirname "$0")/../../.."
 uv sync -q --extra openstack
-base=$(mktemp -d)
+base=${LABO_BASE:-$(mktemp -d)}
+echo "Base : $base (LABO_BASE=$base pour reprendre un essai arrêté)"
 export SYNELIA_ENV=test SYNELIA_TEMPORAL_ADRESSE=
 export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
 export OS_LABO_URL=$SYNELIA_OS_AUTH_URL OS_LABO_ID=$SYNELIA_OS_APPLICATION_CREDENTIAL_ID
@@ -35,7 +37,7 @@ if [ "${1:-}" = declare ]; then
   export OS_LABO_DECLARE=1 SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0
 fi
 [ "${1:-}" = api ] && exec uv run --no-sync synelia api --hote 0.0.0.0 --port 4000
-case "${1:-}" in bases | reprise | reseau | deux | interruption | k8s_magnum)
+case "${1:-}" in bases | reprise | reseau | deux | interruption | k8s_magnum | socle)
   exec uv run --no-sync python -u "tools/lab/proxmox/$1.py" "${@:2}" ;;
 esac
 exec uv run --no-sync python -u tools/lab/proxmox/portail.py

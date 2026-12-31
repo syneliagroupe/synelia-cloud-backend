@@ -67,3 +67,13 @@ def test_une_image_de_noeud_kubernetes_n_est_pas_un_systeme(monkeypatch):
     glance = N(images=lambda **_: [image("ubuntu-24.04-kube-v1.33.12"), image("ubuntu-24.04")])
     monkeypatch.setattr(ComputeOpenStack, "_c", lambda _: N(image=glance))
     assert [i["nom"] for i in ComputeOpenStack().images()] == ["ubuntu-24.04"]
+
+
+def test_kubeconfig_d_un_client_sans_cluster_paas(monkeypatch):
+    from synelia_openstack import k8s_workload
+
+    monkeypatch.delenv(k8s_workload.ENV_CLUSTER_ID, raising=False)
+    monkeypatch.setattr(
+        k8s_workload.K8sWorkloadReel, "_construire_kubeconfig", lambda _, cid: {"pour": cid}
+    )
+    assert k8s_workload.construire_kubeconfig("client") == {"pour": "client"}

@@ -417,6 +417,58 @@ def test_gabarit_copie_par_noeud_ou_vm_deplacee_avant_allumage() -> None:
     assert faux.clones[-1] == "9001"
 
 
+def test_vider_un_essai_ne_touche_que_lui(monkeypatch) -> None:
+    cfg, client, faux = _grappe("zfs")
+    cfg = replace(cfg, stockage_sauvegarde="pbs")
+    esp, pil = px.EspaceProxmox(cfg, client), px.VmProxmox(cfg, client)
+    client_final = _espace(cfg, client, "prod", "10.20.0.0/24")
+    essai = _espace(cfg, client, "essai-ab12cd34", "10.99.0.0/24")
+    garde = pil.creer(_spec("web", client_final["reseau_id"]))
+    dans_l_essai = px.VmProxmox(replace(cfg, pool=essai["proxmox_pool"]), client)
+    dans_l_essai.creer(_spec("a", essai["reseau_id"]))
+    dans_l_essai.creer(_spec("b", essai["reseau_id"]))
+    avant, archives = faux._nodes, {"pbs:essai": "essai-ab12cd34 a", "pbs:prod": "prod web"}
+
+    def _nodes(req, p, corps):
+        if p[2:5] == ["storage", "pbs", "content"]:
+            if req.method == "DELETE":
+                del archives[p[5].replace("%3A", ":")]
+                return ok(f"UPID:{p[1]}:0000:1:t::root@pam:")
+            return ok([{"volid": k, "notes": n} for k, n in archives.items()])
+        return avant(req, p, corps)
+
+    monkeypatch.setattr(faux, "_nodes", _nodes)
+    for code in ("", "prod"):
+        with pytest.raises(ValueError):
+            esp.vider(code)
+    esp.vider("essai-ab12cd34")
+    esp.vider("essai-ab12cd34")  # rejouable
+    assert set(faux.vms) == {9000, int(garde.id.partition("/")[2])}
+    assert set(faux.reseaux) == {client_final["reseau_id"]} and len(faux.zones) == 2
+    assert archives == {"pbs:prod": "prod web"}
+
+
+def test_modele_et_copies_de_chaque_noeud(monkeypatch) -> None:
+    monkeypatch.setattr(px.time, "sleep", lambda _: None)
+    cfg, client, faux = _grappe("zfs")
+    socle = px.SocleProxmox(cfg, client)
+    assert socle.noeuds_sans_modele("9000") == ["pve2", "pve3"]
+    faux.vms[9001] = {"name": "ubuntu-2404", "template": 1, "config": {"tags": "copie-de-9000"}}
+    faux.ou[9001] = "pve2"
+    assert socle.noeuds_sans_modele("9000") == ["pve3"]
+    x = px.VmProxmox(cfg, client).creer(_spec("web", None))
+    un, deux = faux.replication.values()
+    un["last_sync"], deux["error"] = 1, "no route to host"
+    with pytest.raises(erreurs.AppError, match="no route to host"):
+        socle.attendre_copies(x.id, delai_s=-1)
+    deux["last_sync"] = 1
+    assert un["target"] in (dit := socle.attendre_copies(x.id)) and deux["target"] in dit
+    cfg, client, _ = _grappe("lvm")
+    with pytest.raises(erreurs.AppError) as exc:
+        px.SocleProxmox(cfg, client).attendre_copies(x.id)
+    assert exc.value.statut == 422
+
+
 def test_numero_dont_un_noeud_garde_les_disques_n_est_pas_repris() -> None:
     cfg, client, faux = _grappe("zfs")
     pil = px.VmProxmox(cfg, client)

@@ -25,6 +25,9 @@ install -m 600 -o stack -g stack $KUBECONFIG /opt/stack/.kube/config
 # Depuis un dossier que `stack` peut lire : pip suit les paquets éditables de DevStack.
 cd /opt/stack
 sudo -u stack /opt/stack/data/venv/bin/pip install -q "magnum-cluster-api==$pilote"
+# Le pilote passe par eventlet, que le Magnum de DevStack 2026.2 n'utilise plus (fils natifs) : un
+# appel sur plusieurs ne revenait jamais, dont la montée de version.
+sed -i 's/tpool\.Proxy(/(/' /opt/stack/data/venv/lib/python3*/site-packages/magnum_cluster_api/{driver,monitor}.py
 crudini --set /etc/magnum/magnum.conf cluster_template kubernetes_allowed_network_drivers calico,cilium
 crudini --set /etc/magnum/magnum.conf cluster_template kubernetes_default_network_driver calico
 crudini --set /etc/magnum/magnum.conf nova_client api_version 2.15
@@ -32,6 +35,13 @@ crudini --set /etc/magnum/magnum.conf certificates cert_manager_type x509keypair
 crudini --set /etc/magnum/magnum.conf trust cluster_user_trust True
 systemctl kill -s KILL devstack@magnum-cond # son arrêt propre ne se termine jamais
 systemctl restart devstack@magnum-api devstack@magnum-cond
+
+# Le pilote de volumes des clusters cherche encore Cinder sous `volumev3`, absent de DevStack 2026.2.
+openstack service show volumev3 >/dev/null 2>&1 || {
+  url=$(openstack endpoint list --service block-storage --interface public -f value -c URL)
+  openstack service create --name cinderv3 volumev3 >/dev/null
+  openstack endpoint create --region RegionOne volumev3 public "$url" >/dev/null
+}
 
 cd /root
 openstack flavor show g1.k8s >/dev/null 2>&1 ||

@@ -124,6 +124,7 @@ def socle() -> None:
         },
     )
     api("POST", f"/admin/backends/{b['id']}/plages-ip", json={"cidr": e["PVE_PLAGE"]})
+    api("POST", f"/admin/backends/{b['id']}/essais")
     org = connexion()["organisationActive"]
     garder(backend=b["id"], org=org)
     (BASE / "zone.env").write_text(

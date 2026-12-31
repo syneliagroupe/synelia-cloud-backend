@@ -53,6 +53,10 @@ async def _declarer(client, code: str, **connexion) -> str:
     r = await client.post("/v1/admin/backends", json=corps)
     assert r.status_code == 201, r.text
     assert "ne-sort-jamais" not in r.text
+    async with sessions()() as sess:  # l'essai de mise en service a ses propres tests
+        ouverte = {"miseEnService": {"statut": "ouverte"}}
+        await cibles.depot_backend.modifier(_ctx(sess), r.json()["id"], ouverte)
+        await sess.commit()
     return r.json()["id"]
 
 
