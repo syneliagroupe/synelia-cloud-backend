@@ -11,7 +11,7 @@ Un vrai Proxmox VE 9 dans une VM iximiuz Labs, pour essayer les pilotes de
 | `gabarit.sh` | gabarit Debian 13 cloud-init avec `qemu-guest-agent` |
 | `essai.sh` | `test_lab_proxmox.py` contre ce Proxmox (~10 min) ; accepte les arguments de pytest |
 | `portail.sh` | l'application, socle Proxmox réel et OpenStack simulé ; `portail.sh api` la laisse sur :4000 |
-| `web.sh` | hébergement web, bases, SFTP, Drive et projets Docker : `web.sh prepare` puis `web.sh <étapes>` (fonctions de `web.py`), `web.sh relancer` après une correction |
+| `web.sh` | hébergement web, bases, SFTP, Drive, services managés installés et projets Docker : `web.sh prepare` puis `web.sh <étapes>` (fonctions de `web.py`), `web.sh relancer` après une correction |
 
 ## Démarrer
 

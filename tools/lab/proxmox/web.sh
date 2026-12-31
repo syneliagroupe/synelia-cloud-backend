@@ -17,6 +17,7 @@ SYNELIA_DATABASE_URL=${SYNELIA_DATABASE_URL:-postgresql+asyncpg://labo:labo@127.
 SYNELIA_TRAVAUX_EN_LIGNE=0  # en fond, comme en production : un travail dure des minutes
 SYNELIA_URL_PUBLIQUE=${SYNELIA_URL_PUBLIQUE:-http://203.0.113.1:4000}
 SYNELIA_VPS_ZONE_ESPACE_ID=zone-web-lab
+SYNELIA_SERVICES_OUVERTS='["wordpress","prestashop","analytics-web","drive-pro"]'
 [ -f "$BASE/zone.env" ] && . "$BASE/zone.env"
 set +a
 

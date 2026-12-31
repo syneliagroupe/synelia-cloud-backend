@@ -136,6 +136,11 @@ async def souscrire_service(
         raise erreurs.validation("Palier inconnu pour ce service.", {"palier": corps.palier})
     if corps.mode not in f["modes"]:
         raise erreurs.validation("Mode indisponible pour ce service.", {"mode": corps.mode})
+    if pal.get("siegesMax") is not None and (corps.sieges or 0) > pal["siegesMax"]:
+        raise erreurs.quota_depasse(
+            f"Le palier {corps.palier} s'arrête à {pal['siegesMax']} sièges.",
+            detail=f"maximum={pal['siegesMax']}",
+        )
     ident = nouvel_id()
     id8 = ident[:8]
     sieges = corps.sieges or 0
@@ -209,6 +214,8 @@ async def modifier_service_manage(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     await depot_service.obtenir(ctx, serviceManageId)
+    if corps.model_dump(exclude_none=True, exclude={"nom"}):
+        await service.refuser_si_installe(ctx, serviceManageId, "Seul le nom se modifie ici")
     await depot_service.modifier(ctx, serviceManageId, corps)
     await journaliser(
         ctx,
@@ -298,6 +305,7 @@ async def modifier_configuration_service(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
+    await service.refuser_si_installe(ctx, serviceManageId, "Ce réglage se fait dans l'application")
     cles = service._cles_configuration(s.catalogSlug)
     inconnues = [k for k in (corps.valeurs or {}) if k not in cles]
     if inconnues:
@@ -337,6 +345,9 @@ async def exporter_service_manage(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
+    await service.refuser_si_installe(
+        ctx, serviceManageId, "Ses données s'exportent par la sauvegarde de son hébergement web"
+    )
     exp = m.ExportService(
         id=nouvel_id(),
         serviceId=serviceManageId,
@@ -405,7 +416,7 @@ async def mettre_a_jour_service_manage(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
-    await service.refuser_si_installe(ctx, s)
+    await service.refuser_si_installe(ctx, serviceManageId, "Sa version ne se change pas ici")
     versions_ = versions(s.catalogSlug, s.version)
     dispos = [v for v in versions_ if v["statut"] == "disponible"]
     if not dispos or dispos[0]["version"] == s.version:
@@ -481,6 +492,9 @@ async def attribuer_siege(
     serviceManageId: str, corps: m.SiegeAttribution, ctx: Contexte = Depends(exige("seat.assign"))
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
+    await service.refuser_si_installe(
+        ctx, serviceManageId, "Ses comptes se créent dans l'application"
+    )
     pal = _palier(s.catalogSlug, s.palier)
     limit = pal.get("siegesMax") if pal else None
     if limit is not None and s.siegesSouscrits >= limit:
@@ -556,6 +570,9 @@ async def modifier_sso_service(
     ctx: Contexte = Depends(exige("sso.configure")),
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
+    await service.refuser_si_installe(
+        ctx, serviceManageId, "La connexion unique n'y est pas reliée"
+    )
     sso = m.Sso(
         actif=corps.actif,
         clientId=s.sso.clientId,
@@ -581,6 +598,10 @@ async def lister_versions_service(
     serviceManageId: str, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
+    if await service.installe(
+        ctx, serviceManageId
+    ):  # pas de changement de version : rien à proposer
+        return [{"version": s.version, "statut": "courante", "rollbackPossible": False}]
     return versions(s.catalogSlug, s.version)
 
 
@@ -596,7 +617,7 @@ async def revenir_version_service(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
-    await service.refuser_si_installe(ctx, s)
+    await service.refuser_si_installe(ctx, serviceManageId, "Sa version ne se change pas ici")
     exiger_confirmation(s.nom, corps.confirmation)
     versions_ = versions(s.catalogSlug, s.version)
     courante = next((v for v in versions_ if v["statut"] == "courante"), None)

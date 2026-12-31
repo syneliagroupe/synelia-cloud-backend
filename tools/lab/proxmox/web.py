@@ -278,6 +278,53 @@ def drive() -> None:
     visite(d["hote"], '"installed":true', "/status.php", 420)
 
 
+# slug → (mode, ce qu'un visiteur doit lire, où). `prepare` ouvre ces slugs à la commande.
+SERVICES = {
+    "wordpress": ("dedie", "wordpress", "/wp-admin/install.php"),
+    "prestashop": ("dedie", "prestashop", "/"),
+    "analytics-web": ("mutualise", "matomo", "/"),
+    "drive-pro": ("mutualise", '"installed":true', "/status.php"),
+}
+
+
+def service(slug: str) -> None:
+    """Commande un service managé, le visite, s'y connecte en administrateur, puis le résilie."""
+    mode, attendu, chemin = SERVICES[slug]
+    palier_ = api("GET", f"/catalogue/services/{slug}")["paliers"][0]["code"]
+    corps = {"catalogSlug": slug, "nom": slug, "mode": mode, "site": "GBM", "palier": palier_}
+    api("POST", "/services", json={**corps, "domaine": DOMAINE})
+    s = next(x for x in liste("/services") if x["nom"] == slug)
+    assert s["statut"] == "operationnel", s
+    print("  version lue :", s["version"], flush=True)
+    visite(s["domaine"], attendu, chemin)
+    if slug in ("prestashop", "drive-pro"):
+        i = api("GET", f"/services/{s['id']}/identifiants-admin")
+        admin = "/" + i["url"].split("/", 3)[3]
+        entree = httpx.Client(
+            base_url=f"http://{etat['vip']}", headers={"Host": s["domaine"]}, timeout=60
+        )
+        if slug == "drive-pro":
+            r = entree.get(
+                "/ocs/v1.php/cloud/user?format=json",
+                auth=(i["utilisateur"], i["motDePasse"]),
+                headers={"OCS-APIRequest": "true"},
+            )
+            assert r.status_code == 200 and '"id":"admin"' in r.text, r.text[:300]
+        else:
+            formulaire = {"ajax": 1, "controller": "AdminLogin", "submitLogin": 1}
+            formulaire |= {"email": i["utilisateur"], "passwd": i["motDePasse"]}
+            r = entree.post(admin + "index.php?controller=AdminLogin", data=formulaire)
+            assert r.status_code == 200 and '"hasErrors":false' in r.text, r.text[:300]
+        print("  compte administrateur accepté", flush=True)
+    api("DELETE", f"/services/{s['id']}", params={"confirmation": slug})
+    absent(s["domaine"])
+
+
+def services() -> None:
+    for slug in SERVICES:
+        service(slug)
+
+
 def sauvegarde() -> None:
     plan = next(p for p in liste(f"/web/backup?hebergementId={etat['heb']}"))
     p = f"/web/backup/{plan['id']}"

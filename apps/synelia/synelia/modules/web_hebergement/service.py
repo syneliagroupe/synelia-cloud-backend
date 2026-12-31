@@ -1931,6 +1931,11 @@ def _slug_site(site_id: str) -> str:
     return slug_court(site_id)
 
 
+def commande_dans_site(site_id: str, commande: str) -> str:
+    """Joue `commande` dans le conteneur de l'application (site ou drive)."""
+    return f"cd {_RACINE_SITES}/{site_id} && docker compose exec -T app-{_slug_site(site_id)} {commande}"
+
+
 def dossier_admin_prestashop(site_id: str) -> str:
     """PrestaShop refuse de servir son administration sous `/admin` et renomme alors le dossier
     au hasard : sans nom posé d'avance, personne ne saurait où se connecter."""
