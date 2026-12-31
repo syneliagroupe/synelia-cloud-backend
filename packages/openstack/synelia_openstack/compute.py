@@ -142,6 +142,8 @@ IMAGES = [
 
 
 class ComputeSimule:
+    est_reel = False
+
     def gabarits(self) -> list[dict[str, Any]]:
         return GABARITS
 
@@ -172,7 +174,9 @@ class ComputeSimule:
     def migrer(self, serveur_id: str) -> str:
         return "hote-simule-2"
 
-    def instantane(self, serveur_id: str, nom: str) -> str:
+    def instantane(
+        self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
+    ) -> str:
         return f"img-{nouvel_id()[:8]}"
 
     def restaurer(self, serveur_id: str, image_id: str) -> None:
@@ -181,7 +185,7 @@ class ComputeSimule:
     def statut_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> str:
         return "active"
 
-    def supprimer_image(self, image_id: str) -> None:
+    def supprimer_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> None:
         return None
 
     def statut_serveur(self, serveur_id: str, identifiants: dict[str, Any] | None = None) -> str:
@@ -222,6 +226,8 @@ _STATUT_API_CIBLE = {"arret": "SHUTOFF", "demarrage": "ACTIVE"}
 
 
 class ComputeOpenStack(ComputeSimule):
+    est_reel = True
+
     def _c(self):  # type: ignore[no-untyped-def]
         from synelia_openstack.fabrique import connexion
 
@@ -519,8 +525,74 @@ class ComputeOpenStack(ComputeSimule):
             raise traduire(exc, "Machine virtuelle") from None
         return cible
 
-    def instantane(self, serveur_id: str, nom: str) -> str:
-        return self._c().compute.create_server_image(serveur_id, nom, wait=True).id
+    def instantane(
+        self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
+    ) -> str:
+        """L'image appartient au projet de la connexion : avec les `identifiants` de l'Espace,
+        un serveur du même Espace peut en naître."""
+        c = self._connexion_pour(identifiants)
+        return c.compute.create_server_image(serveur_id, nom, wait=True).id
+
+    def taille_image_go(self, image_id: str) -> float:
+        """Taille réelle de l'image dans Glance, en Go."""
+        return round((self._c().image.get_image(image_id).size or 0) / 2**30, 2)
+
+    def cartes_reseau(self, serveur_id: str, nombre: int) -> None:
+        """Porte le serveur à `nombre` interfaces sur son réseau privé. Les nouvelles prennent
+        les groupes de sécurité de la carte principale (Nova poserait le groupe `default`).
+        Jamais retirées : la carte principale et celle qui porte une IP publique."""
+        from synelia_kernel import erreurs
+
+        from synelia_openstack.erreurs import traduire
+
+        c = self._c()
+        try:
+            cartes = list(c.compute.server_interfaces(serveur_id))
+            if not cartes:
+                raise erreurs.amont_indisponible("nova", "La machine n'a aucune carte réseau.")
+            # L'ordre de `os-interface` n'est pas celui de l'attachement ; `addresses` l'est.
+            ip = self.ip_privee_serveur(serveur_id)
+            principale = next(
+                (k for k in cartes if any(f["ip_address"] == ip for f in k.fixed_ips or [])),
+                cartes[0],
+            )
+            if nombre > len(cartes):
+                for _ in range(nombre - len(cartes)):
+                    c.compute.create_server_interface(serveur_id, net_id=principale.net_id)
+                groupes = c.network.get_port(principale.port_id).security_group_ids
+                for port in list(c.network.ports(device_id=serveur_id)):
+                    if port.id != principale.port_id:
+                        c.network.update_port(port.id, security_group_ids=groupes)
+            elif nombre < len(cartes):
+                libres = [
+                    k.port_id
+                    for k in cartes
+                    if k is not principale and not list(c.network.ips(port_id=k.port_id))
+                ]
+                retirees = set(libres[: len(cartes) - nombre])
+                if len(retirees) < len(cartes) - nombre:
+                    raise erreurs.conflit(
+                        "Une carte porte une IP publique : détachez-la avant.", "carte_occupee"
+                    )
+                for port_id in retirees:
+                    c.compute.delete_server_interface(port_id, server=serveur_id)
+                self._attendre_retrait(c, serveur_id, retirees)
+        except erreurs.AppError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise traduire(exc, "Machine virtuelle") from None
+
+    def _attendre_retrait(self, c, serveur_id: str, ports: set[str], delai_s: float = 120) -> None:  # type: ignore[no-untyped-def]
+        """Nova accepte le retrait (202) puis l'exécute : on ne l'annonce qu'une fois fait."""
+        import time
+
+        from synelia_kernel import erreurs
+
+        fin = time.monotonic() + delai_s
+        while ports & {k.port_id for k in c.compute.server_interfaces(serveur_id)}:
+            if time.monotonic() > fin:
+                raise erreurs.amont_indisponible("nova", "Retrait de carte réseau non terminé.")
+            time.sleep(2)
 
     def restaurer(self, serveur_id: str, image_id: str) -> None:
         """Restaure `serveur_id` depuis l'instantané Glance `image_id` (`rebuild_server`) —
@@ -547,14 +619,14 @@ class ComputeOpenStack(ComputeSimule):
         img = c.image.find_image(image_id, ignore_missing=True)
         return str(img.status) if img else "absente"
 
-    def supprimer_image(self, image_id: str) -> None:
+    def supprimer_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> None:
         """Supprime réellement l'image Glance d'un instantané — sans cet appel, `DELETE
         .../instantanes/{id}` ne retirait que la ligne DB (constaté en direct : l'image Glance
         d'un snapshot supprimé depuis l'interface restait `active`, capacité jamais rendue au
         cluster). `ignore_missing=True` : une image déjà purgée (politique de rétention Glance,
         ou double-suppression après une reprise de travail) est déjà le résultat recherché, pas
         un échec."""
-        self._c().image.delete_image(image_id, ignore_missing=True)
+        self._connexion_pour(identifiants).image.delete_image(image_id, ignore_missing=True)
 
     def statut_serveur(self, serveur_id: str, identifiants: dict[str, Any] | None = None) -> str:
         """Statut Nova réel du serveur — `absente` si Nova ne le connaît plus du tout (supprimé

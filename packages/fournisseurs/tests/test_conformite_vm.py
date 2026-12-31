@@ -39,6 +39,7 @@ class FauxPve:
         self.vnets: dict[str, list[str]] = {}
         self.groupes: dict[str, list[dict]] = {}
         self.archives: list[dict] = []
+        self.clones: list[str] = []
         self.restaurations: list[str] = []
         self.executions: list[tuple[int, str]] = []  # (vmid, script) passés à l'agent QEMU
         self.fichiers: dict[str, bytes] = {}  # écrits par `agent/file-write`
@@ -118,6 +119,11 @@ class FauxPve:
                 self.archives = [a for a in self.archives if a["volid"] != unquote("/".join(p[5:]))]
                 return ok()
             vmid = req.url.params.get("vmid")
+            if p[3] == "local-lvm":
+                etats = self.vms[int(vmid)]["etats"]
+                return ok(
+                    [{"volid": f"local-lvm:vm-{vmid}-state-{n}", "size": 5 * 2**30} for n in etats]
+                )
             return ok([a for a in self.archives if a["vmid"] == vmid])
         if p[0] == "nodes" and p[2:] == ["qemu"] and req.method == "POST":
             self.restaurations.append(corps["archive"])
@@ -149,6 +155,7 @@ class FauxPve:
             return httpx.Response(500, json={"data": None, "message": f"VM {vmid} does not exist"})
         vm, reste = self.vms[vmid], p[4:]
         if reste == ["clone"]:
+            self.clones.append(p[3])
             self.vms[int(corps["newid"])] = {
                 "name": corps["name"],
                 "status": "stopped",
@@ -189,15 +196,27 @@ class FauxPve:
             return ok()
         if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
             vm.setdefault("config", {}).update(corps)
+            if str(corps.get("delete", "")).startswith("net"):  # gardé pour le redémarrage
+                message = "net2 : hotplug problem - still busy in guest?"
+                return httpx.Response(400, json={"message": message})
             return tache() if reste == ["resize"] else ok()
         if reste == ["status", "current"]:
-            return ok({"status": vm["status"], "cpu": 0.25, "mem": 1, "maxmem": 4})
+            etat = vm["status"]
+            if vm.pop("rallumage", False):  # l'hôte rallume après la fin de la tâche
+                vm["status"] = "running"
+            extra = {"uptime": vm["uptime"]} if "uptime" in vm else {}
+            return ok({"status": etat, "cpu": 0.25, "mem": 1, "maxmem": 4, **extra})
         if reste[:1] == ["status"]:
-            vm["status"] = "running" if reste[1] in ("start", "reboot") else "stopped"
+            vm["status"] = "running" if reste[1] == "start" else "stopped"
+            vm["rallumage"] = reste[1] == "reboot"
             return tache()
         if reste == ["agent", "exec"]:
             assert multi["command"][:2] == ["/bin/sh", "-c"]
-            self.executions.append((vmid, multi["command"][2]))
+            script = multi["command"][2]
+            assert script.isascii()  # des accents bloquent l'agent : ils voyagent en base64
+            if script.startswith('exec /bin/sh -c "$(echo '):
+                script = base64.b64decode(script.split()[4]).decode()
+            self.executions.append((vmid, script))
             return ok({"pid": len(self.executions)})
         if reste == ["agent", "exec-status"]:
             script = self.executions[int(req.url.params["pid"]) - 1][1]
@@ -224,13 +243,20 @@ class FauxPve:
         if reste == ["rrddata"]:
             return ok([{"cpu": 0.5, "mem": 1, "maxmem": 4, "netin": 2e6}, {"time": 1}])
         if reste == ["agent", "network-get-interfaces"]:
+            if vm.get("muet"):
+                vm["muet"] -= 1
+                return httpx.Response(500, json={"message": "QEMU guest agent is not running"})
             ips = [{"ip-address-type": "ipv4", "ip-address": f"10.0.0.{vmid}"}]
             return ok({"result": [{"name": "lo"}, {"name": "eth0", "ip-addresses": ips}]})
         if reste == ["snapshot"] and req.method == "POST":
             vm["snaps"].add(corps["snapname"])
+            vm.setdefault("etats", {})[corps["snapname"]] = corps.get("vmstate") == "1"
             return tache()
         if reste == ["snapshot"] and req.method == "GET":
             return ok([{"name": n} for n in vm["snaps"]] + [{"name": "current"}])
+        if reste[:1] == ["snapshot"] and reste[2:] == ["config"]:
+            etat = vm["etats"][reste[1]]
+            return ok({"vmstate": f"local-lvm:vm-{vmid}-state-{reste[1]}"} if etat else {})
         if reste[:1] == ["snapshot"] and len(reste) == 2 and req.method == "DELETE":
             vm["snaps"].discard(reste[1])
             return tache()
@@ -276,6 +302,9 @@ def test_cycle_de_vie(pil: v.PiloteVm) -> None:
 
     pil.redimensionner(vm.id, next(g for g in pil.gabarits() if g.vcpu == 4))
     ref = pil.instantane(vm.id, "avant maj")
+    taille, memoire = pil.details_instantane(vm.id, ref)
+    assert taille >= 0 and memoire is False
+    pil.cartes_reseau(vm.id, 2)
     pil.restaurer(vm.id, ref)
     assert pil.instantane_utilisable(vm.id, ref)
     pil.supprimer_instantane(vm.id, ref)
@@ -663,6 +692,11 @@ def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
     assert scripts[-1].startswith("cat /srv/b/gros.part* >/srv/b/gros")
 
     assert hote.mesurer(h["hote_id"]) == {"cpu": 25.0, "ram": 25.0}
+    copie = hote.creer("copie", Gabarit("p", "p", 1, 2, 80), "evnet", {}, h["hote_id"])
+    assert faux.clones[-1] == h["hote_id"].split("/")[1]  # la VM, pas le gabarit
+    hote.redimensionner(copie["hote_id"], Gabarit("p", "p", 2, 4, 90))
+    vm = faux.vms[int(copie["hote_id"].split("/")[1])]
+    assert str(vm["config"]["cores"]) == "2" and vm["status"] == "running"
     faux.fichiers["/proc/meminfo"] = b"MemTotal: 2000 kB\nMemFree: 100 kB\nMemAvailable: 1200 kB\n"
     assert hote.mesurer(h["hote_id"]) == {"cpu": 25.0, "ram": pytest.approx(40)}  # cache exclu
     faux.tronquee = 1
@@ -700,6 +734,96 @@ def test_proxmox_volume_est_un_disque_de_vm() -> None:
     vol.detacher(volid, vm)
     vol.supprimer(volid)
     assert not any(str(x).startswith(volid) for x in conf.values())
+
+
+def test_proxmox_cartes_reseau_et_instantane_avec_memoire() -> None:
+    pve, faux = _proxmox()
+    vm = pve.creer(v.SpecVm("w", "9000", GABARIT, reseau_id="vnet1")).id
+    vmid = int(vm.split("/")[1])
+    # `net1` porte l'IP publique : ni touchée, ni comptée.
+    faux.vms[vmid]["config"].update(net1="virtio,bridge=vmbr1", ipconfig1="ip=1.2.3.4/28")
+    pve.cartes_reseau(vm, 3)
+    conf = faux.vms[vmid]["config"]
+    assert conf["net2"] == conf["net3"] == "virtio,bridge=vnet1,firewall=1"
+    assert conf["ipconfig2"] == "ip=dhcp" and "net4" not in conf
+    assert any(a[1].endswith("/status/reboot") for a in faux.appels)  # cloud-init relit alors
+    assert pve.statut(vm) == v.StatutVm.en_marche  # attend le rallumage, pas la seule extinction
+    pve.cartes_reseau(vm, 1)
+    retrait = [c for m_, ch, c in faux.appels if ch.endswith("/config") and "delete" in c]
+    assert retrait == [{"delete": "net2,ipconfig2,net3,ipconfig3"}]
+    assert sum(a[1].endswith("/status/reboot") for a in faux.appels) == 2
+
+    ref = pve.instantane(vm, "chaud", memoire=True)
+    assert pve.details_instantane(vm, ref) == (5.0, True)
+
+
+def test_proxmox_ne_redemarre_pas_un_invite_qui_demarre_encore(monkeypatch) -> None:
+    """Relevé au labo : la demande d'extinction reçue pendant le démarrage est perdue."""
+    monkeypatch.setattr("synelia_fournisseurs.proxmox.time.sleep", lambda _s: None)
+    pve, faux = _proxmox()
+    vm = pve.creer(v.SpecVm("w", "9000", GABARIT)).id
+    for action in ("redemarrage", "arret"):
+        faux.vms[int(vm.split("/")[1])].update(uptime=5, muet=2)
+        faux.appels.clear()
+        pve.action(vm, action)
+        chemins = [a[1] for a in faux.appels]
+        ordre = next(i for i, ch in enumerate(chemins) if ch.endswith(("/reboot", "/shutdown")))
+        assert sum(ch.endswith("get-interfaces") for ch in chemins[:ordre]) == 3
+
+
+def test_openstack_cartes_reseau(monkeypatch) -> None:
+    """Nova et Neutron réduits à ce que `cartes_reseau` appelle."""
+    from types import SimpleNamespace as N
+
+    from synelia_openstack.compute import ComputeOpenStack
+
+    cartes = [N(port_id="b", net_id="n", fixed_ips=[{"ip_address": "10.0.0.9"}])]
+    groupes = {"b": ["sg-web"]}
+    porte_ip: set[str] = set()
+
+    def creer(serveur, net_id):
+        pid = f"a{len(cartes)}"
+        groupes[pid] = ["default"]
+        cartes.insert(0, N(port_id=pid, net_id=net_id, fixed_ips=[]))  # Nova trie à sa façon
+
+    def retirer(port_id, server):
+        cartes[:] = [c for c in cartes if c.port_id != port_id]
+
+    port = lambda i: N(id=i, security_group_ids=groupes[i])  # noqa: E731
+    c = N(
+        compute=N(
+            server_interfaces=lambda s: list(cartes),
+            create_server_interface=creer,
+            delete_server_interface=retirer,
+        ),
+        network=N(
+            get_port=port,
+            ports=lambda device_id: [port(x.port_id) for x in cartes],
+            update_port=lambda i, security_group_ids: groupes.update({i: security_group_ids}),
+            ips=lambda port_id: [1] if port_id in porte_ip else [],
+        ),
+    )
+    nova = ComputeOpenStack()
+    monkeypatch.setattr(nova, "_c", lambda: c)
+    monkeypatch.setattr(nova, "ip_privee_serveur", lambda s: "10.0.0.9")
+    nova.cartes_reseau("s", 3)
+    assert len(cartes) == 3 and set(map(tuple, groupes.values())) == {("sg-web",)}
+    porte_ip.add("a1")
+    with pytest.raises(erreurs.AppError) as e:
+        nova.cartes_reseau("s", 1)
+    assert e.value.statut == 409 and len(cartes) == 3
+    nova.cartes_reseau("s", 2)
+    assert {x.port_id for x in cartes} == {"b", "a1"}
+
+
+def test_openstack_ip_publique_sans_port_echoue(monkeypatch) -> None:
+    from synelia_fournisseurs.openstack import ReseauOpenStack
+
+    pil = ReseauOpenStack()
+    monkeypatch.setattr(pil._id, "associer_ip_flottante", lambda ip, vm: None)
+    with pytest.raises(erreurs.AppError) as e:
+        pil.associer_ip("fip", "srv")
+    assert e.value.statut == 424
 
 
 def test_pannes_simulees_au_nom_de_la_machine() -> None:

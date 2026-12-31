@@ -76,6 +76,7 @@ class PiloteVm(Protocol):
     type: str  # "openstack" | "proxmox" | "simule"
     est_reel: bool
     capacites: frozenset[str]
+    instantane_memoire: bool  # sait-il figer la mémoire vive dans un instantané ?
 
     def gabarits(self) -> list[Gabarit]: ...
     def images(self) -> list[ImageOs]: ...
@@ -86,7 +87,12 @@ class PiloteVm(Protocol):
     def supprimer(self, vm_id: str) -> None: ...
     def supprimer_marquees(self, marque: str) -> None: ...  # cf. `synelia_kernel.marque`
     def redimensionner(self, vm_id: str, gabarit: Gabarit) -> None: ...
-    def instantane(self, vm_id: str, nom: str) -> str: ...
+    # Nombre total de cartes sur le réseau privé, hors celle d'une IP publique. L'amont fait
+    # foi : l'appel converge vers `nombre`, quel que soit l'état de départ.
+    def cartes_reseau(self, vm_id: str, nombre: int) -> None: ...
+    def instantane(self, vm_id: str, nom: str, memoire: bool = False) -> str: ...
+    # (taille en Go, mémoire vive incluse) tels que l'amont les donne.
+    def details_instantane(self, vm_id: str, instantane_id: str) -> tuple[float, bool]: ...
     def sauvegarder(self, vm_id: str, nom: str) -> str: ...  # restaurée par `restaurer`
     def restaurer(self, vm_id: str, instantane_id: str) -> None: ...
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool: ...
@@ -106,12 +112,18 @@ class PiloteHote(Protocol):
     capacites: frozenset[str]
 
     def creer(
-        self, nom: str, gabarit: Gabarit, reseau_id: str | None, etiquettes: dict[str, str]
+        self,
+        nom: str,
+        gabarit: Gabarit,
+        reseau_id: str | None,
+        etiquettes: dict[str, str],
+        source: str | None = None,  # hôte à copier, disque compris
     ) -> dict[str, str]: ...  # hote_id, ip_privee
     def executer(
         self, hote_id: str, script: str, delai_s: float = ...
     ) -> str: ...  # sortie ; échec = AppError
     def ecrire(self, hote_id: str, fichiers: dict[str, str]) -> None: ...  # chemin → contenu
+    def redimensionner(self, hote_id: str, gabarit: Gabarit) -> None: ...  # redémarre
     def mesurer(self, hote_id: str) -> dict[str, float] | None: ...  # cpu et ram, en %
     def ouvrir(self, hote_id: str, source: str, port: int) -> None: ...
     def supprimer(self, hote_id: str) -> None: ...  # idempotent

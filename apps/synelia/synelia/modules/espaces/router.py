@@ -71,6 +71,7 @@ async def creer_espace(
     )
     await depot.creer(ctx, espace)
     await cibles.placer_espace(ctx, espace.id, ctx.org_id, corps.backendId, corps.site)
+    await service.exiger_adresse_passerelle(ctx, espace.id)
     await journaliser(
         ctx, action="espace.creation", cible_type="espace", cible_id=espace.id, cible=espace.code
     )

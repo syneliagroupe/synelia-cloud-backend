@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets as _secrets
+from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, status
@@ -58,7 +59,7 @@ async def se_connecter(ctx: CtxPublic, corps: m.DemandeConnexion) -> Any:
             "Email non vérifié : saisissez le code reçu par email pour activer le compte.",
             code="email_non_verifie",
         )
-    org = u.org_active_id
+    org = service.choisir_organisation(await service.appartenances(ctx.session, u), u)
     if org:
         o = await ctx.session.get(Organisation, org)
         # Une organisation suspendue coupe l'accès de ses membres — l'équipe Synelia garde
@@ -78,6 +79,7 @@ async def se_connecter(ctx: CtxPublic, corps: m.DemandeConnexion) -> Any:
                 org_id=org,
                 resultat="refus",
             )
+            await ctx.session.commit()  # l'exception annulerait la trace du refus
             raise erreurs.interdit(
                 "Organisation suspendue : connexion impossible.", code="organisation_suspendue"
             )
@@ -96,6 +98,7 @@ async def se_connecter(ctx: CtxPublic, corps: m.DemandeConnexion) -> Any:
                 resultat="refus",
                 details={"ip": ctx.ip},
             )
+            await ctx.session.commit()
             raise erreurs.interdit(
                 "Connexion refusée : adresse IP non autorisée.", code="ip_non_autorisee"
             )
@@ -124,10 +127,17 @@ async def se_connecter(ctx: CtxPublic, corps: m.DemandeConnexion) -> Any:
 @router.post("/mfa", response_model=m.Session, response_model_exclude_none=True)
 async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
     s = await service.valider_defi(ctx.session, corps.defiMfa)
-    if s is None or s.expire_le < maintenant():
+    if s is None:
         raise erreurs.non_authentifie("Défi MFA inconnu ou expiré.")
-    u = await ctx.session.get(Utilisateur, s.utilisateur_id)
-    assert u is not None
+    # Verrou : des essais simultanés se comptent un par un.
+    u = await ctx.session.get(Utilisateur, s.utilisateur_id, with_for_update=True)
+    if u is None or u.statut == "suspendu":
+        raise erreurs.interdit("Compte suspendu.", code="compte_suspendu")
+    echecs = service.mfa_echecs(u)
+    if echecs["nombre"] >= service.MFA_ECHECS_MAX:
+        raise erreurs.interdit(
+            "Trop de codes refusés : réessayez dans quelques minutes.", code="mfa_bloque"
+        )
     secret = dechiffrer(u.mfa_secret_chiffre) if u.mfa_secret_chiffre else None
     totp_valide = secret is not None and verifier_totp(secret, corps.code)
     code_secours_utilise = None
@@ -145,18 +155,26 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
                 code_secours_utilise = hachage
                 break
     if not totp_valide and code_secours_utilise is None:
+        u.preferences = {
+            **(u.preferences or {}),
+            "mfa_echecs": {**echecs, "nombre": echecs["nombre"] + 1},
+        }
+        await ctx.session.commit()  # l'exception annulerait le compteur
         raise erreurs.validation(
             "Code invalide.", {"code": "Le code à six chiffres ne correspond pas."}
         )
     if code_secours_utilise is not None:
         restants = [h for h in u.preferences["codes_secours_hash"] if h != code_secours_utilise]
         u.preferences = {**u.preferences, "codes_secours_hash": restants}
+    if "mfa_echecs" in (u.preferences or {}):
+        u.preferences = {k: v for k, v in u.preferences.items() if k != "mfa_echecs"}
     s.mfa_validee = True
     s.mfa_defi = None
     # Le jeton émis à l'ouverture n'a jamais été rendu au client : on le remplace.
     brut = jeton_opaque()
     s.rafraichissement_hash = hacher_jeton(brut)
     await ctx.session.flush()
+    await service.appliquer_session_unique(ctx.session, s)
     acces = emettre_acces({"sub": u.id, "org": s.org_id, "role": s.role, "sid": s.id})
     await journaliser(
         ctx,
@@ -183,19 +201,16 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
 async def rafraichir_session(ctx: CtxPublic, corps: m.AuthRafraichirPostRequest) -> Any:
     s = (
         await ctx.session.execute(
-            select(SessionAuth).where(
-                SessionAuth.rafraichissement_hash == hacher_jeton(corps.refreshToken)
-            )
+            select(SessionAuth)
+            .where(SessionAuth.rafraichissement_hash == hacher_jeton(corps.refreshToken))
+            .with_for_update()
         )
     ).scalar_one_or_none()
-    if s is None or s.expire_le < maintenant():
+    if s is None or not s.mfa_validee:
         raise erreurs.non_authentifie("Jeton de rafraîchissement inconnu ou expiré.")
-    if s.revoquee_le is not None:
+    if s.revoquee_le is not None and not await _reprise_permise(ctx, s):
         # réutilisation d'un jeton déjà tourné : on révoque toute la famille
-        for autre in (
-            await ctx.session.execute(select(SessionAuth).where(SessionAuth.famille == s.famille))
-        ).scalars():
-            autre.revoquee_le = maintenant()
+        await service.revoquer_sessions(ctx.session, SessionAuth.famille == s.famille)
         await journaliser(
             ctx,
             action="auth.rafraichissement_reutilisation",
@@ -205,10 +220,19 @@ async def rafraichir_session(ctx: CtxPublic, corps: m.AuthRafraichirPostRequest)
             resultat="alerte",
             details={"famille": s.famille},
         )
+        await ctx.session.commit()  # l'exception annulerait la révocation
         raise erreurs.non_authentifie("Réutilisation détectée : sessions révoquées.")
+    if s.expire_le < maintenant():
+        raise erreurs.non_authentifie("Jeton de rafraîchissement inconnu ou expiré.")
     u = await ctx.session.get(Utilisateur, s.utilisateur_id)
-    assert u is not None
-    s.revoquee_le = maintenant()
+    if u is None or u.statut == "suspendu":
+        raise erreurs.non_authentifie("Compte inconnu ou suspendu.")
+    # Un emprunt d'identité garde sa fin d'origine : le rafraîchir ne le prolonge pas.
+    reste = int((s.expire_le - maintenant()).total_seconds()) if s.emprunt else None
+    if s.revoquee_le is None:
+        s.revoquee_le = maintenant()
+        # Marque la rotation (voir `_reprise_permise`) et ferme le délai de reprise.
+        s.expire_le = min(s.expire_le, s.revoquee_le + _GRACE)
     rep = await service.ouvrir_session(
         ctx.session,
         u,
@@ -217,6 +241,7 @@ async def rafraichir_session(ctx: CtxPublic, corps: m.AuthRafraichirPostRequest)
         org_id=s.org_id,
         famille=s.famille,
         emprunt=s.emprunt,
+        duree_s=reste,
     )
     await journaliser(
         ctx,
@@ -230,6 +255,22 @@ async def rafraichir_session(ctx: CtxPublic, corps: m.AuthRafraichirPostRequest)
     return rep
 
 
+_GRACE = timedelta(seconds=service.GRACE_RAFRAICHISSEMENT_S)
+
+
+async def _reprise_permise(ctx: Contexte, s: SessionAuth) -> bool:
+    """Le jeton vient d'être tourné et la session qui l'a remplacé vit encore : le client n'a
+    pas reçu la réponse. Une session fermée (déconnexion, révocation) n'y a pas droit."""
+    if s.revoquee_le is None or s.expire_le - s.revoquee_le > _GRACE or s.expire_le < maintenant():
+        return False
+    vivante = await ctx.session.execute(
+        select(SessionAuth.id)
+        .where(SessionAuth.famille == s.famille, SessionAuth.revoquee_le.is_(None))
+        .limit(1)
+    )
+    return vivante.scalar_one_or_none() is not None
+
+
 @router.post("/deconnexion", response_model=m.AuthDeconnexionPostResponse)
 async def se_deconnecter(ctx: Ctx) -> Any:
     p = ctx.principal
@@ -237,7 +278,7 @@ async def se_deconnecter(ctx: Ctx) -> Any:
     if p.session_id:
         s = await ctx.session.get(SessionAuth, p.session_id)
         if s:
-            s.revoquee_le = maintenant()
+            await service.revoquer_sessions(ctx.session, SessionAuth.famille == s.famille)
     await journaliser(ctx, action="auth.deconnexion", cible_type="session", cible_id=p.session_id)
     return {"ferme": True}
 
@@ -256,8 +297,7 @@ async def s_inscrire(ctx: CtxPublic, corps: m.Inscription) -> Any:
     if await _utilisateur_par_email(ctx, str(corps.email)):
         raise erreurs.conflit("Un compte existe déjà avec cet email.", code="email_deja_utilise")
     mdp = corps.motDePasse.get_secret_value()
-    if len(mdp) < 8:
-        raise erreurs.validation("Mot de passe trop court.", {"motDePasse": "8 caractères minimum"})
+    _verifier_longueur(mdp)
     # Le compte naît non vérifié : aucune session n'est ouverte tant que l'email
     # n'est pas prouvé (POST /auth/verification-email). Les comptes existants
     # (statut `actif`, seed admin, invitations acceptées) ne sont pas concernés.
@@ -304,6 +344,14 @@ async def s_inscrire(ctx: CtxPublic, corps: m.Inscription) -> Any:
         org_id=org_id,
     )
     return etat
+
+
+def _verifier_longueur(mdp: str) -> None:
+    if len(mdp) < service.MOT_DE_PASSE_MIN:
+        raise erreurs.validation(
+            "Mot de passe trop court.",
+            {"motDePasse": f"{service.MOT_DE_PASSE_MIN} caractères minimum"},
+        )
 
 
 CODE_VERIFICATION_DUREE_S = 900
@@ -388,6 +436,7 @@ async def _verification_active(ctx: CtxPublic, u: Utilisateur) -> VerificationEm
                     VerificationEmail.consommee_le.is_(None),
                 )
                 .order_by(VerificationEmail.cree_le.desc())
+                .with_for_update()
             )
         )
         .scalars()
@@ -413,7 +462,7 @@ async def verifier_email(ctx: CtxPublic, corps: m.VerificationEmailConfirmation)
         raise erreurs.interdit("Trop de tentatives : demandez un nouveau code.", code="code_bloque")
     if hacher_jeton(corps.code.strip()) != v.code_hash:
         v.essais += 1
-        await ctx.session.flush()
+        await ctx.session.commit()  # l'exception annulerait le compteur
         raise erreurs.interdit("Code incorrect.", code="code_invalide")
     v.consommee_le = maintenant()
     u.statut = "actif"
@@ -503,34 +552,66 @@ async def accepter_invitation(
     if i.expire_le < maintenant():
         raise erreurs.conflit("Invitation expirée.", code="invitation_expiree")
     u = await _utilisateur_par_email(ctx, i.email)
-    if u is None:
-        if not corps.nom or not corps.motDePasse:
+    mdp = corps.motDePasse.get_secret_value() if corps.motDePasse else ""
+    if u is not None and u.statut == "suspendu":
+        raise erreurs.interdit("Compte suspendu.", code="compte_suspendu")
+    if u is not None and u.statut == "actif" and u.mot_de_passe_hash:
+        # Le compte sert déjà : le lien fait entrer dans l'organisation, il ne remplace ni le
+        # mot de passe ni le second facteur.
+        if not verifier_mot_de_passe(mdp, u.mot_de_passe_hash):
+            raise erreurs.validation(
+                "Un compte existe déjà pour cette adresse : saisissez son mot de passe.",
+                {"motDePasse": "incorrect" if mdp else "requis"},
+            )
+    else:
+        # Compte absent, ou créé sans avoir jamais servi (administrateur désigné à la création
+        # de l'organisation, inscription non vérifiée) : le lien reçu par courriel prouve
+        # l'adresse, le mot de passe se choisit ici.
+        nom = corps.nom or (u.nom if u else None)
+        if not nom or not mdp:
             raise erreurs.validation(
                 "Nom et mot de passe requis pour créer le compte.",
                 {"nom": "requis", "motDePasse": "requis"},
             )
-        u = Utilisateur(
-            email=i.email.lower(),
-            nom=corps.nom,
-            mot_de_passe_hash=hacher_mot_de_passe(corps.motDePasse.get_secret_value()),
-            statut="actif",
-        )
-        ctx.session.add(u)
+        _verifier_longueur(mdp)
+        if u is None:
+            u = Utilisateur(email=i.email.lower(), nom=nom)
+            ctx.session.add(u)
+        u.nom = nom
+        u.mot_de_passe_hash = hacher_mot_de_passe(mdp)
+        u.statut = "actif"
         await ctx.session.flush()
-    ctx.session.add(
-        Membership(
-            utilisateur_id=u.id,
-            org_id=i.org_id,
-            role=i.role,
-            scope_type=i.scope_type,
-            scope_id=i.scope_id,
+    deja = await ctx.session.execute(
+        select(Membership.id)
+        .where(
+            Membership.utilisateur_id == u.id,
+            Membership.org_id == i.org_id,
+            Membership.scope_type == i.scope_type,
+            Membership.scope_id == i.scope_id if i.scope_id else Membership.scope_id.is_(None),
         )
+        .limit(1)
     )
+    # Déjà membre : le rôle en place reste, il se change depuis l'écran des membres.
+    if deja.scalar_one_or_none() is None:
+        ctx.session.add(
+            Membership(
+                utilisateur_id=u.id,
+                org_id=i.org_id,
+                role=i.role,
+                scope_type=i.scope_type,
+                scope_id=i.scope_id,
+            )
+        )
     i.statut = "acceptee"
     u.org_active_id = u.org_active_id or i.org_id
     await ctx.session.flush()
     rep = await service.ouvrir_session(
-        ctx.session, u, ip=ctx.ip, user_agent=ctx.entete("user-agent"), org_id=i.org_id
+        ctx.session,
+        u,
+        ip=ctx.ip,
+        user_agent=ctx.entete("user-agent"),
+        org_id=i.org_id,
+        mfa_validee=not await service.mfa_exigee(ctx.session, u, i.org_id),
     )
     await journaliser(
         ctx,
@@ -569,7 +650,6 @@ async def demander_reinitialisation(ctx: CtxPublic, corps: m.AuthMotDePasseOubli
             action="auth.reinitialisation_demandee",
             cible_type="utilisateur",
             cible_id=u.id,
-            details={"jeton_dev": brut if ctx.reglages.env != "production" else "***"},
         )
     return {
         "reference": ctx.correlation_id,
@@ -593,18 +673,22 @@ async def reinitialiser_mot_de_passe(
         raise erreurs.validation(
             "Jeton de réinitialisation invalide ou expiré.", {"jeton": "invalide"}
         )
-    u.mot_de_passe_hash = hacher_mot_de_passe(corps.motDePasse.get_secret_value())
+    if u.statut == "suspendu":
+        raise erreurs.interdit("Compte suspendu.", code="compte_suspendu")
+    mdp = corps.motDePasse.get_secret_value()
+    _verifier_longueur(mdp)
+    u.mot_de_passe_hash = hacher_mot_de_passe(mdp)
     u.reinit_jeton_hash = None
-    for s in (
-        await ctx.session.execute(
-            select(SessionAuth).where(
-                SessionAuth.utilisateur_id == u.id, SessionAuth.revoquee_le.is_(None)
-            )
-        )
-    ).scalars():
-        s.revoquee_le = maintenant()
+    u.statut = "actif"  # le lien reçu par courriel prouve l'adresse
+    await service.revoquer_sessions(ctx.session, SessionAuth.utilisateur_id == u.id)
+    org = service.choisir_organisation(await service.appartenances(ctx.session, u), u)
     rep = await service.ouvrir_session(
-        ctx.session, u, ip=ctx.ip, user_agent=ctx.entete("user-agent")
+        ctx.session,
+        u,
+        ip=ctx.ip,
+        user_agent=ctx.entete("user-agent"),
+        org_id=org,
+        mfa_validee=not await service.mfa_exigee(ctx.session, u, org),
     )
     await journaliser(
         ctx,
