@@ -21,6 +21,22 @@ members = [
 ]
 
 [[package]]
+name = "acme"
+version = "5.12.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "josepy" },
+    { name = "pyopenssl" },
+    { name = "pyrfc3339" },
+    { name = "requests" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f6/53/a857ec55ef21e9ea929ce34190995d9ef81af06bfd440dc24dd059249bcc/acme-5.12.1.tar.gz", hash = "sha256:d237d423c546f3de27c39e6d7aa941fd26c3ad58f5cd4d93c03c0d9bff05a924", size = 91547, upload-time = "2026-12-17T20:23:58.571Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b0/c5/50540c40fcd07f2cc7d4275d873f453d1f1727c20ca58f7b22c8439852ee/acme-5.12.1-py3-none-any.whl", hash = "sha256:e1076bda0abdc25631d900306f72f128bd020875b90b2e9b8cacabc0d149e1f0", size = 95343, upload-time = "2026-12-17T20:23:41.369Z" },
+]
+
+[[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1610,6 +1626,18 @@ wheels = [
 ]
 
 [[package]]
+name = "josepy"
+version = "2.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/62/f0/a6f48bf3f0c3328464f23f711968c4fad685d4fa2b886610f073d5be8e73/josepy-2.4.0.tar.gz", hash = "sha256:8fdd9b9303102adfdf08335f2ef0eab830de6adaa3a9a8ef2e06461bf56ae93b", size = 59114, upload-time = "2026-12-15T18:45:10.165Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/37/bf/34a0cb59a2df3a29dcdc4789192db8d2df6d9671786e14a778e4ab5aff39/josepy-2.4.0-py3-none-any.whl", hash = "sha256:25cb886fbc441bee9c69fe24375ad08a7d078095c6268736d14e03062bf1e66c", size = 30185, upload-time = "2026-12-15T18:45:09.114Z" },
+]
+
+[[package]]
 name = "joserfc"
 version = "1.7.5"
 source = { registry = "https://pypi.org/simple" }
@@ -2820,6 +2848,19 @@ wheels = [
 ]
 
 [[package]]
+name = "pyopenssl"
+version = "26.5.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ae/f8/288355ae9e0b7e21b600807009cc3494bc90234c643b75c400ec51e9060a/pyopenssl-26.5.1.tar.gz", hash = "sha256:390635a570ced549027a8cad18315b2a08c6c6fa06a71d6ad0cd3bb40bb1fcaa", size = 184229, upload-time = "2026-12-02T04:08:55.362Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7b/8e/39d2bdd0bf6fb2c454cecacfeeb593f38e3f082d6516d41de72f10b05f37/pyopenssl-26.5.1-py3-none-any.whl", hash = "sha256:4bac4bdf7c4a8004318afbf6291b0a67da0ac5c83c70a277215cd7a846f5df1c", size = 56919, upload-time = "2026-12-02T04:08:53.863Z" },
+]
+
+[[package]]
 name = "pyotp"
 version = "2.10.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2844,6 +2885,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/62/43/48693393af06b9fffbaea6bb8fe03be3c3f17be5d1423dab347d1aad1dde/pyrate_limiter-4.5.0.tar.gz", hash = "sha256:098345fff3a52b84dee9bcf6973f184c8b3ef8d34e1f4f781ac0773e3984598b", size = 123240, upload-time = "2026-08-30T10:35:39.272Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/64/dc/02f88649feeabf4282c8c194a6f6060ca858041bab1204365b5d8ef8a95e/pyrate_limiter-4.5.0-py3-none-any.whl", hash = "sha256:e7320a715adf404cb7b2f399e05ceb59cae165275b21f7708eb1b9fd9608e91c", size = 57188, upload-time = "2026-08-30T10:35:38.069Z" },
+]
+
+[[package]]
+name = "pyrfc3339"
+version = "2.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ab/b1/4c4a57a07bacead52ee3f16e8297dbcc84956592f6f7be8d89ba4302c668/pyrfc3339-2.1.2.tar.gz", hash = "sha256:87a8c8567da96b618e5604e9a9e9bf6eaaa9cf676181b78edb63d29a00f110f9", size = 14478, upload-time = "2026-11-28T17:34:32.951Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cb/d1/f08592d6f900ba2445646aa21afe3be1ef5242b29f6fc62a0dcab05938eb/pyrfc3339-2.1.2-py3-none-any.whl", hash = "sha256:c2db465c924229de372e1480da8c32d9b9658b39485daa2fc5467e263f5eb3be", size = 6872, upload-time = "2026-11-28T17:34:32.017Z" },
 ]
 
 [[package]]
@@ -3490,7 +3540,9 @@ name = "synelia-openstack"
 version = "0.1.0"
 source = { editable = "packages/openstack" }
 dependencies = [
+    { name = "acme" },
     { name = "cryptography" },
+    { name = "dnspython" },
     { name = "httpx" },
     { name = "kubernetes" },
     { name = "minio" },
@@ -3500,7 +3552,9 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "acme", specifier = ">=5.1" },
     { name = "cryptography", specifier = ">=43" },
+    { name = "dnspython", specifier = ">=2.7" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "kubernetes", specifier = ">=31" },
     { name = "minio", specifier = ">=7.2" },
