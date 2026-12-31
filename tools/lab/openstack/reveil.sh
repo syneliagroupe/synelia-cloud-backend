@@ -22,6 +22,7 @@ else
     [ -f $f ] || continue
     crudini --set $f libvirt virt_type $type
     crudini --set $f libvirt cpu_mode $mode
+    crudini --del $f libvirt cpu_models # posé par DevStack ; Nova refuse de démarrer avec ce mode
   done
   until curl -fs -o /dev/null http://172.16.0.10/identity; do sleep 5; done
 fi
