@@ -15,7 +15,8 @@ import contextlib
 import signal
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import String, cast, select, update
+from synelia_db import rls
 from synelia_db.modeles import Travail
 from synelia_db.session import fabrique, fermer, initialiser_schema
 from synelia_kernel.dates import maintenant
@@ -46,6 +47,9 @@ async def reprendre_orphelins(session: Any) -> int:
                 t["statut"] = "failed"
                 t["message"] = "Interrompu par un redémarrage du worker"
         travail.taches = taches
+        index = moteur.point_de_reprise(travail)
+        if moteur.executeur_pour(travail.type).cree_serveurs and index < len(taches):
+            travail.contexte = {**travail.contexte, "etape_interrompue": index}
         if moteur.annulation_demandee(travail):
             travail.contexte = {**travail.contexte, "compensation_due": True}
         travail.statut = "failed"
@@ -58,6 +62,54 @@ async def reprendre_orphelins(session: Any) -> int:
     if n:
         await session.commit()
     return n
+
+
+async def purger_interrompus() -> int:
+    """Supprime les serveurs créés par une étape que la mort du worker a interrompue, sans
+    attendre que quelqu'un relance ou annule. Rend le nombre de travaux encore à purger : un
+    socle injoignable laisse la marque dans `contexte`, le prochain passage réessaie."""
+    async with fabrique()() as session:
+        ids = (
+            await session.scalars(
+                select(Travail.id).where(
+                    Travail.statut == "failed",
+                    cast(Travail.contexte, String).contains("etape_interrompue"),
+                )
+            )
+        ).all()
+    restants = 0
+    for id_ in ids:
+        try:
+            async with fabrique()() as session:
+                # Verrou : une relance simultanée attend la fin de la purge.
+                travail = await session.get(Travail, id_, with_for_update=True)
+                if travail is None or travail.statut != "failed":
+                    continue
+                jeton = rls.org_id_transaction.set(travail.org_id or "")
+                try:
+                    await rls.poser(session, travail.org_id)
+                    ctx = worker_ctx.contexte_travail(session, travail)
+                    await moteur.purger_etape_interrompue(ctx, travail)
+                    await session.commit()
+                finally:
+                    rls.org_id_transaction.reset(jeton)
+        except Exception:  # noqa: BLE001
+            log.error("travaux.purge_echouee", travail=id_, exc_info=True)
+            restants += 1
+    return restants
+
+
+async def purge_des_interrompus(arret: asyncio.Event) -> None:
+    """Tâche compagne de `boucle` : au boot, puis toutes les 5 min tant qu'il en reste. Seul un
+    boot en crée de nouveaux."""
+    while not arret.is_set():
+        try:
+            if not await purger_interrompus():
+                return
+        except Exception:  # noqa: BLE001
+            log.error("travaux.purge_echouee", exc_info=True)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(arret.wait(), timeout=300)
 
 
 async def reclamer(session: Any, n: int) -> list[str]:
@@ -173,6 +225,7 @@ async def demarrer() -> None:
     compagnes = [
         asyncio.create_task(ancrage_quotidien(arret)),
         asyncio.create_task(horloge(arret)),
+        asyncio.create_task(purge_des_interrompus(arret)),
     ]
     try:
         await boucle(arret)

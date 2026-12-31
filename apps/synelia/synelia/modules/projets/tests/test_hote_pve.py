@@ -7,7 +7,9 @@ import pytest
 import yaml
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
+from synelia_kernel.marque import marque_courante, marquer
 
+from synelia import cibles
 from synelia.modules.projets import hote_pve
 from synelia.modules.projets import service as s
 
@@ -28,6 +30,19 @@ class FauxHote:
 
     async def ouvrir(self, hote_id, source, port):
         self.ouverts.append((hote_id, source, port))
+
+
+def _ctx() -> SimpleNamespace:
+    async def commit():
+        return None
+
+    return SimpleNamespace(
+        org_id="org",
+        session=SimpleNamespace(commit=commit),
+        reglages=SimpleNamespace(
+            vps_zone_espace_id="zone", url_publique="https://api", prefixe_api="/v1"
+        ),
+    )
 
 
 @pytest.fixture
@@ -65,7 +80,7 @@ def _service(sid: str, type_: str = "web") -> m.ServiceProjet:
 
 
 async def test_hote_partage_un_reseau_par_projet(zone):
-    ctx = SimpleNamespace(org_id="org")
+    ctx = _ctx()
     a, b = _projet("projet-a"), _projet("projet-b")
     await s._installer_service_pve(ctx, _service("svc-a"), a, "nginx:1")
     await s._installer_service_pve(ctx, _service("svc-b"), b, "nginx:1")
@@ -159,3 +174,51 @@ async def test_entree_sert_les_noms_clients_en_https_et_le_sftp(zone, monkeypatc
     await hote_pve.fermer_hebergement(ctx, "h1")
     conf = await hote_pve.configuration_traefik(ctx, "Bearer j")
     assert "http" not in conf and len(conf["tcp"]["routers"]) == 20  # h2 à h21 intacts
+
+
+async def test_serveurs_d_un_essai_coupe_supprimes_avant_d_en_creer(monkeypatch):
+    """L'entrée partagée porte la marque de son IP, jamais celle du travail qui l'a fait naître ;
+    l'hôte d'un projet porte celle du travail."""
+    purges, marques = [], []
+    secrets = {"paas_ip_id": "ip-ancienne"}
+
+    class Faux(FauxHote):
+        async def creer(self, *a):
+            marques.append(marque_courante.get())
+            if len(a) == 1:
+                return {"lb_vm_id": "pve/9", "lb_ip_privee": "10.9.0.2", "vip": "196.0.0.2"}
+            return await super().creer(*a)
+
+    class FauxDepot:
+        def __init__(self, *_a, **_kw): ...
+        async def trouver(self, *_a):
+            return None
+
+        async def creer(self, *_a, **_kw): ...
+
+    async def _zone(_ctx):
+        return dict(secrets)
+
+    async def _ecrire(_ctx, maj):
+        secrets.update(maj)
+
+    async def _pilote(_ctx, _port, faux=Faux()):
+        return faux
+
+    async def _purger(_ctx, espace_id, marque):
+        purges.append((espace_id, marque))
+
+    async def _adresse(_ctx, _espace_id):
+        return "196.0.0.2/24@196.0.0.1"
+
+    monkeypatch.setattr(hote_pve, "Depot", FauxDepot)
+    monkeypatch.setattr(hote_pve, "_zone", _zone)
+    monkeypatch.setattr(hote_pve, "_ecrire_zone", _ecrire)
+    monkeypatch.setattr(hote_pve, "pilote_zone", _pilote)
+    monkeypatch.setattr(cibles, "adresse_libre", _adresse)
+    monkeypatch.setattr(cibles, "supprimer_serveurs_marques", _purger)
+    with marquer("travail/0"):
+        await hote_pve.assurer_hote(_ctx(), _projet("projet-a"), "services: {}")
+    assert purges == [("zone", "travail"), ("zone", "ip-ancienne")]
+    assert marques == ["travail/0", secrets["paas_ip_id"]]
+    assert secrets["paas_ip_id"] != "ip-ancienne"

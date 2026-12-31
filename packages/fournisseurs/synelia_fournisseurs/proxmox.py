@@ -37,6 +37,7 @@ from urllib.parse import quote
 import httpx
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
+from synelia_kernel.marque import marque_courante, porte
 
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import VPN, SpecEspace
@@ -49,6 +50,7 @@ _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la re
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
 _MORCEAU = 45_000  # octets par `file-write` : 60 000 caractères une fois en base64
+_MARQUE = "synelia:travail:"  # en tête de la description d'une VM, cf. `synelia_kernel.marque`
 _TIMEOUT_HTTP_S = 45  # cf. `synelia_openstack.fabrique._TIMEOUT_API_S` : jamais d'attente infinie
 
 
@@ -273,6 +275,7 @@ class VmProxmox(_Pve):
             full=1,
             storage=self.cfg.stockage,
             pool=self.cfg.pool,
+            description=f"{_MARQUE}{marque}" if (marque := marque_courante.get()) else None,
         )
         try:
             self._api(
@@ -351,6 +354,39 @@ class VmProxmox(_Pve):
         if statut != v.StatutVm.arretee:
             self._tache("POST", self._qemu(vm_id) + "/status/stop")
         self._tache("DELETE", self._qemu(vm_id), purge=1, **{"destroy-unreferenced-disks": 1})
+
+    def supprimer_marquees(self, marque: str) -> None:
+        """Supprime les VM nées sous cette marque. Un clone lancé par un processus mort continue
+        chez Proxmox, et sa VM ne porte ni nom ni description avant la fin : on attend donc les
+        clones en cours, sinon elle passerait inaperçue.
+
+        ponytail: relit la configuration de chaque VM du nœud (la liste ne donne pas la
+        description) ; ne sert qu'après un échec."""
+        n = self.cfg.noeud
+        fin = time.monotonic() + _ATTENTE_TACHE_S
+        attendus: set[str] | None = None
+        while True:
+            taches = self._api("GET", f"/nodes/{n}/tasks", source="active", typefilter="qmclone")
+            actifs = {t["upid"] for t in taches or []}
+            attendus = actifs if attendus is None else attendus & actifs
+            if not attendus:
+                break
+            if time.monotonic() > fin:
+                raise erreurs.amont_indisponible("proxmox", "Clones Proxmox non terminés à temps.")
+            time.sleep(2)
+        for x in self._api("GET", f"/nodes/{n}/qemu") or []:
+            if x.get("template"):
+                continue
+            vm_id = f"{n}/{x['vmid']}"
+            try:
+                conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
+            except erreurs.AppError as exc:
+                if exc.statut != 404:
+                    raise
+                continue  # supprimée entre-temps
+            description = str(conf.get("description") or "")
+            if description.startswith(_MARQUE) and porte(description[len(_MARQUE) :], marque):
+                self.supprimer(vm_id)
 
     def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
         self._api(

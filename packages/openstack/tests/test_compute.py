@@ -11,6 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from synelia_kernel.marque import marquer
 from synelia_openstack.compute import ComputeOpenStack
 from synelia_testing import connexion_lab, sur_lab_reel
 
@@ -72,6 +73,34 @@ def test_autre_type_d_exception_nest_jamais_absorbe():
     compute = ComputeOpenStack()
     exc = AutreException("Cannot 'stop' instance abc while it is in vm_state stopped")
     assert compute._deja_dans_etat_cible(exc, "arret", _connexion("SHUTOFF"), "abc") is False
+
+
+def test_serveur_marque_a_la_creation_et_retrouve_par_sa_marque(monkeypatch):
+    crees, supprimes, filtres = [], [], []
+
+    def lister(**kw):
+        filtres.append(kw)
+        return [
+            SimpleNamespace(id="a", metadata={"synelia_travail": "t1/1"}),
+            SimpleNamespace(id="b", metadata={"synelia_travail": "t10/1"}),
+            SimpleNamespace(id="c", metadata={}),
+        ]
+
+    nova = SimpleNamespace(
+        create_server=lambda **kw: crees.append(kw) or SimpleNamespace(id="a"),
+        wait_for_server=lambda s, wait: SimpleNamespace(id="a", status="ACTIVE", addresses={}),
+        servers=lister,
+    )
+    compute = ComputeOpenStack()
+    monkeypatch.setattr(compute, "_c", lambda: SimpleNamespace(compute=nova))
+    monkeypatch.setattr(compute, "supprimer_serveur", supprimes.append)
+    with marquer("t1/1"):
+        compute.creer_serveur(nom="x", image_id="i", gabarit_id="g")
+    compute.creer_serveur(nom="y", image_id="i", gabarit_id="g")
+    assert crees[0]["metadata"]["synelia_travail"] == "t1/1"
+    assert "synelia_travail" not in crees[1]["metadata"]
+    compute.supprimer_marques("t1", "projet")
+    assert supprimes == ["a"] and filtres == [{"all_projects": True, "project_id": "projet"}]
 
 
 def test_lab_nova_glance_reels():

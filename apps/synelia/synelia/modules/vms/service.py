@@ -295,6 +295,7 @@ async def _supprimer_orphelin(ctx: Contexte, vm: m.Vm) -> m.Vm:
 @executeur("vm.create")
 class ExecuteurVmCreate(Executeur):
     compensable = True
+    cree_serveurs = True
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 1:
@@ -368,6 +369,7 @@ class ExecuteurVmCompose(Executeur):
     bug (« faux succès ») que `vm.create`/`vm.resize` avant leurs fixes respectifs."""
 
     compensable = True
+    cree_serveurs = True
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 0:

@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from synelia_kernel.ids import nouvel_id
+from synelia_kernel.marque import marque_courante, porte
 
 GABARITS = [
     {
@@ -295,6 +296,8 @@ class ComputeOpenStack(ComputeSimule):
                 "synelia_espace": str(kw.get("espace_id") or ""),
             },
         }
+        if marque := marque_courante.get():
+            params["metadata"]["synelia_travail"] = marque
         if kw.get("cle_ssh"):
             params["key_name"] = kw["cle_ssh"]
         if kw.get("cloud_init"):
@@ -455,6 +458,20 @@ class ComputeOpenStack(ComputeSimule):
                 # justement le succès recherché, pas un échec).
                 return
             raise traduire(exc, "Machine virtuelle") from None
+
+    def supprimer_marques(self, marque: str, projet_id: str | None = None) -> None:
+        """Supprime les serveurs nés sous cette marque (`synelia_kernel.marque`). Nova ne filtre
+        pas sur les métadonnées : on relit celles du projet, ou de tous s'il est inconnu."""
+        from synelia_openstack.erreurs import traduire
+
+        filtre = {"project_id": projet_id} if projet_id else {}
+        try:
+            serveurs = list(self._c().compute.servers(all_projects=True, **filtre))
+        except Exception as exc:
+            raise traduire(exc, "Machine virtuelle") from None
+        for s in serveurs:
+            if porte((s.metadata or {}).get("synelia_travail"), marque):
+                self.supprimer_serveur(s.id)
 
     def redimensionner(self, serveur_id: str, gabarit_id: str) -> None:
         c = self._c()
