@@ -13,6 +13,7 @@ from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia import cibles
 from synelia.cibles import backend_de_l_espace
 from synelia.deps import Contexte, Ctx, exige
+from synelia.modules.facturation.metrologie import prix_gabarit
 from synelia.modules.vms.service import pilote_vm
 
 router = APIRouter(prefix="/catalogue", tags=["Machines virtuelles"])
@@ -41,7 +42,7 @@ async def lister_gabarits(
     # socle (Proxmox dimensionne la VM à ces valeurs, cf. `synelia.cibles._CATALOGUE`).
     gabarits = _memo("gabarits", fournisseur(ComputeSimule, ComputeOpenStack).gabarits)
     return [
-        g
+        {**g, "prixMensuel": prix_gabarit(g)}
         for g in gabarits
         if (not famille or g["famille"] == famille)
         and (not site or site in (g.get("sitesDisponibles") or [site]))

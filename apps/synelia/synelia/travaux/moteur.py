@@ -191,7 +191,10 @@ def vers_contrat(t: Travail) -> dict[str, Any]:
         **({"cibleId": t.cible_id} if t.cible_id else {}),
         "statut": t.statut,
         "taches": [{k: v for k, v in tache.items() if v is not None} for tache in taches],
-        "erreur": None if annulation_demandee(t) else t.erreur,
+        # Un travail interrompu par l'arrêt du worker n'a pas de requête à citer : le sien fait foi.
+        "erreur": {"correlationId": t.id, **t.erreur}
+        if t.erreur and not annulation_demandee(t)
+        else None,
         "startedAt": t.started_at,
         "dureeS": t.duree_s,
     }

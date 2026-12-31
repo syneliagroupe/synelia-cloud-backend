@@ -53,7 +53,7 @@ def test_chaque_modele_a_sa_recette():
 
 async def test_modele_avec_base(client_org, piles):
     """La base démarre d'abord, les deux gardent leurs données, l'image du client est ignorée et
-    le prix est celui de la fiche."""
+    seule la machine se paie."""
     pid = (await _projet_vm(client_org, await _espace(client_org)))["id"]
     r = await _installer(
         client_org,
@@ -67,8 +67,11 @@ async def test_modele_avec_base(client_org, piles):
     sv = await _services(client_org, pid)
     assert {x["statut"] for x in sv.values()} == {"running"} and set(sv) == {"site", "site-db"}
     assert sv["site"]["source"]["ref"] == inst.MODELES["wordpress"].image
+    # Sur une VM dédiée, la machine se paie ; les services qu'elle porte n'ajoutent rien.
+    assert {x["coutMensuel"] for x in sv.values()} == {0}
     fiche = next(f for f in FICHES if f.slug == "wordpress")
-    assert abs(sum(x["coutMensuel"] for x in sv.values()) - fiche.prixIndicatif) <= 2
+    synthese = (await client_org.get("/v1/projets/synthese")).json()
+    assert synthese["coutMensuel"] >= fiche.prixIndicatif
 
     base, app = (next(iter(p["services"].values())) for p in piles)
     assert base["image"] == "mariadb:11.8" and base["volumes"] == ["v0:/var/lib/mysql"]
