@@ -340,6 +340,22 @@ class _Pve:
                 )
         self._api("POST", "/cluster/ha/resources", sid=f"vm:{vmid}", state="started")
 
+    def _vmid_libre(self) -> int:
+        """Proxmox propose le premier numéro sans VM. Mais une VM repartie ailleurs après une panne
+        laisse des disques sur son ancien nœud : reprendre son numéro y ferait échouer le clone.
+
+        ponytail: ces restes sont évités, pas effacés ; quelques Mo, à la main (cf. le guide)."""
+        vmid = int(self._api("GET", "/cluster/nextid"))
+        if not self.grappe or self._stockage.get("plugintype") != "zfspool":
+            return vmid
+        pris = {int(x["vmid"]) for x in self._ressources("vm")}
+        for n in self._noeuds():
+            volumes = self._api("GET", f"/nodes/{n['node']}/storage/{self.cfg.stockage}/content")
+            pris |= {int(x["vmid"]) for x in volumes or [] if x.get("vmid")}
+        while vmid in pris:
+            vmid += 1
+        return vmid
+
     def _deproteger(self, vm_id: str) -> None:
         """Avant de détruire : sans cela la haute disponibilité rallume ce qu'on éteint, et les
         copies ZFS restent sur les autres nœuds, où elles bloquent la VM qui reprendra ce VMID."""
@@ -784,7 +800,7 @@ class VmProxmox(_Pve):
         k8s = spec.etiquettes.get("k8s")
         cible = self._placer(f"k8s-{k8s}" if k8s else None)
         n, source = self._origine(spec.image_id, cible)
-        vmid = int(self._api("GET", "/cluster/nextid"))
+        vmid = self._vmid_libre()
         vm_id = f"{n}/{vmid}"
         pont = spec.reseau_id or self.cfg.pont
         sous_reseau = self._sous_reseau(pont)
@@ -1086,7 +1102,7 @@ class VmProxmox(_Pve):
                 "Sur un stockage ZFS, un instantané ne se copie pas : l'exercice de reprise demande "
                 "un stockage de sauvegarde."
             )
-        vmid = int(self._api("GET", "/cluster/nextid"))
+        vmid = self._vmid_libre()
         essai = f"{n}/{vmid}"
         nom = f"essai-reprise-{vmid}"
         marque = marque_courante.get()

@@ -50,6 +50,7 @@ class FauxGrappe(FauxPve):
         self.regles_ha: list[dict] = []
         self.replication: dict[str, dict] = {}
         self.copie_en_cours = 0
+        self.restes: dict[str, list[int]] = {}
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         corps = {k: x[0] for k, x in parse_qs(req.content.decode()).items()}
@@ -79,6 +80,8 @@ class FauxGrappe(FauxPve):
             return httpx.Response(595, json={"message": "Connection timed out"})
         if p[2] == "tasks" and len(p) > 3:
             assert p[3].split("%3A")[0].split(":")[1] == noeud, "tâche demandée au mauvais nœud"
+        if p[2] == "storage" and p[4:] == ["content"] and "vmid" not in req.url.params:
+            return ok([{"vmid": i} for i in self.restes.get(noeud, [])])
         if p[2:] == ["replication"]:
             return ok([j for j in self.replication.values() if self.ou[j["guest"]] == noeud])
         if p[2:] == ["qemu"] and req.method == "GET":
@@ -400,6 +403,14 @@ def test_gabarit_copie_par_noeud_ou_vm_deplacee_avant_allumage() -> None:
     client.base_url = "https://autre/api2/json"
     pil.creer(_spec("web", None))
     assert faux.clones[-1] == "9001"
+
+
+def test_numero_dont_un_noeud_garde_les_disques_n_est_pas_repris() -> None:
+    cfg, client, faux = _grappe("zfs")
+    pil = px.VmProxmox(cfg, client)
+    premier = pil._vmid_libre()
+    faux.restes = {"pve2": [premier + 1], "pve3": [premier + 2]}
+    assert pil._vmid_libre() == premier + 3
 
 
 @pytest.mark.parametrize("stockage", ["ceph", "zfs", "lvm"])
