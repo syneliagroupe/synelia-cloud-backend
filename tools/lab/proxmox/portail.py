@@ -64,10 +64,36 @@ async def declarer_proxmox(c: Any) -> str:
     return socle["id"]
 
 
+async def declarer_openstack(c: Any) -> str:
+    """L'OpenStack du labo déclaré par le super admin, absent de l'environnement de l'API."""
+    e = os.environ
+    corps = {
+        "code": "os-lab",
+        "type": "openstack",
+        "site": SITE,
+        "connexion": {
+            "url": e["OS_LABO_URL"],
+            "jetonId": e["OS_LABO_ID"],
+            "jetonSecret": e["OS_LABO_SECRET"],
+            "region": "RegionOne",
+        },
+        "affectation": {"mode": "toutes"},
+    }
+    socle = await travail(c, await c.post("/admin/backends", json=corps))
+    t = (await c.post(f"/admin/backends/{socle['id']}/test")).json()
+    print("Test de connexion :", t)
+    assert t["ok"], t
+    fiche = (await c.get(f"/admin/backends/{socle['id']}")).json()
+    print("Socle :", {k: fiche.get(k) for k in ("capacites", "capacite", "statut")})
+    return socle["id"]
+
+
 async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
     """Client connecté et Espace sur le socle du labo."""
     c = await client(app, "admin@synelia.cloud", "Synelia!2026")
-    socle = {"backendId": await declarer_proxmox(c)} if PROXMOX else {}
+    declarer = declarer_proxmox if PROXMOX else declarer_openstack
+    declare = PROXMOX or "OS_LABO_URL" in os.environ
+    socle = {"backendId": await declarer(c)} if declare else {}
     offre = next(
         o
         for o in (await c.get("/admin/catalogue/offres?parPage=50")).json()["donnees"]

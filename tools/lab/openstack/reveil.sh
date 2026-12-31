@@ -25,8 +25,9 @@ else
     crudini --del $f libvirt cpu_models # posé par DevStack ; Nova refuse de démarrer avec ce mode
     # Sous virtualisation imbriquée, libvirt juge incompatibles deux processeurs identiques.
     crudini --set $f workarounds skip_cpu_compare_on_dest True
-    # Deux paliers de base et une copie sur des nœuds de 4 Gio : la mémoire annoncée dépasse la vraie.
+    # Deux paliers de base et une copie sur des nœuds de 4 Gio : mémoire et disque annoncés dépassent les vrais.
     crudini --set $f DEFAULT ram_allocation_ratio 4
+    crudini --set $f DEFAULT disk_allocation_ratio 4
   done
   until curl -fs -o /dev/null http://172.16.0.10/identity; do sleep 5; done
 fi

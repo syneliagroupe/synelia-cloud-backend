@@ -101,6 +101,14 @@ async def machine(c: Any, esp: dict, nom: str) -> dict:
         return v if v["ips"] else None
 
     x = await jusqu_a(f"adresse de {nom}", adressee, 120)
+
+    async def agent() -> bool:
+        try:
+            return bool(await dans_nom(nom, "echo oui"))
+        except AssertionError:
+            return False
+
+    await jusqu_a(f"l'agent de {nom} répond", agent, 180)
     await dans_nom(
         nom,
         f"mkdir -p /srv/w && echo {nom} >/srv/w/index.html && "
