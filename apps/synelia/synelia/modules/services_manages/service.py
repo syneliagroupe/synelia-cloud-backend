@@ -8,6 +8,7 @@ import synelia_catalogue as _catalogue
 from synelia_contract import modeles as m
 from synelia_db.modeles import Ressource, Travail, Utilisateur
 from synelia_kernel import erreurs
+from synelia_kernel.config import reglages
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
@@ -523,6 +524,13 @@ def configuration(slug: str) -> dict[str, Any] | None:
         "horsPerimetre": cfg["horsPerimetre"],
         "sections": cfg["sections"],
     }
+
+
+def ouvert(slug: str) -> bool:
+    """Le service se commande-t-il ici ? `service_manage.subscribe` n'installe rien : hors de
+    la démo simulée, seuls les slugs de `SYNELIA_SERVICES_OUVERTS` se commandent."""
+    r = reglages()
+    return slug in r.services_ouverts or (r.simuler_socles and r.fournisseur == "simule")
 
 
 def _cles_configuration(slug: str) -> set[str]:
