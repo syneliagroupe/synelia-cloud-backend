@@ -20,6 +20,8 @@ import os
 import smtplib
 import ssl
 import tempfile
+from email.parser import BytesHeaderParser
+from email.utils import getaddresses
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -198,7 +200,26 @@ async def _journaliser(
 
 
 # ── quota : lu et incrémenté depuis la base au moment du relais (pas depuis le cache) ─────────
-async def _verifier_et_incrementer_quota(cred: dict[str, Any]) -> tuple[bool, str]:
+def _expediteurs(envelope: Envelope) -> set[str]:
+    """Les domaines au nom desquels part ce message : enveloppe et en-têtes `From`/`Sender`."""
+    entetes = BytesHeaderParser().parsebytes(envelope.original_content or b"")
+    adresses = [envelope.mail_from or ""]  # vide : un avis de non-remise n'a pas d'expéditeur
+    for nom in ("From", "Sender"):
+        brut = [str(v) for v in entetes.get_all(nom, [])]
+        lues = [a for _, a in getaddresses(brut)]
+        # En-tête illisible : gardé tel quel, il ne correspondra à aucun domaine.
+        adresses += lues if lues and all("@" in a for a in lues) else brut
+    return {a.rpartition("@")[2].strip("<> ").lower() for a in adresses if a}
+
+
+def _autorise(domaines: set[str], permis: list[str] | None) -> bool:
+    return all(any(d == p or d.endswith("." + p) for p in permis or []) for d in domaines)
+
+
+async def _verifier_et_incrementer_quota(
+    cred: dict[str, Any], expediteurs: set[str] | None = None
+) -> tuple[bool, str]:
+    domaines = expediteurs or set()
     async with db_session() as s:
         r = (
             await s.execute(select(Ressource).where(Ressource.id == cred["ressource_id"]))
@@ -229,6 +250,12 @@ async def _verifier_et_incrementer_quota(cred: dict[str, Any]) -> tuple[bool, st
             )
             if relais is None or not (relais.donnees or {}).get("actif"):
                 return False, "relais inactif"
+            # La clé restreint les domaines du relais, elle ne les étend pas.
+            propres = donnees.get("domainesAutorises")
+            if not _autorise(domaines, relais.donnees.get("domainesAutorises")) or (
+                propres and not _autorise(domaines, propres)
+            ):
+                return False, "expediteur_non_autorise"
             plafond = donnees.get("quotaJour") or 0
             utilise = 0 if nouveau_jour else donnees.get("utiliseJour") or 0
             if plafond and utilise >= plafond:
@@ -238,6 +265,8 @@ async def _verifier_et_incrementer_quota(cred: dict[str, Any]) -> tuple[bool, st
         else:  # smtp_relais
             if not donnees.get("actif"):
                 return False, "relais inactif"
+            if not _autorise(domaines, donnees.get("domainesAutorises")):
+                return False, "expediteur_non_autorise"
             quota = dict(donnees.get("quota") or {})
             plafond = quota.get("parJour") or 0
             utilise = 0 if nouveau_jour else quota.get("utiliseJour") or 0
@@ -295,7 +324,7 @@ class GestionnaireRelais:
         if not cred:
             return "530 5.7.0 Authentification requise"
 
-        ok, motif = await _verifier_et_incrementer_quota(cred)
+        ok, motif = await _verifier_et_incrementer_quota(cred, _expediteurs(envelope))
         org_id, identifiant = cred["org_id"], cred["identifiant"]
         if not ok:
             resultat = "quota_depasse" if motif == "quota_depasse" else "rejete"
@@ -316,6 +345,8 @@ class GestionnaireRelais:
             log.info("relais_smtp.refuse", identifiant=identifiant, motif=motif)
             if motif == "quota_depasse":
                 return "552 5.7.1 Quota SMTP journalier dépassé"
+            if motif == "expediteur_non_autorise":
+                return "550 5.7.1 Domaine expéditeur absent des domaines autorisés du relais"
             return f"550 5.7.1 Relais refusé : {motif}"
 
         contenu = envelope.original_content or b""

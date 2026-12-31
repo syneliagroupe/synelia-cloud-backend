@@ -51,7 +51,9 @@ async def lister_anomalies(
     response_model_exclude_none=True,
 )
 async def traiter_anomalie(
-    anomalieId: str, corps: m.DecisionAnomalie, ctx: Contexte = Depends(exige(None))
+    anomalieId: str,
+    corps: m.DecisionAnomalie,
+    ctx: Contexte = Depends(exige("component.restart")),
 ) -> Any:  # noqa: N803
     anomalie = await anomalies.obtenir(ctx, anomalieId)
     await journaliser(

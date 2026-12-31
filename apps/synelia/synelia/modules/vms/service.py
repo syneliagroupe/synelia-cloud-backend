@@ -417,10 +417,9 @@ class ExecuteurVmCreate(Executeur):
         if index == 1:
             vm = await depot.obtenir(ctx, travail.cible_id or "")
             entre = travail.entree or {}
-            from synelia.modules.espaces.service import depot as depot_espaces
+            from synelia.modules.reseau.service import reseau_amont
             from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
-            secrets_espace = await depot_espaces.secrets(ctx, vm.espaceId)
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             # Clé d'accès admin (même clé de zone que `web_hebergement`/`projets`) ajoutée à
             # celle(s) de l'utilisateur, jamais à la place : sans ça une VM créée sans clé ou
@@ -440,7 +439,7 @@ class ExecuteurVmCreate(Executeur):
                     # compris quand la requête ne donnait que vcpu/ramGo/diskGo : sans lui Nova
                     # aurait reçu un `flavorRef` nul.
                     gabarit=await gabarit_pour(p, vm.flavor, vm.vcpu, vm.ramGo, vm.diskGo),
-                    reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
+                    reseau_id=await reseau_amont(ctx, vm.espaceId, entre.get("reseauId")),
                     cles_ssh_publiques=_cles(entre, cle_admin),
                     cloud_init=entre.get("cloudInit"),
                     cle_ssh=entre.get("cleSsh"),
@@ -523,10 +522,12 @@ class ExecuteurVmCompose(Executeur):
         if index == 0:
             entre = travail.entree or {}
             espace_id = entre.get("espaceId")
-            from synelia.modules.espaces.service import depot as depot_espaces
+            from synelia.modules.reseau.service import reseau_amont
             from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
-            secrets_espace = await depot_espaces.secrets(ctx, espace_id) if espace_id else {}
+            reseau_id = (
+                await reseau_amont(ctx, espace_id, entre.get("reseauId")) if espace_id else None
+            )
             gabarits = entre.get("gabarits") or {}
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             cle_admin = await assurer_cle_ssh_zone(ctx)
@@ -544,7 +545,7 @@ class ExecuteurVmCompose(Executeur):
                             nom=machine_nom,
                             image_id=mac["imageId"],
                             gabarit=gabarit,
-                            reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
+                            reseau_id=reseau_id,
                             cles_ssh_publiques=_cles(entre, cle_admin),
                             cloud_init=entre.get("cloudInit"),
                             cle_ssh=entre.get("cleSsh"),

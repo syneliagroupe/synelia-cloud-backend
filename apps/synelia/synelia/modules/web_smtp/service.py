@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
+from sqlalchemy import func, select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Travail
+from synelia_db.modeles import Ressource, Travail
+from synelia_db.rls import sans_org
+from synelia_kernel import erreurs
 from synelia_kernel.ids import jeton_opaque
 from synelia_openstack import relais_smtp
 
@@ -40,6 +45,31 @@ depot_webhook = Depot(
 
 HOTE = "smtp.synelia.cloud"
 PORTS = [587]
+
+
+async def exiger_domaines(ctx: Contexte, domaines: Sequence[str] | None) -> list[str] | None:
+    """Les domaines au nom desquels l'organisation enverra, en minuscules. Un nom géré ici pour
+    une autre organisation, ou l'un de ses sous-domaines, est refusé."""
+    from synelia.modules.web_domaines.service import exiger_nom_valide
+
+    if domaines is None:
+        return None
+    noms = [exiger_nom_valide(d.strip()) for d in domaines]
+    parents = {
+        n.split(".", i)[-1] for n in noms for i in range(n.count("."))
+    }  # a.b.ci : a.b.ci, b.ci
+    async with sans_org(ctx.session):
+        q = select(Ressource.id).where(
+            Ressource.type == "web_domaine",
+            func.lower(Ressource.nom).in_(parents),
+            Ressource.org_id != ctx.org_id,
+            Ressource.supprime_le.is_(None),
+        )
+        ailleurs = (await ctx.session.execute(q.limit(1))).first()
+    if ailleurs is not None:
+        message = "Un de ces domaines n'appartient pas à votre organisation."
+        raise erreurs.validation(message, {"domainesAutorises": message})
+    return noms
 
 
 def amont() -> relais_smtp.RelaisSmtpSimule:

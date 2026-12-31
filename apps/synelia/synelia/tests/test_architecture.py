@@ -133,7 +133,7 @@ TOLERES: dict[tuple[str, str], int] = {
     ("routeur-importe-sql-ou-amont", "transverses/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "travaux/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "web_hebergement/router_hebergements.py"): 1,
-    ("test-fournisseur-openstack", "espaces/openvpn.py"): 4,
+    ("test-fournisseur-openstack", "espaces/openvpn.py"): 1,
     ("test-fournisseur-openstack", "espaces/service.py"): 5,
 }
 
