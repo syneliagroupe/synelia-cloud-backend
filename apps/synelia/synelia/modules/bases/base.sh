@@ -276,18 +276,21 @@ vider_gtid() {
   my "$NOM" -e 'RESET BINARY LOGS AND GTIDS' 2>/dev/null || my "$NOM" -e 'RESET MASTER'
 }
 
+# Essais toutes les 10 s (60 par défaut) et sans fin : MySQL 8.4 abandonne au dixième, et un
+# réplica resterait figé après une primaire éteinte dix minutes.
 suivre() { # suivre <conteneur> <hôte> <port> gtid | <fichier> <position>
   local fin
   if [ "$MOTEUR" = mariadb ]; then
     [ "$4" = gtid ] && fin='MASTER_USE_GTID=slave_pos' ||
       fin="MASTER_USE_GTID=no, MASTER_LOG_FILE='$4', MASTER_LOG_POS=$5"
     my "$1" -e "CHANGE MASTER TO MASTER_HOST='$2', MASTER_PORT=$3, MASTER_USER='root',
-      MASTER_PASSWORD='$MDP', $fin"
+      MASTER_PASSWORD='$MDP', MASTER_CONNECT_RETRY=10, $fin"
   else
     [ "$4" = gtid ] && fin='SOURCE_AUTO_POSITION=1' ||
       fin="SOURCE_AUTO_POSITION=0, SOURCE_LOG_FILE='$4', SOURCE_LOG_POS=$5"
     my "$1" -e "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$2', SOURCE_PORT=$3, SOURCE_USER='root',
-      SOURCE_PASSWORD='$MDP', GET_SOURCE_PUBLIC_KEY=1, $fin"
+      SOURCE_PASSWORD='$MDP', GET_SOURCE_PUBLIC_KEY=1,
+      SOURCE_CONNECT_RETRY=10, SOURCE_RETRY_COUNT=0, $fin"
   fi
 }
 
