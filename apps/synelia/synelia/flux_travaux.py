@@ -16,13 +16,18 @@ from datetime import timedelta
 from typing import Any
 
 from temporalio import activity, workflow
+from temporalio.common import RetryPolicy
+
+# Jamais de seconde tentative automatique : une étape interrompue n'est pas idempotente, la
+# rejouer créerait les ressources en double. La reprise passe par `relancer`.
+_UNE_SEULE_FOIS = RetryPolicy(maximum_attempts=1)
 
 
 @activity.defn(name="executer_etapes")
 async def executer_etapes(entree: dict[str, Any]) -> str:
     from synelia.travaux.worker_ctx import executer_depuis_worker
 
-    return await executer_depuis_worker(entree["travail_id"], entree.get("depuis"))
+    return await executer_depuis_worker(entree["travail_id"])
 
 
 @workflow.defn(name="TravailWorkflow")
@@ -40,14 +45,15 @@ class TravailWorkflow:
             executer_etapes,
             entree,
             start_to_close_timeout=timedelta(hours=2),
-            heartbeat_timeout=timedelta(minutes=5),
+            retry_policy=_UNE_SEULE_FOIS,
         )
         while statut in {"failed", "rolled_back"}:
             await workflow.wait_condition(lambda: self._relance)
             self._relance = False
             statut = await workflow.execute_activity(
                 executer_etapes,
-                {"travail_id": entree["travail_id"], "depuis": None},
+                {"travail_id": entree["travail_id"]},
                 start_to_close_timeout=timedelta(hours=2),
+                retry_policy=_UNE_SEULE_FOIS,
             )
         return statut
