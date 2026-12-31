@@ -12,7 +12,6 @@ from datetime import date, timedelta
 from typing import Any
 
 from synelia_contract import modeles as m
-from synelia_openstack.compute import GABARITS
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -83,7 +82,7 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
     """Coût mensuel de tout ce qui tourne, par poste (espace, site, application) et par famille
     (Calcul / Stockage / Réseau) : l'unique source de la consommation et de la ventilation."""
     # Imports tardifs : `projets.router` importe cette grille.
-    from synelia.modules.kubernetes.service import depot_cluster, depot_pool
+    from synelia.modules.kubernetes.service import depot_cluster, depot_pool, taille_pool
     from synelia.modules.projets.service import depot_projet, depot_service
 
     def dans(eid: str | None) -> bool:
@@ -126,16 +125,16 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
         cp = PRIX["k8s_controle_ha_mois" if c.controlPlane.mode == "ha" else "k8s_controle_mois"]
         res.append(_poste(c.espaceId, None, c.nom, forfait=cp))
         for pool in await depot_pool.tous(ctx, parent_id=c.id):
-            g = next((g for g in GABARITS if g["id"] == pool.flavor), None)
+            vcpu, ram, disque = taille_pool(pool.flavor) or (2, 4, None)
             n = pool.nodes
             res.append(
                 _poste(
                     c.espaceId,
                     None,
                     c.nom,
-                    vcpu=n * (g["vcpu"] if g else 2),
-                    ram=n * (g["ramGo"] if g else 4),
-                    go=n * (pool.diskGo or (g["diskGo"] if g else 40)),
+                    vcpu=n * vcpu,
+                    ram=n * ram,
+                    go=n * (pool.diskGo or disque or 40),
                 )
             )
 

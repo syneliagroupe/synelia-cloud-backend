@@ -42,6 +42,7 @@ class FauxPve:
         self.executions: list[tuple[int, str]] = []  # (vmid, script) passés à l'agent QEMU
         self.fichiers: dict[str, bytes] = {}  # écrits par `agent/file-write`
         self.tronquee = 0
+        self.refus = ""  # un script qui contient ce texte échoue dans l'invité
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         multi = parse_qs(req.content.decode())
@@ -124,7 +125,19 @@ class FauxPve:
         if p[0] == "nodes" and p[2] == "tasks":
             return ok({"status": "stopped", "exitstatus": "OK"})
         if p[2:] == ["qemu"]:
-            return ok([{"vmid": i, **x} for i, x in self.vms.items()])
+            return ok(
+                [
+                    {
+                        "vmid": i,
+                        "name": x["name"],
+                        "template": x.get("template", 0),
+                        "status": x.get("status", "stopped"),
+                        "cpus": 2,
+                        "tags": x.get("config", {}).get("tags", ""),
+                    }
+                    for i, x in self.vms.items()
+                ]
+            )
         vmid = int(p[3])
         if vmid not in self.vms:
             return httpx.Response(500, json={"data": None, "message": f"VM {vmid} does not exist"})
@@ -178,11 +191,16 @@ class FauxPve:
             self.executions.append((vmid, multi["command"][2]))
             return ok({"pid": len(self.executions)})
         if reste == ["agent", "exec-status"]:
-            sortie = "client\nremote x 1194\n"
+            script = self.executions[int(req.url.params["pid"]) - 1][1]
+            rate = bool(self.refus) and self.refus in script
+            sortie = "" if rate else "client\nremote x 1194\n"
+            if "k3s --version | awk" in script:
+                sortie = "v1.32.2+k3s1\n"
             return ok(
                 {
                     "exited": 1,
-                    "exitcode": 0,
+                    "exitcode": int(rate),
+                    "err-data": "refusé par l'invité" if rate else "",
                     "out-data": sortie,
                     **({"out-truncated": 1} if self.tronquee else {}),
                 }
@@ -193,6 +211,8 @@ class FauxPve:
             return ok()
         if reste == ["agent", "file-read"]:
             return ok({"content": "server: https://127.0.0.1:6443\n"})
+        if reste == ["rrddata"]:
+            return ok([{"cpu": 0.5, "mem": 1, "maxmem": 4, "netin": 2e6}, {"time": 1}])
         if reste == ["agent", "network-get-interfaces"]:
             ips = [{"ip-address-type": "ipv4", "ip-address": f"10.0.0.{vmid}"}]
             return ok({"result": [{"name": "lo"}, {"name": "eth0", "ip-addresses": ips}]})
@@ -400,31 +420,97 @@ def test_proxmox_ip_publique_seconde_interface() -> None:
     assert e.value.statut == 409
 
 
-def test_proxmox_k3s_sur_vms_clonees() -> None:
-    from synelia_fournisseurs.kubernetes import PiloteKubernetes, PoolSpec, SpecCluster
+def _k3s(maitres: int = 1, noeuds: int = 2):
+    from synelia_fournisseurs.kubernetes import PoolSpec, SpecCluster
     from synelia_fournisseurs.proxmox import K8sProxmox
 
     vms, faux = _proxmox()
     k8s = K8sProxmox(vms.cfg, vms._http)
+    pool = PoolSpec("Web", noeuds, 4, 8)
+    spec = SpecCluster("prod", "1.32.2", maitres, (pool,), cidr="10.9.0.0/24")
+    return k8s, faux, spec, pool, k8s.creer(spec)["id"]
+
+
+def _workers(faux: FauxPve) -> dict[int, dict]:
+    return {i: x for i, x in faux.vms.items() if "k8spool-web" in str(x.get("config", {}))}
+
+
+def test_proxmox_k3s_sur_vms_clonees() -> None:
+    from synelia_fournisseurs.kubernetes import PiloteKubernetes
+
+    k8s, faux, _, _, cl = _k3s(maitres=3)
     assert isinstance(k8s, PiloteKubernetes)
-    cl = k8s.creer(
-        SpecCluster(
-            "prod", maitres=3, pools=(PoolSpec("w", 2, gabarit_id="g1.large"),), cidr="10.9.0.0/24"
-        )
-    )
-    ids = cl["id"].split(";")
-    assert len(ids) == 5 and k8s.statut(cl["id"]) == "CREATE_COMPLETE"
-    scripts = [s for _, s in faux.executions]
+    ids = cl.split(";")
+    assert len(ids) == 3 and len(_workers(faux)) == 2 and k8s.statut(cl) == "CREATE_COMPLETE"
+    poses = [s for _, s in faux.executions if "get.k3s.io" in s]
     premier = ids[0].split("/")[1]
-    assert "--cluster-init" in scripts[0] and "server --server https://10.0.0." in scripts[1]
-    assert all(f"agent --server https://10.0.0.{premier}:6443" in s for s in scripts[3:])
-    assert len({s.split("K3S_TOKEN=")[1].split()[0] for s in scripts}) == 1  # un seul jeton
-    w = faux.vms[int(ids[3].split("/")[1])]
+    assert "--cluster-init" in poses[0] and "server --server https://10.0.0." in poses[1]
+    assert all("INSTALL_K3S_VERSION=v1.32.2+k3s1" in s for s in poses)
+    assert all(f"agent --server https://10.0.0.{premier}:6443" in s for s in poses[3:])
+    w = next(iter(_workers(faux).values()))
     assert w["config"]["cores"] == "4" and w["regles"][0]["source"] == "10.9.0.0/24"
-    assert k8s.kubeconfig(cl["id"]) == f"server: https://10.0.0.{premier}:6443\n"
-    k8s.supprimer(cl["id"])
-    assert k8s.statut(cl["id"]) == "DELETE_COMPLETE"
-    k8s.supprimer(cl["id"])  # idempotent
+    assert k8s.kubeconfig(cl) == f"server: https://10.0.0.{premier}:6443\n"
+    mesures = k8s.noeuds(cl)
+    assert len(mesures) == 5 and mesures[0]["cpu"] == 50 and mesures[0]["ram"] == 25
+    k8s.supprimer(cl)
+    assert k8s.statut(cl) == "DELETE_COMPLETE" and list(faux.vms) == [9000]
+    k8s.supprimer(cl)  # idempotent
+
+
+def test_proxmox_k3s_pools() -> None:
+    from dataclasses import replace
+
+    k8s, faux, spec, pool, cl = _k3s()
+    depart = set(_workers(faux))
+    k8s.regler_pool(cl, spec, replace(pool, noeuds=3), ["Web"])
+    assert len(_workers(faux)) == 3 and depart < set(_workers(faux))
+    n = len(faux.executions)
+    k8s.regler_pool(cl, spec, replace(pool, noeuds=3), ["Web"])
+    assert len(faux.executions) == n  # rejoué : rien à faire
+
+    # Autre taille : les nouveaux nœuds d'abord, puis chaque ancien vidé avant d'être détruit.
+    avant = set(_workers(faux))
+    k8s.regler_pool(cl, spec, replace(pool, noeuds=1, vcpu=2, ram_go=4), ["Web"])
+    assert len(_workers(faux)) == 1 and not avant & set(_workers(faux))
+    suite = [s for _, s in faux.executions[n:]]
+    pose = next(i for i, s in enumerate(suite) if "get.k3s.io" in s)
+    assert all(i > pose for i, s in enumerate(suite) if " drain " in s)
+    assert sum(" drain " in s for s in suite) == 3
+
+    # Le nœud ne se vide pas : la VM reste.
+    faux.refus = " drain "
+    with pytest.raises(erreurs.AppError):
+        k8s.supprimer_pool(cl, "Web", ["Web"])
+    assert len(_workers(faux)) == 1
+    faux.refus = ""
+    k8s.supprimer_pool(cl, "Web", ["Web"])
+    assert not _workers(faux) and k8s.statut(cl) == "CREATE_COMPLETE"
+
+    # L'installation d'un nœud échoue : la VM à moitié faite ne reste pas.
+    faux.refus = "get.k3s.io"
+    with pytest.raises(erreurs.AppError):
+        k8s.regler_pool(cl, spec, pool, [])
+    assert not _workers(faux)
+
+
+def test_proxmox_k3s_version_et_modules() -> None:
+    k8s, faux, _, _, cl = _k3s(maitres=3)
+    debut = len(faux.executions)
+    k8s.sauvegarder(cl, "1.33.0")
+    k8s.monter_maitres(cl, "1.33.0")
+    k8s.monter_noeuds(cl, "1.33.0")
+    montes = [i for i, s in faux.executions[debut:] if "v='v1.33.0+k3s1'\nk3s --version" in s]
+    serveurs = [int(x.split("/")[1]) for x in cl.split(";")]
+    assert montes == serveurs + sorted(_workers(faux))  # control plane d'abord
+    faux.refus = "k3s --version | grep"
+    with pytest.raises(erreurs.AppError):
+        k8s.monter_maitres(cl, "1.33.1")
+    faux.refus = ""
+
+    k8s.regler_modules(cl, ["cni", "cert-manager", "autoscaler"], ["traefik"])
+    script = faux.executions[-1][1]
+    assert "delete helmchart traefik" in script and '"chart": "cert-manager"' in script
+    assert "metrics-server" not in script  # k3s l'apporte déjà
 
 
 def test_proxmox_passerelle_vpn() -> None:

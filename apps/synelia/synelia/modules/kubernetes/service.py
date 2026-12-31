@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
+from sqlalchemy import select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Travail
+from synelia_db.modeles import Ressource, Travail
 from synelia_fournisseurs import PiloteKubernetes, PoolSpec, SpecCluster
-from synelia_fournisseurs.kubernetes import K8S
+from synelia_fournisseurs.kubernetes import CHARTS, K8S, MODULES_INTEGRES
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 from synelia_openstack import fournisseur
-from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
+from synelia_openstack.compute import GABARITS, ComputeOpenStack, ComputeSimule
 from synelia_openstack.magnum import MagnumOpenStack, MagnumSimule
 
 from synelia.cibles import pilote_espace
@@ -24,13 +26,68 @@ logger = logging.getLogger(__name__)
 depot_cluster = Depot("k8s_cluster", m.ClusterK8s)
 depot_pool = Depot("k8s_pool", m.PoolWorkers)
 
-MODULES = {
-    "cni": "Réseaux de pods (Calico)",
-    "ingress-nginx": "Contrôleur d'entrée HTTP",
-    "monitoring": "Surveillance et alerting",
-    "cert-manager": "Certificats TLS automatiques",
-    "autoscaler": "Autoscaler horizontal de pods",
-}
+
+def slug_module(module: str) -> str:
+    """« cert-manager 1.16.1 » → « cert-manager » : l'interface joint une version au nom."""
+    return module.split(maxsplit=1)[0].lower() if module.split() else ""
+
+
+def exiger_modules_connus(modules: list[str]) -> None:
+    connus = {*CHARTS, *MODULES_INTEGRES}
+    inconnus = [x for x in modules if slug_module(x) not in connus]
+    if inconnus:
+        raise erreurs.validation(
+            f"Module(s) non installable(s) : {', '.join(inconnus)}.",
+            {"modules": f"Disponibles : {', '.join(sorted(connus))}."},
+        )
+
+
+def taille_pool(flavor: str) -> tuple[int, int, int | None] | None:
+    """(vCPU, RAM Go, disque Go) d'un gabarit du catalogue, ou lus dans « 8 vCPU · 16 Go »."""
+    for g in GABARITS:
+        if flavor in (g["id"], g["nom"]):
+            return g["vcpu"], g["ramGo"], g["diskGo"]
+    if lu := re.search(r"(\d+)\s*vCPU\D+(\d+)\s*Go", flavor, re.IGNORECASE):
+        return int(lu[1]), int(lu[2]), None
+    return None
+
+
+def _pool_spec(pool: m.PoolWorkers) -> PoolSpec:
+    vcpu, ram, disque = taille_pool(pool.flavor) or (2, 4, None)
+    return PoolSpec(
+        nom=pool.nom,
+        noeuds=pool.nodes,
+        vcpu=vcpu,
+        ram_go=ram,
+        disque_go=pool.diskGo or disque or 40,
+        gabarit_id=pool.flavor,
+        etiquettes=tuple(pool.labels or ()),
+        marques=tuple(pool.taints or ()),
+    )
+
+
+async def _spec(ctx: Contexte, cluster: m.ClusterK8s, pools: list[m.PoolWorkers]) -> SpecCluster:
+    from synelia.modules.espaces.service import depot as depot_espaces
+    from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
+
+    secrets_espace = await depot_espaces.secrets(ctx, cluster.espaceId)
+    # Même clé de zone que `vms`/`web_hebergement`/`projets` : sans `keypair` Magnum déploie les
+    # nœuds sans aucun accès SSH, ni pour l'utilisateur ni pour nous — un cluster dégradé ne
+    # pouvait alors être diagnostiqué que via l'API Kubernetes elle-même, inutilisable si c'est
+    # justement elle qui est en cause.
+    cle_admin = await assurer_cle_ssh_zone(ctx)
+    espace = await depot_espaces.obtenir(ctx, cluster.espaceId)
+    return SpecCluster(
+        nom=cluster.nom,
+        version=cluster.version,
+        maitres=cluster.controlPlane.nodes,
+        pools=tuple(_pool_spec(x) for x in pools),
+        reseau_id=secrets_espace.get("reseau_id"),
+        cidr=espace.cidr,
+        cle_ssh=cle_admin.get("ssh_cle_nom"),
+        cles_ssh_publiques=tuple(c for c in [cle_admin.get("ssh_publique")] if c),
+        etiquettes={"org": ctx.org_id_ou_none or "", "espace": cluster.espaceId},
+    )
 
 
 def amont() -> MagnumSimule:
@@ -41,6 +98,47 @@ def amont() -> MagnumSimule:
 async def pilote_k8s(ctx: Contexte, espace_id: str):
     """Magnum ou k3s sur Proxmox, selon le socle de l'Espace du cluster."""
     return await pilote_espace(ctx, espace_id, PiloteKubernetes)
+
+
+async def cible_k8s(ctx: Contexte, cluster: m.ClusterK8s) -> tuple[Any, str]:
+    """Le pilote du cluster et son identifiant amont ; `409` si rien n'existe derrière la fiche."""
+    p = await pilote_k8s(ctx, cluster.espaceId)
+    mid = (await depot_cluster.secrets(ctx, cluster.id)).get("magnum_cluster_id")
+    if p.est_reel and not mid:
+        raise erreurs.conflit(
+            "Ce cluster n'existe pas sur le socle : sa création n'a pas abouti.",
+            code="cluster_absent",
+        )
+    return p, mid or ""
+
+
+async def _travail_actif(ctx: Contexte, cluster_id: str) -> Travail | None:
+    q = select(Travail).where(
+        Travail.cible_id == cluster_id,
+        Travail.type.like("k8s.%"),
+        Travail.statut.in_(("queued", "running")),
+    )
+    return (await ctx.session.execute(q)).scalars().first()
+
+
+async def exiger_libre(ctx: Contexte, cluster_id: str) -> None:
+    """Une opération à la fois par cluster : deux en même temps se marcheraient dessus. La ligne
+    reste verrouillée jusqu'à l'ouverture du travail."""
+    await ctx.session.execute(
+        select(Ressource.id).where(Ressource.id == cluster_id).with_for_update()
+    )
+    if actif := await _travail_actif(ctx, cluster_id):
+        raise erreurs.conflit(
+            f"Une opération est déjà en cours sur ce cluster : {actif.label}.",
+            code="operation_en_cours",
+        )
+
+
+async def ouvrir_operation(ctx: Contexte, cluster_id: str) -> None:
+    """Réserve le cluster, existant et sans opération en cours, et l'affiche en modification."""
+    await exiger_libre(ctx, cluster_id)
+    await cible_k8s(ctx, await depot_cluster.obtenir(ctx, cluster_id))
+    await depot_cluster.definir_statut(ctx, cluster_id, "updating")
 
 
 def _compute_amont() -> ComputeSimule:
@@ -68,14 +166,25 @@ async def metriques_instantanees(ctx: Contexte, cluster: m.ClusterK8s) -> dict[s
     `vms.service.diagnostics_instantanes`. Un dict avec `noeuds` toujours rempli et `agrege` à
     `None` si aucun nœud n'est `ACTIVE` (cluster provisionné mais éteint, ou en train de
     basculer d'état) : la liste des nœuds reste utile même sans agrégat CPU/RAM."""
-    if not isinstance(amont(), MagnumOpenStack):
-        return None
-    # Les nœuds se lisent par la stack Heat de Magnum : pas d'équivalent sur Proxmox.
-    if (await pilote_k8s(ctx, cluster.espaceId)).type != "openstack":
-        return None
+    p = await pilote_k8s(ctx, cluster.espaceId)
     secrets = await depot_cluster.secrets(ctx, cluster.id)
     mid = secrets.get("magnum_cluster_id")
     if not mid:
+        return None
+    mesures = await p.noeuds(mid)
+    if mesures is not None:  # le socle mesure lui-même ses nœuds (Proxmox)
+        vus = [n for n in mesures if "cpu" in n]
+        return {
+            "noeuds": mesures,
+            "agrege": {
+                "cpu": sum(n["cpu"] for n in vus) / len(vus),
+                "ram": sum(n["ram"] for n in vus) / len(vus),
+                "reseau_entrant": sum(n["reseau"] for n in vus),
+            }
+            if vus
+            else None,
+        }
+    if not isinstance(amont(), MagnumOpenStack):
         return None
     noeuds = await asyncio.to_thread(amont().cluster_nodes, mid)
     if not noeuds:
@@ -124,7 +233,8 @@ async def metriques_instantanees(ctx: Contexte, cluster: m.ClusterK8s) -> dict[s
 
 # États non terminaux : un cluster dans l'un de ces statuts peut avoir évolué côté Magnum
 # depuis le dernier relevé et vaut la peine d'être vérifié en direct (cf. `reconcilier_statut`).
-STATUTS_NON_TERMINAUX = {"provisioning", "updating"}
+# `degraded` en fait partie : un nœud rallumé remet le cluster d'aplomb.
+STATUTS_NON_TERMINAUX = {"provisioning", "updating", "degraded"}
 
 
 def _mapper_statut_magnum(statut_amont: str) -> str | None:
@@ -157,12 +267,10 @@ def _mapper_statut_magnum(statut_amont: str) -> str | None:
     return None
 
 
-# Fenêtre de sondage Magnum de la dernière étape de `k8s.create` : un échec structurel (403
-# Keystone, quota) se voit en quelques secondes, mais un provisioning réussi prend ~6 min sur
-# ce lab. Avec 45 s, le travail restait `running` à vie (PauseHumaine) alors que le cluster
-# était déjà actif ; le travail s'exécute dans le worker (pas dans la requête HTTP), il peut
-# donc attendre la vraie issue — au-delà de 20 min seulement, il se met en pause.
-_DELAI_CREATION_MAX_S = 1200.0
+# Fenêtre de sondage Magnum de `k8s.create` : un échec structurel (403 Keystone, quota) se voit
+# en quelques secondes, un provisioning réussi prend ~6 min sur ce lab. Magnum tranche lui-même
+# au bout de 60 min (`create_timeout`) : on attend un peu plus que lui.
+_DELAI_CREATION_MAX_S = 3900.0
 _DELAI_CREATION_SONDE_S = 10.0
 _GRACE_INCONNU_S = 60.0
 
@@ -211,9 +319,15 @@ async def reconcilier_statut(ctx: Contexte, cluster: m.ClusterK8s) -> m.ClusterK
         return cluster
     secrets = await depot_cluster.secrets(ctx, cluster.id)
     mid = secrets.get("magnum_cluster_id")
-    if not mid:
+    # Pendant une opération, c'est elle qui tient le statut : l'amont peut se dire prêt entre
+    # deux étapes.
+    if not mid or (cluster.statut == "updating" and await _travail_actif(ctx, cluster.id)):
         return cluster
-    statut_amont = await (await pilote_k8s(ctx, cluster.espaceId)).statut(mid)
+    try:
+        statut_amont = await (await pilote_k8s(ctx, cluster.espaceId)).statut(mid)
+    except erreurs.AppError as exc:  # un socle muet ne doit pas vider la liste des clusters
+        logger.warning("statut du cluster %s illisible : %s", cluster.id, exc)
+        return cluster
     nouveau = _mapper_statut_magnum(statut_amont)
     if nouveau and nouveau != cluster.statut:
         return await depot_cluster.definir_statut(ctx, cluster.id, nouveau)
@@ -234,120 +348,74 @@ class ExecuteurK8sCreate(Executeur):
     compensable = True
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
+        pools = list(cluster.pools or [])
         if index == 0:
-            cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
-            entree = travail.entree or {}
-            from synelia.modules.espaces.service import depot as depot_espaces
-            from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
-
-            secrets_espace = await depot_espaces.secrets(ctx, cluster.espaceId)
-            # Même clé de zone que `vms`/`web_hebergement`/`projets` : sans `keypair` Magnum
-            # déploie les nœuds sans aucun accès SSH, ni pour l'utilisateur ni pour nous — un
-            # cluster dégradé ne pouvait alors être diagnostiqué que via l'API Kubernetes elle-
-            # même, inutilisable si c'est justement elle qui est en cause.
-            cle_admin = await assurer_cle_ssh_zone(ctx)
-            espace = await depot_espaces.obtenir(ctx, cluster.espaceId)
+            await depot_cluster.definir_statut(ctx, cluster.id, "provisioning")
             p = await pilote_k8s(ctx, cluster.espaceId)
             p.exiger(K8S, "Kubernetes")
-            cl = await p.creer(
-                SpecCluster(
-                    nom=cluster.nom,
-                    maitres=cluster.controlPlane.nodes,
-                    pools=tuple(
-                        PoolSpec(
-                            nom=x["nom"],
-                            noeuds=x.get("nodes") or 1,
-                            disque_go=x.get("diskGo") or 40,
-                            gabarit_id=x.get("flavor"),
-                        )
-                        for x in entree.get("pools") or []
-                    ),
-                    reseau_id=secrets_espace.get("reseau_id"),
-                    cidr=espace.cidr,
-                    cle_ssh=cle_admin.get("ssh_cle_nom"),
-                    cles_ssh_publiques=tuple(c for c in [cle_admin.get("ssh_publique")] if c),
-                    etiquettes={"org": ctx.org_id_ou_none or "", "espace": cluster.espaceId},
-                )
-            )
+            cl = await p.creer(await _spec(ctx, cluster, pools[:1]))
             await depot_cluster.definir_secrets(ctx, cluster.id, {"magnum_cluster_id": cl["id"]})
-            c = dict(travail.contexte)
-            c["statut_amont"] = cl["statut"]
-            travail.contexte = c
-            return f"Cluster Magnum soumis ({cl['id']}, {cl['statut']})"
-        if index == len(travail.taches) - 1:
-            # Dernière étape du catalogue (« Publier le kubeconfig ») : avant ce correctif, le
-            # travail passait `ok`/`done` ici sans jamais reconsulter Magnum depuis la
-            # soumission (étape 0) — y compris quand la création amont échouait vite (403
-            # Keystone d'imbrication d'AC, limitation de plateforme connue), ce que seule une
-            # lecture ultérieure de la ressource révélait. On resonde donc Magnum ici, borné à
-            # `_DELAI_CREATION_MAX_S` (cf. commentaire sur la constante) :
-            #  - statut terminal `running` : l'étape réussit franchement (cluster confirmé actif).
-            #  - statut terminal `degraded` (`*_FAILED`, cluster disparu) : on fait échouer
-            #    l'étape (`compenser` supprime le cluster amont, la ressource passe `degraded`,
-            #    le travail `rolled_back`) — plus de faux `done` sur un échec réel.
-            #  - toujours non terminal après la fenêtre bornée (provisioning réel en cours,
-            #    plausible : un vrai Heat/CAPI prend plusieurs minutes) : ni succès ni échec
-            #    avéré, donc `PauseHumaine` — le travail reste `running`, cette étape reste
-            #    honnêtement non `ok` plutôt que de mentir sur une complétion pas encore connue.
-            #    Un `GET /kubernetes/{id}` (`reconcilier_statut`) continue de rafraîchir la
-            #    ressource entre-temps ; `POST /travaux/{id}/annulation` reste disponible pour
-            #    clore ce travail si l'opérateur ne veut pas attendre davantage.
-            secrets = await depot_cluster.secrets(ctx, travail.cible_id or "")
-            mid = secrets.get("magnum_cluster_id")
-            if not mid:
-                return None
-            cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
-            statut_amont = await _attendre_issue_creation(
-                await pilote_k8s(ctx, cluster.espaceId), mid
-            )
-            c = dict(travail.contexte)
-            c["statut_amont"] = statut_amont
-            travail.contexte = c
+            travail.contexte = {**travail.contexte, "statut_amont": cl["statut"]}
+            posee = cl.get("version") or cluster.version
+            if posee != cluster.version:
+                await depot_cluster.modifier(ctx, cluster.id, {"version": posee})
+                return (
+                    f"Cluster demandé au socle, en {posee} : {cluster.version} n'y est pas proposé"
+                )
+            return f"Cluster demandé au socle, en {posee}"
+        p, mid = await cible_k8s(ctx, cluster)
+        if index == 1:
+            # On attend la vraie issue avant de rien poser sur le cluster : `*_FAILED` fait
+            # échouer l'étape (`compenser` nettoie l'amont). Toujours en cours à la fin de la
+            # fenêtre : ni succès ni échec avéré, donc `PauseHumaine`, et `reconcilier_statut`
+            # continue de rafraîchir la fiche.
+            statut_amont = await _attendre_issue_creation(p, mid)
+            travail.contexte = {**travail.contexte, "statut_amont": statut_amont}
             mappe = _mapper_statut_magnum(statut_amont)
             if mappe == "degraded":
                 raise erreurs.amont_indisponible(
-                    "magnum",
-                    f"La création du cluster Magnum a échoué (statut `{statut_amont}`).",
+                    "kubernetes", f"La création du cluster a échoué (statut `{statut_amont}`)."
                 )
-            if mappe is None or mappe in ("provisioning", "updating"):
+            if mappe != "running":
                 raise PauseHumaine(
-                    f"Cluster Magnum toujours `{statut_amont}` après "
-                    f"{int(_DELAI_CREATION_MAX_S)} s de sondage — provisioning réel "
-                    "probablement en cours, statut définitif pas encore connu."
+                    f"Cluster toujours `{statut_amont}` après {int(_DELAI_CREATION_MAX_S)} s : "
+                    "création probablement en cours, issue pas encore connue."
                 )
-            return f"Cluster Magnum confirmé actif (`{statut_amont}`)"
+            return f"Cluster actif (`{statut_amont}`)"
+        if index == 2:
+            spec = await _spec(ctx, cluster, pools)
+            for x in spec.pools[1:]:
+                await p.regler_pool(mid, spec, x, ())
+            return f"{len(pools)} pool(s) en place"
+        if index == 3:
+            modules = [slug_module(x) for x in cluster.modules]
+            try:
+                await p.regler_modules(mid, modules, [])
+            except Exception as exc:  # noqa: BLE001 — un chart en échec ne détruit pas le cluster
+                logger.warning("modules du cluster %s : %s", cluster.id, exc)
+                await depot_cluster.modifier(ctx, cluster.id, {"modules": []})
+                return f"Modules non installés, à relancer depuis la fiche du cluster : {exc}"
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        # N'est atteint que si la dernière étape a confirmé `running` ci-dessus (sinon : échec/
-        # rollback, ou `PauseHumaine` qui n'appelle jamais `terminer`) — `statut_amont` ici est
-        # donc toujours une valeur `*_COMPLETE` en pratique, mais on garde le même mappage que
-        # `reconcilier_statut` par défense en profondeur plutôt que de supposer `running` en dur.
-        statut_amont = str(travail.contexte.get("statut_amont", ""))
-        statut = "running" if statut_amont.endswith("COMPLETE") else "provisioning"
-        await depot_cluster.definir_statut(ctx, travail.cible_id or "", statut)
-        # Migrer les pools initiaux du ClusterK8s vers depot_pool pour une source de vérité
-        # unique (tous les pools, qu'ils soient créés avec le cluster ou après, vivent dans
-        # depot_pool — cf. bug fixé : pools initiaux inaccessibles via PATCH/DELETE).
+        # Les pools vivent dans `depot_pool`, créés avec le cluster ou après : une seule source.
         cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
         for pool in cluster.pools or []:
             await depot_pool.creer(ctx, pool, parent_id=travail.cible_id, id_=nouvel_id())
-        # Vider ClusterK8s.pools puisque la lecture assemble désormais les pools depuis depot_pool.
-        cluster_sans_pools = cluster.model_copy(update={"pools": []})
-        await depot_cluster.remplacer(ctx, travail.cible_id or "", cluster_sans_pools)
+        await depot_cluster.remplacer(
+            ctx, cluster.id, cluster.model_copy(update={"pools": [], "statut": "running"})
+        )
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
-        secrets = await depot_cluster.secrets(ctx, travail.cible_id or "")
-        mid = secrets.get("magnum_cluster_id")
+        cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
+        # `ClusterK8s.statut` n'a pas de valeur `erreur` dans le contrat : `degraded` est l'état
+        # le plus proche d'un cluster dont la création amont a échoué.
+        await depot_cluster.definir_statut(ctx, cluster.id, "degraded")
+        mid = (await depot_cluster.secrets(ctx, cluster.id)).get("magnum_cluster_id")
         if mid:
-            cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
             await (await pilote_k8s(ctx, cluster.espaceId)).supprimer(mid)
-        # `ClusterK8s.statut` n'a pas de valeur `erreur` dans le contrat (seulement `running`/
-        # `degraded`/`provisioning`/`updating`) : écrire `erreur` ici cassait la prochaine
-        # lecture (`Depot._vers_modele` valide `r.donnees` contre le modèle Pydantic, qui
-        # rejette la valeur hors énumération) — `degraded` est l'état le plus proche d'un
-        # cluster dont la création amont a échoué.
-        await depot_cluster.definir_statut(ctx, travail.cible_id or "", "degraded")
+            await depot_cluster.definir_secrets(ctx, cluster.id, {"magnum_cluster_id": ""})
 
 
 @executeur("k8s.delete")
@@ -362,31 +430,60 @@ class ExecuteurK8sDelete(Executeur):
         await depot_cluster.supprimer(ctx, travail.cible_id or "", logique=True)
 
 
+# Les opérations suivantes n'écrivent en base qu'une fois l'amont servi (`terminer`) : un refus
+# du socle laisse la fiche telle qu'elle était, et `reconcilier_statut` relit l'état réel.
+
+
 @executeur("k8s.upgrade")
 class ExecuteurK8sUpgrade(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
-        await depot_cluster.remplacer(
-            ctx,
-            travail.cible_id or "",
-            cluster.model_copy(
-                update={
-                    "version": travail.entree.get("version") or cluster.version,
-                    "statut": "running",
-                }
-            ),
+        p, mid = await cible_k8s(ctx, cluster)
+        version = travail.entree["version"]
+        if index == 0:
+            return await p.sauvegarder(mid, version)
+        if index == 1:
+            return await p.monter_maitres(mid, version)
+        if index == 2:
+            return await p.monter_noeuds(mid, version)
+        statut_amont = await p.statut(mid)
+        if _mapper_statut_magnum(statut_amont) != "running":
+            raise erreurs.amont_indisponible(
+                "kubernetes", f"Cluster en {version}, mais pas d'aplomb (`{statut_amont}`)."
+            )
+        return "Cluster d'aplomb ; les modules gardent leur version"
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        await depot_cluster.definir_statut(
+            ctx, travail.cible_id or "", "running", version=travail.entree["version"]
         )
+
+
+async def _regler_pool(ctx: Contexte, travail: Travail, pool: m.PoolWorkers) -> str:
+    cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
+    p, mid = await cible_k8s(ctx, cluster)
+    connus = [x.nom for x in await depot_pool.tous(ctx, parent_id=cluster.id)]
+    spec = await _spec(ctx, cluster, [pool])
+    await p.regler_pool(mid, spec, spec.pools[0], connus)
+    return f"{pool.nodes} nœud(s) en service"
 
 
 @executeur("k8s.pool.create")
 class ExecuteurK8sPoolCreate(Executeur):
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        return await _regler_pool(ctx, travail, m.PoolWorkers.model_validate(travail.entree))
+
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         pool = m.PoolWorkers.model_validate(travail.entree)
         await depot_pool.creer(ctx, pool, parent_id=travail.cible_id, id_=nouvel_id())
+        await depot_cluster.definir_statut(ctx, travail.cible_id or "", "running")
 
 
 @executeur("k8s.pool.roll")
 class ExecuteurK8sPoolRoll(Executeur):
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        return await _regler_pool(ctx, travail, m.PoolWorkers.model_validate(travail.entree))
+
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         nom = travail.contexte.get("nom", "")
         nouveau = m.PoolWorkers.model_validate(travail.entree)
@@ -395,10 +492,18 @@ class ExecuteurK8sPoolRoll(Executeur):
                 r.donnees = nouveau.model_dump(mode="json")
                 await ctx.session.flush()
                 break
+        await depot_cluster.definir_statut(ctx, travail.cible_id or "", "running")
 
 
 @executeur("k8s.pool.delete")
 class ExecuteurK8sPoolDelete(Executeur):
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
+        p, mid = await cible_k8s(ctx, cluster)
+        connus = [x.nom for x in await depot_pool.tous(ctx, parent_id=cluster.id)]
+        await p.supprimer_pool(mid, travail.contexte["nom"], connus)
+        return None
+
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         nom = travail.contexte.get("nom", "")
         for r in await depot_pool.lignes(ctx, parent_id=travail.cible_id or ""):
@@ -406,15 +511,20 @@ class ExecuteurK8sPoolDelete(Executeur):
                 await ctx.session.delete(r)
                 await ctx.session.flush()
                 break
+        await depot_cluster.definir_statut(ctx, travail.cible_id or "", "running")
 
 
 @executeur("k8s.modules")
 class ExecuteurK8sModules(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
-        modules = travail.entree.get("modules") or cluster.modules
-        await depot_cluster.remplacer(
-            ctx,
-            travail.cible_id or "",
-            cluster.model_copy(update={"modules": modules, "statut": "running"}),
+        p, mid = await cible_k8s(ctx, cluster)
+        voulus = [slug_module(x) for x in travail.entree["modules"]]
+        retires = [x for x in map(slug_module, cluster.modules) if x not in voulus]
+        await p.regler_modules(mid, voulus, retires)
+        return None
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        await depot_cluster.definir_statut(
+            ctx, travail.cible_id or "", "running", modules=travail.entree["modules"]
         )
