@@ -25,7 +25,7 @@ from synelia.travaux import Executeur, executeur
 
 
 class Ecriture(BaseModel):
-    """Une écriture du grand-livre (crédit positif)."""
+    """Une écriture du grand-livre. Montant toujours positif : le type donne le sens."""
 
     id: str
     orgId: str
@@ -44,6 +44,9 @@ class CycleFacturation(BaseModel):
     montantTotal: int | None = None
     echecs: list[dict[str, str]] | None = None
 
+
+# Part du prépayé qu'une facture a consommée.
+DEDUCTION = "avance_deduite"
 
 depot_ecriture = Depot("ecriture", Ecriture, champ_nom="libelle", libelle="Écriture")
 
@@ -66,13 +69,22 @@ def mois_precedent(periode: str) -> str:
 
 
 async def solde_credit(ctx: Contexte) -> int:
+    """Prépayé restant : les crédits moins ce que les factures en ont déduit."""
     # Un règlement de facture n'est pas une avance : les plus anciens portent pourtant le type
     # `credit`, seul leur libellé les distingue.
     reglement = ("Paiement facture ", "Paiement Paystack facture ")
-    ecritures = await depot_ecriture.tous(
-        ctx, filtre=lambda e: e.type == "credit" and not e.libelle.startswith(reglement)
+    ecritures = await depot_ecriture.tous(ctx)
+    credits = sum(
+        e.montant for e in ecritures if e.type == "credit" and not e.libelle.startswith(reglement)
     )
-    return sum(e.montant for e in ecritures)
+    return credits - sum(e.montant for e in ecritures if e.type == DEDUCTION)
+
+
+def net_a_payer(facture: m.Facture | dict[str, Any]) -> int:
+    """Ce que le client doit encore : le total TTC moins l'avance déduite à l'émission."""
+    if isinstance(facture, m.Facture):
+        return facture.total - (facture.avanceDeduite or 0)
+    return facture["total"] - (facture.get("avanceDeduite") or 0)
 
 
 async def crediter(ctx: Contexte, org_id: str, libelle: str, montant: int) -> None:
@@ -242,6 +254,11 @@ async def pdf_facture(ctx: Contexte, facture_id: str) -> tuple[str, bytes]:
                 ("Total HT", f.sousTotal),
                 (f"TVA {f.tvaPct:g} %", taxe),
                 ("Total TTC", f.total),
+                *(
+                    (("Avance déduite", -f.avanceDeduite), ("Net à payer", net_a_payer(f)))
+                    if f.avanceDeduite
+                    else ()
+                ),
             )
         ),
     ]

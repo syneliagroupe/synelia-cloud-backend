@@ -193,6 +193,10 @@ async def _ips_sinceres(ctx: Contexte, vm: m.Vm, p, sid: str) -> m.Vm:
     return await depot.modifier(ctx, vm.id, {"ips": [i.model_dump() for i in ips]})
 
 
+def noms_lot(nom: str, quantite: int | None) -> list[str]:
+    return [f"{nom}{i}" for i in range(1, quantite + 1)] if (quantite or 1) > 1 else [nom]
+
+
 async def exiger_plan(ctx: Contexte, plan_id: str | None) -> None:
     """Un `backupPlanId` inconnu afficherait une machine protégée que rien ne sauvegarde.
     Dépôt déclaré ici : `sauvegarde.service` importe déjà ce module."""
@@ -534,9 +538,7 @@ class ExecuteurVmCompose(Executeur):
             p = await pilote_vm(ctx, espace_id)
             serveurs: list[dict] = []
             for mac in entre.get("machines") or []:
-                quantite = mac.get("quantite") or 1
-                for i in range(quantite):
-                    machine_nom = mac["nom"] if quantite == 1 else f"{mac['nom']}{i + 1}"
+                for machine_nom in noms_lot(mac["nom"], mac.get("quantite")):
                     gabarit = await gabarit_pour(
                         p, gabarits.get(mac["nom"]), mac["vcpu"], mac["ramGo"], mac["diskGo"]
                     )
@@ -564,6 +566,7 @@ class ExecuteurVmCompose(Executeur):
                             "nics": mac.get("nics") or 1,
                             "ip_privee": srv.ip_privee,
                             "backupPlanId": mac.get("backupPlanId") or None,
+                            "tags": [mac["role"]] if mac.get("role") else None,
                         }
                     )
                     # À chaque serveur : si le suivant échoue, `compenser` détruit celui-ci.
@@ -605,6 +608,7 @@ class ExecuteurVmCompose(Executeur):
                 hardware=MATERIEL_DEFAUT.model_copy(update={"nics": srv["nics"]}),
                 site=site,
                 backupPlanId=srv.get("backupPlanId"),
+                tags=srv.get("tags"),
             )
             await depot.creer(ctx, vm, parent_id=espace_id)
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv["serveur_id"]})

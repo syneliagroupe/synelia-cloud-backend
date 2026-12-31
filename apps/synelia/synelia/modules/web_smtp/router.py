@@ -43,7 +43,9 @@ async def _relais(ctx: Contexte) -> m.RelaisSmtp:
 
 @router.get("", response_model=m.RelaisSmtp, response_model_exclude_none=True)
 async def obtenir_relais_smtp(ctx: Contexte = Depends(exige(None))) -> Any:
-    return await _relais(ctx)
+    relais = await _relais(ctx)
+    relais.authentification = await service.authentification(relais)
+    return relais
 
 
 @router.post(
@@ -120,6 +122,14 @@ async def modifier_relais_smtp(
             "parJour": quota_jour,
             "parHeure": max(100, quota_jour // 24),
         }
+    if "domainesAutorises" in modifs:
+        # L'état connu était celui des anciens domaines.
+        vide = m.Authentification1(spf="absent", dkim="absent", dmarc="")
+        suite = relais.model_copy(
+            update={"domainesAutorises": modifs["domainesAutorises"], "authentification": vide}
+        )
+        etat = await service.authentification(suite)
+        modifs["authentification"] = etat.model_dump(mode="json")
     await depot.modifier(ctx, relais.id, modifs)
     await journaliser(
         ctx,
@@ -128,7 +138,9 @@ async def modifier_relais_smtp(
         cible_id=relais.id,
         details=modifs,
     )
-    return await depot.obtenir(ctx, relais.id)
+    relais = await depot.obtenir(ctx, relais.id)
+    relais.authentification = await service.authentification(relais)
+    return relais
 
 
 # ── clés ────────────────────────────────────────────────────────────────

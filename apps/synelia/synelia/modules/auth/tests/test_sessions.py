@@ -3,9 +3,11 @@ retiré, invitation et réinitialisation du mot de passe."""
 
 from datetime import timedelta
 
+import httpx
 import pyotp
 import pytest
 from sqlalchemy import func, select, update
+from synelia.modules.auth import service as auth
 from synelia.securite import hacher_jeton
 from synelia_db import session as db
 from synelia_db.modeles import (
@@ -397,3 +399,59 @@ def test_route_publique_limitee_par_adresse():
     a, b = requete(b"Bearer a"), requete(b"Bearer b")
     assert cle_client(a, publique=True) == cle_client(b, publique=True) == "ip:203.0.113.7"
     assert cle_client(a) != cle_client(b)
+
+
+def _depuis(client, ip: str) -> httpx.AsyncClient:
+    """Le même serveur, appelé depuis une autre adresse."""
+    transport = httpx.ASGITransport(app=client._transport.app, client=(ip, 1))
+    return httpx.AsyncClient(transport=transport, base_url=client.base_url)
+
+
+async def test_essais_de_mot_de_passe_limites_par_compte(client, liens):
+    email = (await _membre(client, "limite"))["utilisateur"]["email"]
+
+    async def essai(ip: str, mdp: str, adresse: str = email):
+        async with _depuis(client, ip) as c:
+            return await c.post("/v1/auth/connexion", json={"email": adresse, "motDePasse": mdp})
+
+    assert (await essai("198.51.100.7", MDP)).status_code == 200  # l'adresse habituelle
+
+    # Une adresse seule s'arrête après ses essais, même avec le bon mot de passe ensuite.
+    for _ in range(auth.MDP_ECHECS_PAR_ADRESSE):
+        assert (await essai("203.0.113.1", "faux")).status_code == 401
+    r = await essai("203.0.113.1", MDP)
+    assert (r.status_code, r.json()["erreur"]["code"]) == (429, "connexion_limitee")
+
+    # Un tiers qui change d'adresse épuise le compte commun des adresses inconnues…
+    for i in range(auth.MDP_ECHECS_INCONNUES - auth.MDP_ECHECS_PAR_ADRESSE):
+        assert (await essai(f"203.0.113.{i + 10}", "faux")).status_code == 401
+    assert (await essai("203.0.113.200", MDP)).status_code == 429
+    # … sans fermer la porte au titulaire, qui garde le droit de se tromper.
+    assert (await essai("198.51.100.7", "faux")).status_code == 401
+    assert (await essai("198.51.100.7", MDP)).status_code == 200
+
+    # Le lien reçu par courriel fait entrer d'où que ce soit et remet le compte à zéro.
+    await client.post("/v1/auth/mot-de-passe/oubli", json={"email": email})
+    async with _depuis(client, "203.0.113.200") as c:
+        r = await c.post(
+            "/v1/auth/mot-de-passe/reinitialiser",
+            json={"jeton": liens[-1].split("jeton=")[1], "motDePasse": "Nouveau!2026-mdp"},
+        )
+    assert r.status_code == 200, r.text
+    assert (await essai("203.0.113.1", "Nouveau!2026-mdp")).status_code == 200
+
+    # Une adresse de courriel sans compte répond exactement pareil.
+    for _ in range(auth.MDP_ECHECS_PAR_ADRESSE):
+        assert (await essai("203.0.113.1", "faux", "personne@exemple.ci")).status_code == 401
+    assert (await essai("203.0.113.1", "faux", "personne@exemple.ci")).status_code == 429
+
+
+async def test_les_essais_de_mot_de_passe_se_perdent_avec_le_temps(client, monkeypatch):
+    email = (await _membre(client, "limitetemps"))["utilisateur"]["email"]
+    corps = {"email": email, "motDePasse": "faux"}
+    for _ in range(auth.MDP_ECHECS_PAR_ADRESSE):
+        assert (await client.post("/v1/auth/connexion", json=corps)).status_code == 401
+    corps["motDePasse"] = MDP
+    assert (await client.post("/v1/auth/connexion", json=corps)).status_code == 429
+    monkeypatch.setattr(auth, "MDP_ECHECS_FENETRE_S", 0)
+    assert (await client.post("/v1/auth/connexion", json=corps)).status_code == 200

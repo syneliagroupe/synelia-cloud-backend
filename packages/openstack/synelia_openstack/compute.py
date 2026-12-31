@@ -473,9 +473,15 @@ class ComputeOpenStack(ComputeSimule):
         pas sur les métadonnées : on relit celles du projet, ou de tous s'il est inconnu."""
         from synelia_openstack.erreurs import traduire
 
-        filtre = {"project_id": projet_id} if projet_id else {}
         try:
-            serveurs = list(self._c().compute.servers(all_projects=True, **filtre))
+            c = self._c()
+            # Le projet de la plateforme aussi : `essayer_image` y crée ses serveurs.
+            filtres = (
+                [{"project_id": p} for p in dict.fromkeys((projet_id, c.current_project_id))]
+                if projet_id
+                else [{}]
+            )
+            serveurs = [s for f in filtres for s in c.compute.servers(all_projects=True, **f)]
         except Exception as exc:
             raise traduire(exc, "Machine virtuelle") from None
         for s in serveurs:
@@ -627,6 +633,51 @@ class ComputeOpenStack(ComputeSimule):
         son image ne fait que pointer vers des instantanés Cinder)."""
         img = self._c().image.find_image(image_id, ignore_missing=True)
         return round(img.size / 1e9, 1) if img and img.size else None
+
+    def essayer_image(self, serveur_id: str, image_id: str) -> bool:
+        """Démarre `image_id` dans un serveur temporaire sans réseau, au gabarit de
+        `serveur_id`, puis le supprime. Vrai si la console atteint une invite de connexion ;
+        faux si le serveur tourne sans qu'elle en montre une (Windows, console muette).
+
+        En admin, comme l'instantané lui-même : ni le quota ni la liste de serveurs de l'Espace
+        n'en portent la trace."""
+        import time
+
+        from synelia_openstack.erreurs import traduire
+
+        c = self._c()
+        essai = None
+        try:
+            f = c.compute.get_server(serveur_id).flavor
+            # Nova ≥ 2.47 décrit le gabarit sans son id, mais avec son nom.
+            nom = getattr(f, "original_name", None) or f.id
+            essai = c.compute.create_server(
+                name=f"essai-reprise-{serveur_id[:8]}",
+                image_id=image_id,
+                flavor_id=c.compute.find_flavor(nom, ignore_missing=False).id,
+                networks="none",
+                metadata={"synelia_travail": marque_courante.get() or ""},
+            )
+            c.compute.wait_for_server(essai, wait=600)
+            fin = time.monotonic() + 600  # cloud-init sans réseau attend longtemps
+            vivante = False
+            while not vivante and time.monotonic() < fin:
+                vivante = any("login:" in ligne for ligne in self.journaux(essai.id, 50))
+                if not vivante:
+                    time.sleep(10)
+        except Exception as exc:
+            from synelia_kernel import erreurs as _e
+
+            if essai is not None:
+                try:
+                    self.supprimer_serveur(essai.id)
+                except Exception:  # noqa: BLE001, S110 — l'erreur d'origine prime ; l'appelant purge
+                    pass
+            if isinstance(exc, _e.AppError):
+                raise
+            raise traduire(exc, "Machine virtuelle") from None
+        self.supprimer_serveur(essai.id)
+        return vivante
 
     def supprimer_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> None:
         """Supprime réellement l'image Glance d'un instantané — sans cet appel, `DELETE

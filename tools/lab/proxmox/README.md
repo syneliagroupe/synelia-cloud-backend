@@ -13,7 +13,7 @@ Un vrai Proxmox VE 9 dans une VM iximiuz Labs, pour essayer les pilotes de
 | `portail.sh` | l'application, socle Proxmox réel et OpenStack simulé ; `portail.sh api` la laisse sur :4000 |
 | `web.sh` | hébergement web, bases, SFTP, Drive et projets Docker : `web.sh prepare` puis `web.sh <étapes>` (fonctions de `web.py`), `web.sh relancer` après une correction |
 | `portail.sh k8s [ha\|modules]` | un cluster Kubernetes par l'API (pools, modules, montée de version), vérifié avec le kubeconfig du client |
-| `portail.sh bases postgresql 16 17` | une base managée, de la création à la montée de version, vérifiée en SQL |
+| `portail.sh bases postgresql 16 17` (ou `mysql`, `mariadb`, `mongodb`, `redis`) | une base managée, de la création à la montée de version, vérifiée dans le moteur |
 | `portail.sh reseau` | adresses publiques, load balancer, accès VPN et tunnel IPsec, vérifiés par du vrai trafic |
 
 ## Démarrer
