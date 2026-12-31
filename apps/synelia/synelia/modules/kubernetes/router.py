@@ -15,6 +15,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.modules.espaces.service import exiger_site
 from synelia.modules.kubernetes.service import (
     cible_k8s,
     depot_cluster,
@@ -167,7 +168,7 @@ async def creer_cluster(
     corps: m.ClusterK8sCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot_cluster.exiger_nom_libre(ctx, corps.nom)
-    await Depot("espace", m.EspaceCloud).obtenir(ctx, corps.espaceId)
+    exiger_site(await Depot("espace", m.EspaceCloud).obtenir(ctx, corps.espaceId), corps.site)
     p = await pilote_k8s(ctx, corps.espaceId)
     p.exiger(K8S, "Kubernetes")
     _numero(corps.version)

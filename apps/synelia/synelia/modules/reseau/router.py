@@ -16,6 +16,8 @@ from synelia.audit import journaliser
 from synelia.cibles import exiger_espace
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
+from synelia.modules.espaces.service import depot as depot_espaces
+from synelia.modules.espaces.service import exiger_site
 from synelia.modules.observabilite.mesures import series_ressource
 from synelia.modules.reseau import service, traefik
 from synelia.modules.reseau.service import (
@@ -202,8 +204,9 @@ async def lister_ips(
 async def reserver_ip(
     corps: m.IpPubliqueReservation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
-    await exiger_espace(ctx, corps.espaceId)
-    ip, _ = await service.reserver_ip(ctx, corps.espaceId, ptr=corps.ptr, antiDdos=corps.antiDdos)
+    service.refuser_options_ip(corps.ptr, corps.antiDdos)
+    exiger_site(await depot_espaces.obtenir(ctx, corps.espaceId), corps.site)
+    ip, _ = await service.reserver_ip(ctx, corps.espaceId)
     await journaliser(
         ctx, action="ip.reservation", cible_type="ip_publique", cible_id=ip.id, cible=ip.adresse
     )
@@ -219,16 +222,15 @@ async def obtenir_ip(ipId: str, ctx: Contexte = Depends(exige(_rbac_lecture, lec
 async def modifier_ip(
     ipId: str, corps: m.IpPubliqueReservation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
-    await depot_ip.obtenir(ctx, ipId)
-    await depot_ip.modifier(ctx, ipId, corps)
-    await journaliser(
-        ctx,
-        action="ip.modification",
-        cible_type="ip_publique",
-        cible_id=ipId,
-        details=corps.model_dump(mode="json", exclude_none=True),
-    )
-    return await depot_ip.obtenir(ctx, ipId)
+    """Rien d'une IP réservée ne se modifie aujourd'hui : tout écart est refusé, pas enregistré."""
+    ip = await depot_ip.obtenir(ctx, ipId)
+    service.refuser_options_ip(corps.ptr, corps.antiDdos)
+    if corps.espaceId != ip.espaceId:
+        raise erreurs.non_porte(
+            "Une IP publique ne change pas d'Espace : libérez-la, puis réservez-en une autre."
+        )
+    exiger_site(await depot_espaces.obtenir(ctx, ip.espaceId), corps.site)
+    return await reconcilier_ip(ctx, ip)
 
 
 @router_ips.delete("/{ipId}", status_code=status.HTTP_204_NO_CONTENT)
@@ -267,6 +269,7 @@ async def attacher_ip(
         raise erreurs.conflit(
             "Cette IP est déjà attachée à une ressource.", code="ip_deja_attachee"
         )
+    service.refuser_options_ip(corps.ptr)
     cible_type, label = await resoudre_cible_attachement_ip(ctx, corps.cibleId)
 
     try:
@@ -275,15 +278,12 @@ async def attacher_ip(
         raise
     except Exception as exc:  # noqa: BLE001
         raise traduire(exc, "IP publique") from None
-    changement: dict[str, Any] = {"attachedTo": corps.cibleId, "attachedLabel": label}
-    if corps.ptr is not None:
-        changement["ptr"] = corps.ptr
-    await depot_ip.modifier(ctx, ipId, changement)
+    await depot_ip.modifier(ctx, ipId, {"attachedTo": corps.cibleId, "attachedLabel": label})
     if cible_type == "vm":
         depot_vm = Depot("vm", m.Vm)
         vm = await depot_vm.obtenir(ctx, corps.cibleId)
         ips_vm = [i for i in vm.ips if not (i.type == "publique" and i.adresse == ip.adresse)]
-        ips_vm.append(m.Ip(adresse=ip.adresse, type="publique", ptr=changement.get("ptr", ip.ptr)))
+        ips_vm.append(m.Ip(adresse=ip.adresse, type="publique"))
         await depot_vm.modifier(ctx, vm.id, {"ips": [i.model_dump() for i in ips_vm]})
     await journaliser(
         ctx, action="ip.attachement", cible_type="ip_publique", cible_id=ipId, cible=label

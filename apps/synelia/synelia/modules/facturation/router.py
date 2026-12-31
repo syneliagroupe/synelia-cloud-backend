@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -20,7 +20,6 @@ from synelia.depot import Depot
 from synelia.deps import Page, exige
 from synelia.deps.contexte import Contexte
 from synelia.modules.facturation import metrologie, paystack, service, tarification
-from synelia.modules.facturation.service import crediter
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/facturation", tags=["Facturation"])
@@ -28,11 +27,20 @@ router = APIRouter(prefix="/facturation", tags=["Facturation"])
 _RE_PERIODE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
 
+def _periode(periode: str | None) -> str:
+    """Le mois demandé, à défaut le mois en cours ; 422 s'il est mal écrit."""
+    if periode and not _RE_PERIODE.match(periode):
+        raise erreurs.validation(
+            "Periode invalide, attendu AAAA-MM.", {"periode": "Format attendu : AAAA-MM."}
+        )
+    return periode or maintenant().strftime("%Y-%m")
+
+
 @router.get("/consommation", response_model=m.Consommation, response_model_exclude_none=True)
 async def obtenir_consommation(
     periode: str | None = None, ctx: Contexte = Depends(exige("invoice.view", lecture=True))
 ) -> Any:
-    return await metrologie.consommation(ctx, periode or maintenant().strftime("%Y-%m"))
+    return await metrologie.consommation(ctx, _periode(periode))
 
 
 @router.post(
@@ -176,19 +184,15 @@ async def payer_facture(
     return {"facture": facture, "urlRedirection": None, "statut": "payee"}
 
 
-_PDF = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R>>endobj\n4 0 obj<</Length 80>>stream\nBT /F1 14 Tf 60 780 Td (FACTURE {numero}) Tj 0 -20 Td (Total: {total} FCFA) Tj ET\nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF"
-
-
 @router.get("/factures/{factureId}/pdf")
 async def obtenir_pdf_facture(
     factureId: str, ctx: Contexte = Depends(exige("invoice.view", lecture=True))
 ) -> Response:  # noqa: N803
-    facture = await Depot("facture", m.Facture).obtenir(ctx, factureId)
-    pdf = _PDF.format(numero=facture.numero, total=facture.total).encode("latin-1")
+    numero, contenu = await service.pdf_facture(ctx, factureId)
     return Response(
-        content=pdf,
+        content=contenu,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{facture.numero}.pdf"'},
+        headers={"Content-Disposition": f'inline; filename="{numero}.pdf"'},
     )
 
 
@@ -366,13 +370,19 @@ async def obtenir_sla(ctx: Contexte = Depends(exige("invoice.view", lecture=True
     response_model_exclude_none=True,
 )
 async def reclamer_credit_sla(
-    corps: m.ReclamationCredit, ctx: Contexte = Depends(exige("invoice.view", lecture=True))
+    corps: m.ReclamationCredit, ctx: Contexte = Depends(exige("invoice.view"))
 ) -> Any:
     # Avant ce correctif : aucune vérification, n'importe quel utilisateur authentifié
     # (portée `invoice.view` en lecture) déclenchait un crédit de 5000 FCFA sans qu'aucun
     # manquement SLA ne soit constaté — fraude interne triviale. On exige maintenant une
     # dispo réellement mesurée (30 derniers jours, `sla_engagements`) en dessous de
     # l'engagement pour ce composant avant de créditer quoi que ce soit.
+    # La mesure porte sur les 30 derniers jours : elle ne dit rien d'un mois plus ancien.
+    jour = maintenant()
+    if corps.periode not in {f"{jour:%Y-%m}", f"{jour - timedelta(days=30):%Y-%m}"}:
+        raise erreurs.validation(
+            "Seuls les 30 derniers jours se réclament.", {"periode": "Mois en cours, AAAA-MM"}
+        )
     engagements = (await service.sla_engagements(ctx))["engagements"]
     engagement = next((e for e in engagements if e["composant"] == corps.composant), None)
     if engagement is None:
@@ -389,8 +399,7 @@ async def reclamer_credit_sla(
             "rien à créditer.",
             code="sla_non_manque",
         )
-    await crediter(ctx, ctx.org_id, f"Crédit SLA {corps.composant} {corps.periode}", 5000)
-    ref = nouvel_id()
+    ref = await service.crediter_sla(ctx, corps.periode, engagement)
     await journaliser(
         ctx,
         action="sla.reclamation",
@@ -475,22 +484,8 @@ async def obtenir_ventilation(
     periode: str | None = None,
     ctx: Contexte = Depends(exige("invoice.view", lecture=True)),
 ) -> Any:
-    codes_espace = {e.id: e.code for e in await Depot("espace", m.EspaceCloud).tous(ctx)}
-    lignes: dict[str, int] = {}
-    for p in await metrologie.postes(ctx):
-        if axe == "famille":
-            for famille in ("Calcul", "Stockage", "Réseau"):
-                lignes[famille] = lignes.get(famille, 0) + p[famille]
-            continue
-        if axe == "application":
-            label = p["application"]
-        elif axe == "site":
-            label = p["site"]
-        else:
-            label = codes_espace.get(p["espace"], p["espace"]) or p["application"]
-        label = label or "Général"
-        lignes[label] = lignes.get(label, 0) + p["Calcul"] + p["Stockage"] + p["Réseau"]
-
+    montants = await metrologie.ventilation(ctx, axe, _periode(periode))
+    lignes = {k: round(v) for k, v in montants.items()}
     total = sum(lignes.values())
     if not lignes:
         lignes["Général"] = 0

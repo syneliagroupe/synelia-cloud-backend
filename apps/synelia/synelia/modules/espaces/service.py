@@ -230,6 +230,31 @@ async def verifier_quota(
     return e
 
 
+def exiger_site(espace: m.EspaceCloud, site: str | None) -> None:
+    """Une ressource vit là où vit son Espace : un autre site est refusé, jamais enregistré."""
+    if site and site != espace.site:
+        raise erreurs.validation(
+            f"Cet Espace est sur le site {espace.site}, pas {site}.",
+            champs={"site": f"Attendu : {espace.site}"},
+        )
+
+
+async def exiger_adresse_passerelle(ctx: Contexte, espace_id: str) -> None:
+    """Sur un socle à pont public, chaque Espace reçoit une passerelle VPN et son adresse
+    publique : sans adresse libre, refuser ici plutôt que créer l'Espace puis tout défaire."""
+    from synelia.cibles import adresse_libre
+    from synelia.modules.espaces.openvpn import _pilote_vpn
+
+    if VPN not in (await pilote_espace(ctx, espace_id, PiloteEspace)).capacites:
+        return
+    if await _pilote_vpn(ctx, espace_id) and await adresse_libre(ctx, espace_id) is None:
+        raise erreurs.conflit(
+            "Ce socle n'a aucune adresse publique libre pour la passerelle VPN de l'Espace. "
+            "Un administrateur de la plateforme doit d'abord y déclarer une plage d'IP publiques.",
+            "plages_epuisees",
+        )
+
+
 @executeur("espace.create")
 class ExecuteurEspaceCreate(Executeur):
     compensable = True

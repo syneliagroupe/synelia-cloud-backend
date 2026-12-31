@@ -176,6 +176,15 @@ async def reserver_ip(ctx: Contexte, espace_id: str, **champs) -> tuple[m.IpPubl
     return ip, amont_ip["id"]
 
 
+def refuser_options_ip(ptr: str | None = None, anti_ddos: bool | None = None) -> None:
+    """Aucun socle ne pose de DNS inverse ni de protection anti-DDoS : ces options étaient
+    inscrites sur la fiche sans rien changer sur le réseau."""
+    if ptr:
+        raise erreurs.non_porte("Le DNS inverse (PTR) d'une IP publique n'est pas disponible.")
+    if anti_ddos:
+        raise erreurs.non_porte("La protection anti-DDoS n'est pas disponible.")
+
+
 async def ip_de_plateforme(ctx: Contexte, ip: m.IpPublique) -> bool:
     """L'adresse a été réservée par le portail pour une passerelle VPN ou un répartiteur."""
     if not ip.attachedTo:
@@ -309,6 +318,8 @@ async def reconcilier_ip(ctx: Contexte, ip: m.IpPublique) -> m.IpPublique:
     """404 si Neutron ne connaît plus cette IP ; sinon, un détachement hors bande
     (port libéré côté Neutron alors que la fiche dit `attachedTo`) est reflété et
     persisté — l'API ne prétend plus une attache qui n'existe plus."""
+    # Fiches d'avant : options annoncées mais jamais posées (cf. `refuser_options_ip`).
+    ip = ip.model_copy(update={"ptr": None, "antiDdos": None})
     if not isinstance(amont_identite(), IdentiteOpenStack):
         return ip
     secrets = await depot_ip.secrets(ctx, ip.id)
@@ -320,7 +331,7 @@ async def reconcilier_ip(ctx: Contexte, ip: m.IpPublique) -> m.IpPublique:
         raise erreurs.introuvable("IP publique", ip.adresse)
     if details.get("port_id") is None and ip.attachedTo is not None:
         await depot_ip.modifier(ctx, ip.id, {"attachedTo": None, "attachedLabel": None})
-        return await depot_ip.obtenir(ctx, ip.id)
+        return ip.model_copy(update={"attachedTo": None, "attachedLabel": None})
     return ip
 
 
@@ -640,19 +651,15 @@ async def demo(session, org: Organisation, admin: Utilisateur) -> None:
             id="ip-demo-1",
             espaceId=espace_id,
             adresse="196.201.1.10",
-            ptr="api.example.com",
             attachedTo="vm-demo-web",
             attachedLabel="web-01",
-            antiDdos=False,
         ),
         m.IpPublique(
             id="ip-demo-2",
             espaceId=espace_id,
             adresse="196.201.1.11",
-            ptr="db.example.com",
             attachedTo=None,
             attachedLabel=None,
-            antiDdos=True,
         ),
     ]
     for res in ressources:
