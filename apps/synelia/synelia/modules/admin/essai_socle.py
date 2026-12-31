@@ -335,7 +335,6 @@ class Essai:
             await self.attendre(v, StatutVm.en_marche)
             return f"De {avant.nom} à {apres.nom}."
         await p.redimensionner(v, Gabarit("essai", "essai", 1, 2, 11))
-        await p.action(v, "redemarrage")
         vu = await self.dans(
             v,
             "awk '/MemTotal/{print int($2/1024)}' /proc/meminfo; "

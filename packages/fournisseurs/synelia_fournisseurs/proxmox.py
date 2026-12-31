@@ -1314,8 +1314,7 @@ class EspaceProxmox(_Pve):
 
     def creer(self, spec: SpecEspace) -> dict[str, str]:
         vnet = _nom_vnet(spec.id or spec.code)
-        # Le suffixe distingue deux clients qui ont choisi le même code.
-        pool = f"espace-{_nom_dns(spec.code)[:24]}-{vnet[1:]}"
+        pool = _nom_pool(spec.code, vnet)
         reseau = ipaddress.ip_network(spec.cidr)
         hotes = list(itertools.islice(reseau.hosts(), 2, None))
         if len(hotes) < 4:
@@ -1378,7 +1377,8 @@ class EspaceProxmox(_Pve):
         """Les clones encore en cours ne sont dans aucun pool : `supprimer_marquees` passe avant."""
         if not code.startswith("essai-"):  # un code vide désignerait les sauvegardes de tous
             raise ValueError(f"« {code} » n'est pas un essai")
-        pool = f"espace-{_nom_dns(code)}"[:40]
+        vnet = _nom_vnet(code)  # un essai n'a pas d'autre identité que son code
+        pool = _nom_pool(code, vnet)
         vms = VmProxmox(self.cfg, self._http)
         for x in self._ressources("vm"):
             if x.get("pool") == pool:
@@ -1398,7 +1398,6 @@ class EspaceProxmox(_Pve):
         for g in self._api("GET", "/cluster/firewall/groups") or []:
             if str(g.get("comment") or "").startswith(f"{pool} "):
                 reseau.supprimer_groupe(g["group"])
-        vnet = _nom_vnet(code)
         zone = "z" + vnet[1:] if self.grappe else None
         self._defaire(pool, vnet, ["pool", "groupe", "vnet"], zone, strict=True)
 
@@ -1638,6 +1637,11 @@ def _carte(pont: str, sous_reseau: dict | None) -> str:
     # `mtu=1` : celui du pont. Le réseau entre nœuds est encapsulé, donc un peu plus étroit ; une
     # VM qui l'ignore perd ses gros paquets sans message.
     return f"virtio,bridge={pont},firewall=1" + (",mtu=1" if sous_reseau else "")
+
+
+def _nom_pool(code: str, vnet: str) -> str:
+    """Le suffixe distingue deux clients qui ont choisi le même code."""
+    return f"espace-{_nom_dns(code)[:24]}-{vnet[1:]}"
 
 
 def _nom_vnet(graine: str) -> str:
