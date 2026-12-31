@@ -6,6 +6,7 @@ RBAC (créer/modifier une Organisation est une action d'équipe — un client s'
 vérifié par `test_rbac_client.py` (accès refusé là où il faut)."""
 
 from synelia_kernel import courriel
+from synelia_testing import ouvrir_acces
 
 
 async def test_cycle_organisation(client):
@@ -91,6 +92,7 @@ async def test_suspension_previent_et_coupe_les_cles(client, monkeypatch):
     )
     assert r.status_code == 201, r.text
     oid = r.json()["id"]
+    await ouvrir_acces(client, oid)
     r = await client.post(
         "/v1/securite/cles-api",
         json={"nom": "ci", "portee": ["org.dashboard.view"]},

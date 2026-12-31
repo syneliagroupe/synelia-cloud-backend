@@ -246,6 +246,7 @@ async def rafraichir_session(ctx: CtxPublic, corps: m.AuthRafraichirPostRequest)
         org_id=s.org_id,
         famille=s.famille,
         emprunt=s.emprunt,
+        role=s.role if s.emprunt else None,
         duree_s=reste,
     )
     await journaliser(

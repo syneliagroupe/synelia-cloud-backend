@@ -19,7 +19,7 @@ from synelia_db.modeles import (
 )
 from synelia_kernel import courriel
 from synelia_kernel.dates import maintenant
-from synelia_testing import forcer_code_verification, inscrire_et_verifier
+from synelia_testing import forcer_code_verification, inscrire_et_verifier, ouvrir_acces
 
 MDP = "Awa!2026-secret"
 
@@ -273,6 +273,7 @@ async def test_changer_de_mot_de_passe_ferme_les_autres_sessions(client):
 
 
 async def _inviter(client, email: str, liens: list[str], org: str, role="read_only") -> str:
+    await ouvrir_acces(client, org)
     r = await client.post(
         "/v1/invitations",
         json={"email": email, "role": role, "scopeType": "org"},

@@ -21364,8 +21364,8 @@
           "Organisations"
         ],
         "operationId": "emprunterIdentiteOrganisation",
-        "summary": "Ouvrir une session de support dans le contexte d’une organisation",
-        "description": "Session en lecture seule par défaut, bornée dans le temps et intégralement journalisée : chaque écran consulté apparaît dans l’audit de l’organisation.",
+        "summary": "Ouvrir un accès temporaire à une organisation",
+        "description": "L’équipe Synelia doit l’ouvrir avant de lire ou modifier les données d’une organisation dont elle n’est pas membre, sinon `403 acces_temporaire_requis`. Lecture seule sauf `ecriture` (`403 acces_temporaire_lecture`), 30 minutes par défaut, 8 heures au plus (`dureeMin`). L’ouverture est inscrite à l’audit de l’organisation et ses administrateurs en sont prévenus. Les routes `/admin`, `/organisations` et `/moi` n’en demandent pas.",
         "x-rbac": "org.manage",
         "parameters": [
           {

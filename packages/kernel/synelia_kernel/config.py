@@ -41,6 +41,9 @@ class Reglages(BaseSettings):
     acces_duree_s: int = 900
     rafraichissement_duree_s: int = 30 * 24 * 3600
     emprunt_duree_s: int = 1800
+    # L'équipe Synelia ouvre un accès temporaire, motivé et inscrit au journal du client, avant
+    # de lire ou modifier ses données. `false` : l'équipe y entre directement.
+    acces_temporaire_requis: bool = True
 
     cle_maitre: str | None = None  # base64 32 octets ; dérivée de `secret` sinon
 
