@@ -13,7 +13,7 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
-from synelia.cibles import exiger_espace
+from synelia.cibles import exiger_espace, exiger_plage_libre
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import depot as depot_espaces
@@ -114,6 +114,7 @@ async def creer_reseau(
     await depot_reseau.exiger_nom_libre(ctx, corps.nom)
     _valider_cidr(corps.cidr)
     await exiger_espace(ctx, corps.espaceId)
+    await exiger_plage_libre(ctx, corps.espaceId, corps.cidr, neuf=False)
     secrets_amont = await creer_reseau_amont(ctx, corps.espaceId, corps.nom, corps.cidr)
     reseau = m.Reseau(
         id=nouvel_id(),

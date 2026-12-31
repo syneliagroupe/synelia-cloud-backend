@@ -76,6 +76,7 @@ async def creer_espace(
     )
     await depot.creer(ctx, espace)
     await cibles.placer_espace(ctx, espace.id, ctx.org_id, corps.backendId, corps.site)
+    await cibles.exiger_plage_libre(ctx, espace.id, corps.cidr, neuf=True)
     await service.exiger_adresse_passerelle(ctx, espace.id)
     await avance.retenir(ctx, offre, espace.id)
     await journaliser(

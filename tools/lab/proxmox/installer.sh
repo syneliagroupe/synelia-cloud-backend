@@ -55,7 +55,7 @@ S
 echo 'postfix postfix/main_mailer_type select Local only' | debconf-set-selections
 echo "postfix postfix/mailname string $NOM.lab.internal" | debconf-set-selections
 apt-get install -qy --no-install-recommends -o Dpkg::Options::=--force-confold \
-  pve-manager ifupdown2 postfix open-iscsi dnsmasq libpve-network-perl nftables iptables
+  pve-manager ifupdown2 postfix open-iscsi dnsmasq libpve-network-perl nftables iptables frr frr-pythontools
 systemctl disable --now dnsmasq 2>/dev/null || true   # le SDN lance le sien, un par zone
 rm -f /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources
 apt-get clean
@@ -63,6 +63,8 @@ rm -f /etc/network/interfaces.new
 
 # Sur iximiuz, une policy-rc.d empêche les paquets de lancer leurs services.
 systemctl start rrdcached pve-cluster
+# frr : le routage des zones EVPN (grappe). Sans zone de ce type, il ne fait rien.
+systemctl enable --now frr 2>/dev/null || true
 systemctl start networking qmeventd pvedaemon pveproxy pvestatd pvescheduler pve-firewall \
-  pve-lxc-syscalld pve-notify-worker pve-query-machine-capabilities
+  pve-lxc-syscalld pve-ha-crm pve-ha-lrm pve-notify-worker pve-query-machine-capabilities
 pveversion

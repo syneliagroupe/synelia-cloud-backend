@@ -3,12 +3,14 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from synelia_contract import modeles as m
 from synelia_db import rls
 from synelia_db.session import fabrique
+from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
 
-from synelia.cibles import cible_espace, depot_backend
+from synelia.cibles import cible_espace, depot_backend, exiger_plage_libre
 from synelia.deps.contexte import Contexte
 
 
@@ -175,6 +177,17 @@ async def test_socle_declare_affecte_et_plages(client_org):
     espaces = (await c.get("/v1/espaces", qui="org")).json()["donnees"]
     e = next(x for x in espaces if x["code"] == "sur-pve")
     assert e["backendType"] == "proxmox" and e["isolation"] == "applicative"
+
+    # Deux réseaux d'un même Proxmox ne se recouvrent pas : refus immédiat, avec une plage libre.
+    async with fabrique()() as sess:
+        ctx = _ctx(sess)
+        ctx.reglages = ctx.reglages.model_copy(update={"simuler_socles": False})
+        for cidr in ("10.40.0.0/24", "10.0.0.0/8"):
+            with pytest.raises(erreurs.AppError) as exc:
+                await exiger_plage_libre(ctx, e["id"], cidr, neuf=False)
+            assert exc.value.statut == 422 and "Essayez 10." in str(exc.value)
+        await exiger_plage_libre(ctx, e["id"], "10.42.0.0/24", neuf=False)
+        await exiger_plage_libre(ctx, e["id"], "10.40.0.0/24", neuf=True)
 
     # IP publique sur Proxmox : tirée des plages du socle, la passerelle (.1) jamais donnée.
     await pont_public("vmbr1")
