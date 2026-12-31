@@ -135,7 +135,7 @@ async def lister_datacenters(ctx: CtxPublic) -> Any:
     return SITES_PHYSIQUES
 
 
-@router.get("/capacite")
+@router.get("/capacite", response_model=list[m.PublicCapaciteGetResponseItem])
 async def capacite_par_site(ctx: CtxPublic) -> Any:
     """Capacité installée et charge moyenne par site, agrégées depuis les socles du back-office."""
     par_site: dict[str, list[Any]] = {}
