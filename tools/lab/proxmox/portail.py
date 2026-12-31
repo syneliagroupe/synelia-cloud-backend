@@ -129,6 +129,21 @@ async def image(c: Any, esp: dict) -> str:
     return next(i["id"] for i in liste if i["nom"].startswith("ubuntu"))
 
 
+async def essai_volume(c: Any, esp: dict, vm_id: str) -> None:
+    corps = {"espaceId": esp["id"], "nom": "donnees", "tailleGo": 1, "classe": "ssd"}
+    await travail(c, await c.post("/volumes", json={**corps, "attacherA": vm_id}))
+    volumes = (await c.get(f"/volumes?parPage=200&espaceId={esp['id']}")).json()["donnees"]
+    v = next(x for x in volumes if x["nom"] == "donnees")
+    assert v["attachedTo"] == vm_id, v
+    await travail(c, await c.delete(f"/volumes/{v['id']}/attachement"))
+    await travail(c, await c.post(f"/volumes/{v['id']}/extension", json={"tailleGo": 2}))
+    v = (await c.get(f"/volumes/{v['id']}")).json()
+    print("Volume :", v)
+    assert not v.get("attachedTo") and v["tailleGo"] == 2
+    r = await c.delete(f"/volumes/{v['id']}", params={"confirmation": "donnees"})
+    assert r.status_code == 204, r.text
+
+
 async def essai(app: Any) -> None:
     c, esp = await ouvrir_espace(app)
     r = await c.post(
@@ -174,6 +189,8 @@ async def essai(app: Any) -> None:
     x = (await c.get(f"/vms/{x['id']}")).json()
     print("VM :", x["statut"], x["ips"], x["hardware"])
     assert x["hardware"]["nics"] == 1 and len(x["ips"]) == 2
+    if not PROXMOX:
+        await essai_volume(c, esp, x["id"])
     await travail(c, await c.delete(f"/vms/{x['id']}", params={"confirmation": "web-01"}))
     assert publique not in {i["adresse"] for i in await ips()}  # rendue avec la machine
     await fermer_espace(c, esp)
