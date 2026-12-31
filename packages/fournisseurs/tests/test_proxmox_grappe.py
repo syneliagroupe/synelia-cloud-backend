@@ -117,9 +117,15 @@ class FauxGrappe(FauxPve):
             if souhait := self.souhaits.pop(vmid, None):  # fait après la fin de la tâche
                 if souhait.startswith("vers:"):
                     self.ou[vmid] = souhait[5:]
+                    vm["verrou"] = True  # l'ancien nœud se range encore
                 else:
                     vm["status"] = souhait
-            return ok({"status": etat, "uptime": 999, "ha": {"managed": 1, "state": "started"}})
+            etat = {"status": etat, "uptime": 999, "ha": {"managed": 1, "state": "started"}}
+            if "verrou" in vm and self.ou[vmid] == noeud:
+                del vm["verrou"]
+                etat["lock"] = "migrate"
+            return ok(etat)
+        assert "verrou" not in vm, "VM is locked (migrate)"
         if p[4:5] == ["status"] and vmid in self.ha and p[5] in ("start", "stop", "shutdown"):
             self.souhaits[vmid] = "running" if p[5] == "start" else "stopped"
             return ok(f"UPID:{noeud}:0000:1:ha{p[5]}::root@pam:")

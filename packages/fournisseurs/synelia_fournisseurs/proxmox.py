@@ -1211,8 +1211,13 @@ class VmProxmox(_Pve):
         )
         # Sous haute disponibilité, la tâche ne fait que demander : seul le nœud d'arrivée prouve.
         fin = time.monotonic() + _ATTENTE_ARCHIVE_S
-        while self._position(vmid) != cible:
+        # Arrivée, elle reste verrouillée le temps de ranger l'ancien nœud : attendre aussi cela,
+        # sinon l'opération suivante (instantané, extinction) est refusée.
+        while True:
+            arrivee = self._position(vmid) == cible  # avant l'état, lu sinon sur l'ancien nœud
             etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+            if arrivee and not etat.get("lock"):
+                break
             if (etat.get("ha") or {}).get("state") == "error" or time.monotonic() > fin:
                 raise erreurs.amont_indisponible(
                     "proxmox", "La migration n'a pas abouti : la machine est restée sur son nœud."

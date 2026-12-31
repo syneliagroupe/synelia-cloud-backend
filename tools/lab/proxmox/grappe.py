@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 from synelia_fournisseurs import vm as v
@@ -78,8 +79,9 @@ class Essai:
         return x.id, ip
 
     def nettoyer(self) -> None:
-        for pil, i in reversed(self.vms):
-            pil.supprimer(i)
+        # Ensemble : chacune attend une minute que Proxmox retire ses copies ZFS.
+        with ThreadPoolExecutor() as ex:
+            list(ex.map(lambda x: x[0].supprimer(x[1]), self.vms))
         for _, sec in self.espaces:
             EspaceProxmox(BASE).supprimer(sec)
         dire("tout est supprimé")
