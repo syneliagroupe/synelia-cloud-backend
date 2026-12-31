@@ -5,8 +5,11 @@ RBAC (créer/modifier une Organisation est une action d'équipe — un client s'
 `/auth/inscription`, il ne crée pas d'organisation par cette API). Le côté client est
 vérifié par `test_rbac_client.py` (accès refusé là où il faut)."""
 
+from synelia_db.modeles import CleApi
+from synelia_db.session import fabrique
 from synelia_kernel import courriel
-from synelia_testing import ouvrir_acces
+
+from synelia.securite import hacher_jeton
 
 
 async def test_cycle_organisation(client):
@@ -92,14 +95,19 @@ async def test_suspension_previent_et_coupe_les_cles(client, monkeypatch):
     )
     assert r.status_code == 201, r.text
     oid = r.json()["id"]
-    await ouvrir_acces(client, oid)
-    r = await client.post(
-        "/v1/securite/cles-api",
-        json={"nom": "ci", "portee": ["org.dashboard.view"]},
-        headers={"X-Organisation-Id": oid},
-    )
-    assert r.status_code == 201, r.text
-    cle = {"X-Api-Key": r.json()["secret"], "Authorization": ""}
+    async with fabrique()() as s:  # une clé se crée par un membre, ici posée d'avance
+        s.add(
+            CleApi(
+                org_id=oid,
+                nom="ci",
+                prefixe="syn_ci",
+                secret_hash=hacher_jeton("syn_ci.secret"),
+                portee=["org.dashboard.view"],
+                role_emetteur="org_admin",
+            )
+        )
+        await s.commit()
+    cle = {"X-Api-Key": "syn_ci.secret", "Authorization": ""}
     assert (await client.get("/v1/organisations", headers=cle)).status_code == 200
 
     boite.clear()

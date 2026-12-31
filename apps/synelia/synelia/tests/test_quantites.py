@@ -33,4 +33,4 @@ async def test_refus_a_l_entree(client_org):
     r = await client_org.post(
         "/v1/web/drive", content=b"{", headers={"content-type": "application/json"}
     )
-    assert r.status_code == 422, r.text
+    assert r.status_code == 400, r.text
