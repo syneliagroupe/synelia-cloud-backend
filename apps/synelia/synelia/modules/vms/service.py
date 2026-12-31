@@ -576,7 +576,9 @@ class ExecuteurVmCompose(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         entre = travail.entree or {}
         espace_id = entre.get("espaceId")
-        site = entre.get("site") or "ABJ"
+        from synelia.modules.espaces.service import depot as depot_espaces
+
+        site = (await depot_espaces.obtenir(ctx, espace_id)).site
         p = await pilote_vm(ctx, espace_id)
         noms_images = {i.id: i.nom for i in await p.images()}
         for srv in travail.contexte.get("serveurs") or []:

@@ -230,6 +230,15 @@ async def verifier_quota(
     return e
 
 
+def exiger_site(espace: m.EspaceCloud, site: str | None) -> None:
+    """Une ressource vit là où vit son Espace : un autre site est refusé, jamais enregistré."""
+    if site and site != espace.site:
+        raise erreurs.validation(
+            f"Cet Espace est sur le site {espace.site}, pas {site}.",
+            champs={"site": f"Attendu : {espace.site}"},
+        )
+
+
 async def exiger_adresse_passerelle(ctx: Contexte, espace_id: str) -> None:
     """Sur un socle à pont public, chaque Espace reçoit une passerelle VPN et son adresse
     publique : sans adresse libre, refuser ici plutôt que créer l'Espace puis tout défaire."""

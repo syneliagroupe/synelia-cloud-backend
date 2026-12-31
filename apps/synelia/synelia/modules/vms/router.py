@@ -16,7 +16,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.cibles import pilote_espace
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
-from synelia.modules.espaces.service import verifier_quota
+from synelia.modules.espaces.service import exiger_site, verifier_quota
 from synelia.modules.observabilite.mesures import series_ressource
 from synelia.modules.vms import service
 from synelia.modules.vms.service import depot, instantane_depot, pilote_vm, reconcilier_statut
@@ -144,6 +144,7 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
     espace = await verifier_quota(
         ctx, corps.espaceId, corps.vcpu or 0, corps.ramGo or 0, corps.diskGo or 0
     )
+    exiger_site(espace, corps.site)
     flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
     image = await _image_par_id(ctx, corps.espaceId, corps.imageId)
     await depot.exiger_nom_libre(ctx, corps.nom, parent_id=corps.espaceId)
@@ -158,7 +159,7 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         ips=[],
         statut="creating",
         hardware=service.MATERIEL_DEFAUT,  # celui demandé est écrit une fois posé par le travail
-        site=corps.site or espace.site,
+        site=espace.site,
         tags=corps.tags,
         flavor=flavor,
         backupPlanId=corps.backupPlanId,
@@ -470,7 +471,9 @@ async def creer_vms_en_lot(
     total_vcpu = sum((mac.vcpu or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_ram = sum((mac.ramGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_disk = sum((mac.diskGo or 0) * (mac.quantite or 1) for mac in corps.machines)
-    await verifier_quota(ctx, corps.espaceId, total_vcpu, total_ram, total_disk)
+    exiger_site(
+        await verifier_quota(ctx, corps.espaceId, total_vcpu, total_ram, total_disk), corps.site
+    )
     p = await pilote_vm(ctx, corps.espaceId)
     images = {i.id for i in await p.images()}
     flore = {g.id: g for g in await p.gabarits()}

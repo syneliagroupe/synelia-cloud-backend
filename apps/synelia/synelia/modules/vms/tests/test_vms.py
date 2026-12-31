@@ -262,6 +262,13 @@ async def test_materiel_vm(client):
     assert (await client.get(f"/v1/vms/{vid}")).json()["hardware"] == corps
 
 
+async def test_site_de_la_vm_est_celui_de_son_espace(client):
+    espace_id = await _espace_demo(client)
+    corps = await _corps_vm(client, espace_id, "autre-site", site="GBM")
+    r = await client.post("/v1/vms", json=corps)
+    assert r.status_code == 422 and "site" in r.json()["champs"], r.text
+
+
 def _amont_refuse(*_a, **_k):
     raise erreurs.amont_indisponible("hyperviseur", "Refus de la plateforme.")
 
