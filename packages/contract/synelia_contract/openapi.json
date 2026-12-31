@@ -29476,6 +29476,7 @@
         "operationId": "purgerTravail",
         "summary": "Retirer une tâche terminée du centre de tâches",
         "description": "Refusé si le travail est encore en file ou en cours. Le journal d’audit garde la trace après la purge.",
+        "x-rbac": "component.restart",
         "parameters": [
           {
             "$ref": "#/components/parameters/Organisation"
@@ -29536,6 +29537,7 @@
         "operationId": "annulerTravail",
         "summary": "Annuler un travail en attente ou en cours",
         "description": "Les tâches déjà appliquées sont défaites quand elles sont réversibles.",
+        "x-rbac": "component.restart",
         "parameters": [
           {
             "$ref": "#/components/parameters/Organisation"
@@ -29596,7 +29598,8 @@
         ],
         "operationId": "relancerTravail",
         "summary": "Relancer un travail en échec",
-        "description": "Reprend à la première tâche non aboutie plutôt que de tout rejouer.",
+        "description": "Reprend à la première tâche non aboutie ; si l’échec a été défait (`rolled_back`), repart du début.",
+        "x-rbac": "component.restart",
         "parameters": [
           {
             "$ref": "#/components/parameters/Organisation"
@@ -54848,6 +54851,10 @@
           },
           "label": {
             "type": "string"
+          },
+          "cibleId": {
+            "type": "string",
+            "description": "Identifiant de la ressource visée, quand le travail en désigne une : le flux d'un `ia.flux.executer`."
           },
           "statut": {
             "type": "string",
