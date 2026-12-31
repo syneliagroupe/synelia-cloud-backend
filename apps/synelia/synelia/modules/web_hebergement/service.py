@@ -1756,10 +1756,10 @@ def construire_hebergement(ctx: Contexte, corps: m.HebergementCreation) -> m.Heb
         id=hid,
         orgId=ctx.org_id,
         domaine=corps.domaine,
-        domaineProvisoire=f"h-{hid[:8]}.cloud.dev01.ovh.smile.ci",
+        domaineProvisoire=f"h-{slug_court(hid)}.cloud.dev01.ovh.smile.ci",
         palier=corps.palier,
         serveur=m.Serveur(
-            nom=f"srv-{hid[:8]}",
+            nom=f"srv-{slug_court(hid)}",
             vcpu=specs_serveur_pour_palier(corps.palier)[0],
             ramGo=specs_serveur_pour_palier(corps.palier)[1],
             diskGo=specs_serveur_pour_palier(corps.palier)[2],

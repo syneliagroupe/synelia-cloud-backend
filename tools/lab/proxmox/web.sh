@@ -12,7 +12,8 @@ set -a
 PVE_PLAGE=${PVE_PLAGE:-203.0.113.0/24}
 PVE_VIP=${PVE_VIP:-203.0.113.2}
 SYNELIA_ENV=test SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0 SYNELIA_TEMPORAL_ADRESSE=
-SYNELIA_DATABASE_URL=${SYNELIA_DATABASE_URL:-sqlite+aiosqlite:///$BASE/api.sqlite3}
+# Postgres comme en production : SQLite se verrouille dès qu'un travail long tourne en fond.
+SYNELIA_DATABASE_URL=${SYNELIA_DATABASE_URL:-postgresql+asyncpg://labo:labo@127.0.0.1/labo}
 SYNELIA_TRAVAUX_EN_LIGNE=0  # en fond, comme en production : un travail dure des minutes
 SYNELIA_URL_PUBLIQUE=${SYNELIA_URL_PUBLIQUE:-http://203.0.113.1:4000}
 SYNELIA_VPS_ZONE_ESPACE_ID=zone-web-lab
@@ -33,6 +34,11 @@ relancer() {
 case "$1" in
   relancer) relancer ;;
   prepare)
+    if ! command -v psql >/dev/null; then
+      apt-get install -y -q postgresql >/dev/null
+      runuser -u postgres -- psql -qc "CREATE ROLE labo LOGIN PASSWORD 'labo'"
+      runuser -u postgres -- createdb -O labo labo
+    fi
     relancer
     uv run python -u tools/lab/proxmox/web.py socle
     set -a; . "$BASE/zone.env"; set +a
