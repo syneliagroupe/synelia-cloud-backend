@@ -10,20 +10,24 @@ ce dépassement devient gênant."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from synelia_contract import modeles as m
+from synelia_contract.rbac import roles_requis
 from synelia_db.modeles import Ressource
 from synelia_kernel import erreurs
+from synelia_kernel.config import reglages
 from synelia_kernel.dates import maintenant
 
 from synelia import push
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.admin import service as admin_service
 
 
 class _Etat(m.BudgetIA):
@@ -32,6 +36,9 @@ class _Etat(m.BudgetIA):
     # Dernier palier annoncé ce mois-ci : 0 rien, 1 seuil d'alerte, 2 plafond.
     palier: int = 0
 
+
+# asyncio ne garde qu'une référence faible à une tâche : on tient les envois en cours.
+_envois: set[asyncio.Task] = set()
 
 depot_budget = Depot("budget_ia", _Etat, libelle="Budget IA")
 
@@ -160,11 +167,29 @@ async def _alerter(ctx: Contexte, etat: _Etat, palier: int) -> None:
         if palier == 2 and etat.bloquerAuPlafond
         else "Les appels continuent."
     )
+    titre = "Budget IA épuisé" if palier == 2 else "Budget IA bientôt atteint"
+    phrase = f"{etat.consomme} FCFA dépensés sur {etat.plafondMensuel} ce mois-ci. {suite}"
     await push.notifier(
         ctx.session,
-        "Budget IA épuisé" if palier == 2 else "Budget IA bientôt atteint",
-        f"{etat.consomme} FCFA dépensés sur {etat.plafondMensuel} ce mois-ci. {suite}",
+        titre,
+        phrase,
         {"lien": "/app/ia/parametres/budget"},
         org_id=ctx.org_id,
         action="ia.budget.update",
     )
+    membres = await admin_service.membres_a_prevenir(
+        ctx, ctx.org_id, roles_requis("ia.budget.update")
+    )
+    # En tâche de fond : la ligne du budget est verrouillée, un serveur SMTP lent bloquerait
+    # tous les appels IA de l'organisation.
+    tache = asyncio.create_task(
+        admin_service.envoyer_courriels(
+            membres,
+            titre,
+            [phrase],
+            bouton_texte="Régler le budget",
+            bouton_url=f"{reglages().url_frontend}/app/ia/parametres/budget",
+        )
+    )
+    _envois.add(tache)
+    tache.add_done_callback(_envois.discard)

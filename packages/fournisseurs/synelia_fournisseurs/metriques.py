@@ -49,6 +49,11 @@ class PiloteMetriques(Protocol):
     def releve(self, spec: SpecMesure) -> dict[str, float]: ...  # maintenant
     def historique(self, spec: SpecMesure, fenetre: str) -> dict[str, Points]: ...  # {} si aucun
 
+    def octets_sortants(self, spec: SpecMesure) -> int | None:
+        """Octets envoyés par la VM depuis son démarrage, toutes interfaces et trafic privé
+        compris ; `None` si elle est éteinte ou illisible."""
+        ...
+
 
 def diagnostics_vers_valeurs(
     avant: dict, apres: dict, delta_s: float, vcpu: float
@@ -112,6 +117,11 @@ class MetriquesOpenStack:
     def historique(self, spec: SpecMesure, fenetre: str) -> dict[str, Points]:
         return {}
 
+    def octets_sortants(self, spec: SpecMesure) -> int | None:
+        d = self._nova.diagnostics(spec.id) if spec.actif else None
+        envoyes = [v for k, v in (d or {}).items() if k.endswith("_tx")]
+        return int(sum(envoyes)) if envoyes else None
+
 
 class MetriquesProxmox(_Pve):
     capacites: frozenset[str] = frozenset()
@@ -140,6 +150,13 @@ class MetriquesProxmox(_Pve):
             k: _regrouper([(t, x) for t, x in p if t >= debut], pas)
             for k, p in self._rrd(spec, _RRD[fenetre]).items()
         }
+
+    def octets_sortants(self, spec: SpecMesure) -> int | None:
+        if not spec.actif:
+            return None
+        s = self._api("GET", self._qemu(spec.id) + "/status/current") or {}
+        # Éteinte, Proxmox rend un compteur à zéro : ce n'est pas une mesure.
+        return int(s["netout"]) if s.get("status") == "running" and "netout" in s else None
 
     def _rrd(self, spec: SpecMesure, profondeur: str) -> dict[str, Points]:
         try:
@@ -247,3 +264,10 @@ class MetriquesSimulees:
             k: [(t, self._valeur(spec, k, t // pas * pas + decalage)) for t in instants]
             for k in sorted(self.portees[spec.genre])
         }
+
+    def octets_sortants(self, spec: SpecMesure) -> int | None:
+        """Débit constant propre à la VM, de l'ordre de 1 à 10 Go par jour."""
+        if not spec.actif:
+            return None
+        h = hashlib.sha256(f"{spec.id}:sortant".encode()).digest()
+        return int(time.time() * (12_000 + 100_000 * int.from_bytes(h[:4]) / 2**32))
