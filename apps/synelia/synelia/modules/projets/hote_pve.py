@@ -150,18 +150,21 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
             "Plus aucune adresse libre dans les plages du socle pour l'entrée PaaS.",
             "plages_epuisees",
         )
+    depot_ip = Depot("ip_publique", m.IpPublique, plateforme=True)
+    if ancienne := zone.get("paas_ip_id"):  # une création précédente a échoué
+        if await depot_ip.trouver(ctx, ancienne) is not None:
+            await depot_ip.supprimer(ctx, ancienne)
     ip = m.IpPublique(
         id=nouvel_id(),
         espaceId=_zone_id(ctx) or "",
         adresse=adresse.partition("/")[0],
         attachedLabel="Entrée PaaS",
     )
-    await Depot("ip_publique", m.IpPublique, plateforme=True).creer(
-        ctx, ip, secrets={"ip_flottante_id": adresse}
-    )
+    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": adresse})
     jeton = token_urlsafe(32)
     zone = {**zone, "paas_jeton": jeton}
     await _ecrire_zone(ctx, {"paas_jeton": jeton, "paas_ip_id": ip.id})
+    await ctx.session.commit()  # rend le verrou de `adresse_libre` avant la création, longue
     res = await p.creer(_spec_entree(ctx, {**zone, "paas_vip": adresse}, _LOT_SFTP))
     maj = {
         "paas_sftp_ouverts": str(_LOT_SFTP),
