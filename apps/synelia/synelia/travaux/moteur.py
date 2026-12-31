@@ -51,12 +51,14 @@ from synelia.deps.contexte import Contexte
 log = journal("travaux")
 
 
-async def _pousser(ctx: Contexte, travail: Travail, titre: str, **destinataires: Any) -> None:
+async def _pousser(
+    ctx: Contexte, travail: Travail, titre: str, lien: str = "/app/taches", **destinataires: Any
+) -> None:
     """Push vers les appareils : le demandeur d'un travail échoué, les approbateurs d'un flux."""
     from synelia import push
 
     corps = (travail.erreur or {}).get("message") or travail.label
-    donnees = {"travailId": travail.id, "type": travail.type, "lien": "/app/taches"}
+    donnees = {"travailId": travail.id, "type": travail.type, "lien": lien}
     await push.notifier(ctx.session, titre, corps, donnees, **destinataires)
 
 
@@ -176,6 +178,7 @@ def vers_contrat(t: Travail) -> dict[str, Any]:
         "orgId": t.org_id or "",
         "type": t.type,
         "label": t.label,
+        **({"cibleId": t.cible_id} if t.cible_id else {}),
         "statut": t.statut,
         "taches": [{k: v for k, v in tache.items() if v is not None} for tache in taches],
         "erreur": None if annulation_demandee(t) else t.erreur,
@@ -512,7 +515,11 @@ async def _executer(ctx: Contexte, travail: Travail) -> None:
             travail.contexte = {**travail.contexte, "attente": {"etapeIndex": i, **pause.donnees}}
             await ctx.session.commit()
             if travail.type == "ia.flux.executer":
-                approbateurs = {"org_id": travail.org_id, "action": "ia.flow.write"}
+                approbateurs = {
+                    "org_id": travail.org_id,
+                    "action": "ia.flow.write",
+                    "lien": f"/app/ia/orchestration/{travail.cible_id}",
+                }
             else:
                 approbateurs = {"utilisateur_ids": [travail.demande_par]}
             await _pousser(ctx, travail, f"Validation demandée : {travail.label}", **approbateurs)

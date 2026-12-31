@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
+from synelia_fournisseurs import Gabarit, PiloteHote, StatutVm
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id, slug_court
@@ -18,6 +19,7 @@ from synelia_openstack.ssh import SshReel, SshSimule
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.web_hebergement import vps_pve
 from synelia.travaux import Executeur, demarrer_travail, executeur
 
 depot = Depot(
@@ -59,25 +61,41 @@ _DIAGNOSTICS_VERS_SERIE = {
 }
 
 
+async def _secrets(ctx: Contexte, hebergement_id: str) -> dict[str, str]:
+    """Secrets de l'hébergement, vides pour une ligne qui n'en a pas (démo)."""
+    try:
+        return await depot.secrets(ctx, hebergement_id)
+    except erreurs.AppError:
+        return {}
+
+
+async def _mesures_serveur(ctx: Contexte, h: m.Hebergement) -> dict[str, float] | None:
+    """CPU et RAM instantanés de la VM, en %, relevés chez l'hyperviseur qui la porte."""
+    if h.statut != "en_ligne":
+        return None
+    secrets = await _secrets(ctx, h.id)
+    sid = secrets.get("serveur_id")
+    if sid and vps_pve.ici(secrets):
+        try:
+            return await (await vps_pve.pilote_hote(ctx)).mesurer(sid)
+        except erreurs.AppError:
+            return None  # hyperviseur injoignable : pas de mesure, la fiche reste lisible
+    if not sid or not isinstance(amont(), ComputeOpenStack):
+        return None
+    if (await asyncio.to_thread(amont().statut_serveur, str(sid))).upper() != "ACTIVE":
+        return None
+    from synelia.modules.vms.service import diagnostics_instantanes_pour_serveur
+
+    return await diagnostics_instantanes_pour_serveur(str(sid), h.serveur.vcpu)
+
+
 async def metriques_hebergement(ctx: Contexte, h: m.Hebergement, fenetre: str) -> dict[str, Any]:
     """Séries instantanées réelles (hyperviseur Nova/libvirt), pas un historique fabriqué.
     Stockage, requêtes HTTP et bases ne sont pas exposés par l'API diagnostics : séries
     présentes mais points vides plutôt que des zéros mensongers."""
     from synelia_kernel.dates import iso
 
-    from synelia.modules.vms.service import diagnostics_instantanes_pour_serveur
-
-    valeurs: dict[str, float] | None = None
-    if h.statut == "en_ligne" and isinstance(amont(), ComputeOpenStack):
-        try:
-            secrets = await depot.secrets(ctx, h.id)
-        except Exception:  # noqa: BLE001
-            secrets = {}
-        sid = secrets.get("serveur_id")
-        if sid:
-            statut_nova = await asyncio.to_thread(amont().statut_serveur, str(sid))
-            if statut_nova.upper() == "ACTIVE":
-                valeurs = await diagnostics_instantanes_pour_serveur(str(sid), h.serveur.vcpu)
+    valeurs = await _mesures_serveur(ctx, h)
 
     ts = maintenant()
     series: list[m.Serie] = []
@@ -285,13 +303,21 @@ _RACINE_DOCKER = "/srv/synelia"
 # `docker.service` (dépend de son socket). Un `ExecStartPre` corrige la valeur avant chaque
 # démarrage de containerd, pas seulement à la création — c'est justement un redémarrage
 # ultérieur (reboot du lab), pas la création elle-même, qui déclenche le bug.
-DROP_IN_CONTAINERD = (
-    "  - path: /etc/systemd/system/containerd.service.d/synelia-fix-version.conf\n"
-    "    content: |\n"
-    "      [Service]\n"
-    "      ExecStartPre=/bin/sh -c \"sed -i 's/^version = 4/version = 3/' "
-    '/etc/containerd/config.toml || true"\n'
-)
+_FICHIER_CONTAINERD = {
+    "/etc/systemd/system/containerd.service.d/synelia-fix-version.conf": (
+        "[Service]\n"
+        "ExecStartPre=/bin/sh -c \"sed -i 's/^version = 4/version = 3/' "
+        '/etc/containerd/config.toml || true"\n'
+    )
+}
+
+
+def _write_files(fichiers: dict[str, str]) -> str:
+    """Entrées `write_files` d'un cloud-init."""
+    return "".join(
+        f"  - path: {chemin}\n    content: |\n{indenter(contenu, 6)}\n"
+        for chemin, contenu in fichiers.items()
+    )
 
 
 def indenter(bloc: str, colonnes: int) -> str:
@@ -300,13 +326,14 @@ def indenter(bloc: str, colonnes: int) -> str:
     return "\n".join(f"{prefixe}{ligne}" for ligne in bloc.splitlines())
 
 
-def construire_cloud_init(
-    domaine: str,
-    version_php: str,
-    cle_publique: str | None = None,
-    mdp_bases: dict[str, str] | None = None,
-) -> str:
-    """`#cloud-config` : Docker + Traefik (reverse-proxy HTTP sur :80) et un conteneur PHP pour
+DROP_IN_CONTAINERD = _write_files(_FICHIER_CONTAINERD)
+
+
+def fichiers_vps(
+    domaine: str, version_php: str, mdp_bases: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Les fichiers (chemin → contenu) d'un serveur d'hébergement neuf, posés par cloud-init sur
+    OpenStack et par l'agent invité sur Proxmox : Docker + Traefik (reverse-proxy HTTP sur :80) et un conteneur PHP pour
     `domaine`, routé par son `Host()`. Nextcloud (« Drive ») est ajouté plus tard au même
     `docker-compose.yml`, sur cette même VM, quand `web_drive` est activé pour l'organisation
     (voir `web_drive.service`) — un Traefik par VM d'hébergement, tout le reste en conteneurs
@@ -373,6 +400,22 @@ networks:
         "<?php\n"
         f'echo "<h1>{domaine}</h1><p>Synelia Web Hebergement -- PHP " . phpversion() . "</p>";\n'
     )
+    return {
+        f"{_RACINE_DOCKER}/docker-compose.yml": compose,
+        f"{_RACINE_DOCKER}/traefik-dynamic/site.yml": routage,
+        f"{_RACINE_DOCKER}/www/index.php": index_php,
+        **_contenus_bases(mdp_bases),
+        **_FICHIER_CONTAINERD,
+    }
+
+
+def construire_cloud_init(
+    domaine: str,
+    version_php: str,
+    cle_publique: str | None = None,
+    mdp_bases: dict[str, str] | None = None,
+) -> str:
+    """`#cloud-config` d'une VM OpenStack : Docker, puis `fichiers_vps`."""
     # Clé SSH backend (`assurer_cle_ssh_zone`) : injectée pour root — c'est elle qui permet
     # à `router_sites` d'installer une application supplémentaire après coup, sur une VM
     # déjà en service (cloud-init ne s'exécute qu'au premier démarrage, on ne peut pas
@@ -388,14 +431,7 @@ networks:
         "  - docker.io\n"
         "  - docker-compose-v2\n"
         "write_files:\n"
-        f"  - path: {_RACINE_DOCKER}/docker-compose.yml\n"
-        "    content: |\n" + indenter(compose, 6) + "\n"
-        f"  - path: {_RACINE_DOCKER}/traefik-dynamic/site.yml\n"
-        "    content: |\n" + indenter(routage, 6) + "\n"
-        f"  - path: {_RACINE_DOCKER}/www/index.php\n"
-        "    content: |\n" + indenter(index_php, 6) + "\n"
-        f"{_fichiers_bases(mdp_bases)}"
-        f"{DROP_IN_CONTAINERD}"
+        f"{_write_files(fichiers_vps(domaine, version_php, mdp_bases))}"
         "runcmd:\n"
         "  - systemctl daemon-reload\n"
         "  - systemctl enable --now docker\n"
@@ -470,15 +506,19 @@ def _compose_bases(mdp_bases: dict[str, str] | None) -> str:
 
 
 def _fichiers_bases(mdp_bases: dict[str, str] | None) -> str:
-    """Fichiers boot des moteurs (cloud-init `write_files`, premier démarrage uniquement) :
+    return _write_files(_contenus_bases(mdp_bases))
+
+
+def _contenus_bases(mdp_bases: dict[str, str] | None) -> dict[str, str]:
+    """Fichiers boot des moteurs (premier démarrage uniquement) :
     - `bases/mariadb-init/01-root.sql` : garantit `root`@`localhost` ET `root`@`%` avec le
       mot de passe initial — sans lui, la rotation ne peut pas présumer l'existence des
       deux comptes selon les versions d'image ;
     - `bases/redis.conf` : fichier de conf mono-usage (`requirepass` + bind boucle locale)
       — `CONFIG REWRITE` y persiste la rotation, et sa réécriture reste déterministe.
-    Texte vide sans mots de passe (VM antérieures)."""
+    Rien sans mots de passe (VM antérieures)."""
     if not mdp_bases:
-        return ""
+        return {}
     init_sql = (
         f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{mdp_bases.get('mariadb', '')}';\n"
         f"CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '{mdp_bases.get('mariadb', '')}';\n"
@@ -492,12 +532,10 @@ def _fichiers_bases(mdp_bases: dict[str, str] | None) -> str:
         f"requirepass {mdp_bases.get('redis', '')}\n"
         "save ''\nappendonly no\n"
     )
-    return (
-        f"  - path: {_RACINE_DOCKER}/bases/mariadb-init/01-root.sql\n"
-        "    content: |\n" + indenter(init_sql, 6) + "\n"
-        f"  - path: {_RACINE_DOCKER}/bases/redis.conf\n"
-        "    content: |\n" + indenter(redis_conf, 6) + "\n"
-    )
+    return {
+        f"{_RACINE_DOCKER}/bases/mariadb-init/01-root.sql": init_sql,
+        f"{_RACINE_DOCKER}/bases/redis.conf": redis_conf,
+    }
 
 
 # ── Moteurs de bases : SQL réel ─────────────────────────────────────────
@@ -788,13 +826,9 @@ async def executer_sql_bases(
     no-op documenté (tests, aucune infra) — l'appelant persiste alors sa ligne comme
     avant. `SshReel` sans IP/clé/mot de passe root : échec franc, jamais de ligne
     fantôme. Toute erreur SSH remonte en `amont_indisponible` (424), jamais en 500."""
-    if not isinstance(amont_ssh(), SshReel):
+    if not (await acces_vps(ctx, hebergement_id)).reel:
         return
-    try:
-        secrets_h = await depot.secrets(ctx, hebergement_id)
-    except Exception:  # noqa: BLE001
-        secrets_h = {}
-    mdp_root = secrets_h.get(f"mdp_bases_{moteur}")
+    mdp_root = (await _secrets(ctx, hebergement_id)).get(f"mdp_bases_{moteur}")
     if not mdp_root:
         raise erreurs.amont_indisponible(
             "bases (SSH)",
@@ -803,18 +837,122 @@ async def executer_sql_bases(
     await executer_commande_vps(ctx, hebergement_id, commande_bases(moteur, mdp_root, ordres))
 
 
-async def _acces_vps(ctx: Contexte, hebergement_id: str) -> tuple[str, str]:
-    """(ip de gestion, clé privée) du VPS — échec franc si l'un manque en mode réel."""
+class VpsSsh:
+    """Un VPS joint par SSH (`amont_ssh()` : no-op documenté en simulation). Appels bloquants
+    déchargés via `asyncio.to_thread`, sans quoi un `docker compose up` lent gèlerait l'API."""
+
+    def __init__(self, ip: str, cle_privee: str) -> None:
+        self.ip, self.cle = ip, cle_privee
+        self.reel = isinstance(amont_ssh(), SshReel)
+
+    async def executer(self, commande: str) -> str:
+        return await asyncio.to_thread(amont_ssh().executer, self.ip, self.cle, commande)
+
+    lire_sortie = executer
+
+    async def ecrire(self, fichiers: dict[str, str]) -> None:
+        for chemin, contenu in fichiers.items():
+            await asyncio.to_thread(amont_ssh().ecrire_fichier, self.ip, self.cle, chemin, contenu)
+
+
+async def acces_vps(ctx: Contexte, hebergement_id: str) -> VpsSsh | vps_pve.VpsPve:
+    """De quoi piloter le serveur d'un hébergement, là où il vit : agent invité sur Proxmox,
+    SSH sur OpenStack. Échec franc (424) si l'accès manque en réel ; en simulation, `reel` est
+    faux et aucun appel ne part."""
+    secrets = await _secrets(ctx, hebergement_id)
+    if vps_pve.ici(secrets):
+        return vps_pve.VpsPve(await vps_pve.pilote_hote(ctx), secrets["serveur_id"])
     h = await depot.obtenir(ctx, hebergement_id)
-    zone = await zone_vps_secrets(ctx)
-    cle_privee = zone.get("ssh_prive")
+    cle_privee = (await zone_vps_secrets(ctx)).get("ssh_prive")
     ip = await ip_gestion_hebergement(ctx, h)
-    if not cle_privee or not ip:
+    vps = VpsSsh(ip or "", cle_privee or "")
+    if vps.reel and (not cle_privee or not ip):
         raise erreurs.amont_indisponible(
-            "VPS (SSH)",
-            "IP de gestion ou clé SSH indisponible pour ce VPS : commande impossible.",
+            "hébergement (SSH)",
+            "Aucune IP de gestion SSH backend disponible pour cette VM : soit la zone VPS n'est "
+            "pas encore initialisée, soit cette VM a été créée avant le câblage SSH/IP "
+            "flottante (non rattrapable a posteriori).",
         )
-    return ip, cle_privee
+    return vps
+
+
+async def installer_stack(
+    ctx: Contexte,
+    hebergement: m.Hebergement,
+    prefixe: str,
+    id_: str,
+    compose: str,
+    routage: str,
+    fichiers: dict[str, str],
+) -> VpsSsh | vps_pve.VpsPve:
+    """Installe une application Docker (`site` ou `drive`) sur un VPS déjà en service : son
+    compose, ses fichiers, sa route Traefik locale, puis ses conteneurs."""
+    vps = await acces_vps(ctx, hebergement.id)
+    if isinstance(vps, VpsSsh) and vps.reel:
+        sid = await serveur_id(ctx, hebergement.id)
+        if await asyncio.to_thread(amont().statut_serveur, sid) == "absente":
+            raise erreurs.amont_indisponible(
+                "hébergement (VM)",
+                "La VM de cet hébergement n'existe plus côté OpenStack (supprimée hors "
+                "bande) : l'enregistrement est orphelin, à nettoyer avant de réessayer.",
+            )
+    racine = f"{_RACINE_SITES}/{id_}"
+    await vps.ecrire(
+        {
+            f"{racine}/docker-compose.yml": compose,
+            **fichiers,
+            f"{_RACINE_DOCKER}/traefik-dynamic/{prefixe}-{id_}.yml": routage,
+        }
+    )
+    await vps.executer(f"cd {racine} && docker compose up -d")
+    return vps
+
+
+async def retirer_stack(ctx: Contexte, hebergement_id: str | None, prefixe: str, id_: str) -> None:
+    """Pendant d'`installer_stack`. Sans hébergement ou sans accès : rien à retirer."""
+    if not hebergement_id or await depot.trouver(ctx, hebergement_id) is None:
+        return
+    try:
+        vps = await acces_vps(ctx, hebergement_id)
+    except erreurs.AppError:
+        return
+    racine = f"{_RACINE_SITES}/{id_}"
+    await vps.executer(
+        f"cd {racine} && docker compose down -v; rm -rf {racine} "
+        f"{_RACINE_DOCKER}/traefik-dynamic/{prefixe}-{id_}.yml"
+    )
+
+
+async def router_hote(ctx: Contexte, hebergement_id: str, cle: str, hote: str) -> str:
+    """Route `hote` vers le VPS depuis l'entrée publique partagée ; rend la policy L7 à garder
+    pour `derouter_hote` (vide sur Proxmox : l'entrée relit ses routes, rangées par `cle`)."""
+    secrets = await _secrets(ctx, hebergement_id)
+    if vps_pve.ici(secrets):
+        await vps_pve.hote_pve.publier_route(
+            ctx, f"{hebergement_id}_{cle}", hote, secrets.get("ip_privee") or ""
+        )
+        return ""
+    zone = await zone_vps_secrets(ctx)
+    regle = await asyncio.to_thread(
+        amont_network().ajouter_regle_hote,
+        listener_id=zone.get("lb_listener_id"),
+        loadbalancer_id=zone.get("lb_id"),
+        pool_id=secrets.get("lb_pool_id"),
+        hote=hote,
+    )
+    return regle["policy_id"]
+
+
+async def derouter_hote(
+    ctx: Contexte, hebergement_id: str | None, cle: str, policy_id: str | None
+) -> None:
+    if policy_id:
+        lb_id = (await zone_vps_secrets(ctx)).get("lb_id")
+        await asyncio.to_thread(
+            amont_network().supprimer_regle_hote, policy_id, loadbalancer_id=lb_id
+        )
+    elif hebergement_id and vps_pve.ici(await _secrets(ctx, hebergement_id)):
+        await vps_pve.hote_pve.retirer_route(ctx, f"{hebergement_id}_{cle}")
 
 
 def _ssh_encore_indisponible(exc: Exception) -> bool:
@@ -842,13 +980,13 @@ def _ssh_encore_indisponible(exc: Exception) -> bool:
 async def executer_commande_vps(ctx: Contexte, hebergement_id: str, commande: str) -> None:
     """Exécute une commande shell brute sur le VPS (rotation redis, maintenance…) —
     même discipline que `executer_sql_bases` : no-op simulé, 424 franc en réel."""
-    if not isinstance(amont_ssh(), SshReel):
+    vps = await acces_vps(ctx, hebergement_id)
+    if not vps.reel:
         return
-    ip, cle_privee = await _acces_vps(ctx, hebergement_id)
     dernier: Exception | None = None
     for tentative in range(24):
         try:
-            await asyncio.to_thread(amont_ssh().executer, ip, cle_privee, commande)
+            await vps.executer(commande)
             return
         except Exception as exc:  # noqa: BLE001 — paramiko et co : 424 franc, pas 500
             from synelia_kernel import erreurs as _e
@@ -897,7 +1035,7 @@ def commande_export_base(moteur: str, base: str, mdp_root: str) -> str:
         dump = f"{binaire} -uroot {_coquille(base)}"
         env = 'MYSQL_PWD="$MDB_MDP"'
     return (
-        f"cd {_RACINE_DOCKER} && MDB_MDP={_coquille(mdp_root)} "
+        f"cd {_RACINE_DOCKER} && export MDB_MDP={_coquille(mdp_root)} && "
         f"docker compose exec -T -e {env} {service} sh -c {_coquille(dump)} | base64 -w0"
     )
 
@@ -933,7 +1071,7 @@ def commande_import_base(moteur: str, base: str, mdp_root: str) -> str:
         )
         restore = f"mysql -uroot {_coquille(base)}"
     return (
-        f"cd {_RACINE_DOCKER} && MDB_MDP={_coquille(mdp_root)} "
+        f"cd {_RACINE_DOCKER} && export MDB_MDP={_coquille(mdp_root)} && "
         f"{creer}base64 -d < {fichier} | "
         f"docker compose exec -T -e {env} {service} sh -c {_coquille(restore)}"
     )
@@ -968,20 +1106,15 @@ async def exporter_base(
     from synelia.modules.stockage.service import amont_objet
 
     cle = _cle_archive(hebergement_id, base, format_, moteur)
-    if not isinstance(amont_ssh(), SshReel):
+    vps = await acces_vps(ctx, hebergement_id)
+    if not vps.reel:
         contenu = f"-- export simulé de {base} ({moteur})\n".encode()
     else:
         import base64
 
         mdp = await _mdp_root(ctx, hebergement_id, moteur)
-        ip, cle_privee = await _acces_vps(ctx, hebergement_id)
         try:
-            sortie = await asyncio.to_thread(
-                amont_ssh().executer,
-                ip,
-                cle_privee,
-                commande_export_base(moteur, base, mdp),
-            )
+            sortie = await vps.lire_sortie(commande_export_base(moteur, base, mdp))
         except Exception as exc:  # noqa: BLE001
             from synelia_kernel import erreurs as _e
 
@@ -989,6 +1122,10 @@ async def exporter_base(
                 raise
             raise erreurs.amont_indisponible("bases (SSH)", str(exc)[:200]) from None
         contenu = base64.b64decode((sortie or "").strip() or b"")
+        if not contenu:  # le tube `dump | base64` rend 0 même quand le dump échoue
+            raise erreurs.amont_indisponible(
+                "bases", f"L'export de « {base} » est vide : le moteur a refusé la lecture."
+            )
     await asyncio.to_thread(
         amont_objet().deposer_objet,
         BUCKET_SAUVEGARDES_BASES,
@@ -1013,24 +1150,16 @@ async def importer_base(
     )
     if contenu is None:
         raise erreurs.introuvable("Archive", archive_id)
-    if not isinstance(amont_ssh(), SshReel):
+    vps = await acces_vps(ctx, hebergement_id)
+    if not vps.reel:
         return
     import base64
 
     mdp = await _mdp_root(ctx, hebergement_id, moteur)
-    ip, cle_privee = await _acces_vps(ctx, hebergement_id)
-    ssh = amont_ssh()
-    await asyncio.to_thread(
-        ssh.ecrire_fichier,
-        ip,
-        cle_privee,
-        f"{_RACINE_DOCKER}/bases/import.b64",
-        base64.b64encode(contenu).decode(),
-    )
+    archive = f"{_RACINE_DOCKER}/bases/import.b64"
+    await vps.ecrire({archive: base64.b64encode(contenu).decode()})
     try:
-        await asyncio.to_thread(
-            ssh.executer, ip, cle_privee, commande_import_base(moteur, base, mdp)
-        )
+        await vps.executer(commande_import_base(moteur, base, mdp))
     except Exception as exc:  # noqa: BLE001
         from synelia_kernel import erreurs as _e
 
@@ -1234,18 +1363,13 @@ async def appliquer_comptes_fichiers(ctx: Contexte, hebergement_id: str) -> None
             }
         )
     comptes = _filtrer_comptes_selon_acces(comptes, h.acces)
-    if not isinstance(amont_ssh(), SshReel):
+    vps = await acces_vps(ctx, hebergement_id)
+    if not vps.reel:
         return
-    ip, cle_privee = await _acces_vps(ctx, hebergement_id)
-    ssh = amont_ssh()
-    for chemin, contenu in fichiers_comptes(comptes).items():
-        await asyncio.to_thread(ssh.ecrire_fichier, ip, cle_privee, chemin, contenu)
+    await vps.ecrire(fichiers_comptes(comptes))
     try:
-        await asyncio.to_thread(ssh.executer, ip, cle_privee, commande_demarrer_fichiers())
-        await asyncio.to_thread(
-            ssh.executer,
-            ip,
-            cle_privee,
+        await vps.executer(commande_demarrer_fichiers())
+        await vps.executer(
             # Un Drive Nextcloud tourne en www-data (33) : lui rendre son `www` casse l'écriture de config.
             f"find {_RACINE_SITES} -path '*/www' -type d -exec sh -c "
             f'\'grep -q nextcloud "$(dirname "$1")/docker-compose.yml" 2>/dev/null '
@@ -1276,6 +1400,14 @@ async def appliquer_acces_ssh(ctx: Contexte, hebergement_id: str, ssh_actif: boo
     `PUT .../acces` ne faisait que mentir : `assurer_regle_ssh` est posée sans condition à la
     création de la VM (`etape` index 1 de `ExecuteurHebergementCreer`), donc le port restait
     ouvert quoi que dise le drapeau en base, dans un sens comme dans l'autre."""
+    if vps_pve.ici(await _secrets(ctx, hebergement_id)):
+        if ssh_actif:
+            raise erreurs.non_porte(
+                "SSH : ce serveur n'a pas d'adresse publique propre sur ce socle. Le SFTP reste "
+                "disponible.",
+                "ip_dediee",
+            )
+        return
     sid = await serveur_id(ctx, hebergement_id)
     n = amont_network()
     if ssh_actif:
@@ -1295,6 +1427,15 @@ async def appliquer_acces_sftp(ctx: Contexte, hebergement_id: str, sftp_actif: b
         secrets = await depot.secrets(ctx, hebergement_id)
     except Exception:  # noqa: BLE001
         secrets = {}
+    if vps_pve.ici(secrets):
+        hote = port = None
+        if sftp_actif:
+            hote, port = await vps_pve.hote_pve.ouvrir_sftp(
+                ctx, hebergement_id, secrets.get("ip_privee") or ""
+            )
+        else:
+            await vps_pve.hote_pve.fermer_hebergement(ctx, hebergement_id, sftp_seul=True)
+        return acces.model_copy(update={"portSftp": port, "hoteTransfert": hote})
     dest = secrets.get("ssh_ip") or (h.serveur.ip if h.serveur.ip else None)
     sid = secrets.get("serveur_id")
     n = amont_network()
@@ -1356,19 +1497,13 @@ async def appliquer_attachement_domaine(ctx: Contexte, hebergement_id: str, doma
     cle = f"{PREFIXE_POLICY_DOMAINE_ATTACHE}{domaine}"
     if secrets.get(cle):
         return  # déjà routé pour ce nom (rejeu idempotent)
-    pool_id = secrets.get("lb_pool_id")
-    if not pool_id:
+    if vps_pve.ici(secrets):
+        await router_hote(ctx, hebergement_id, domaine.replace(".", "_"), domaine)
+        return
+    if not secrets.get("lb_pool_id"):
         return  # hébergement jamais routé sur le LB partagé (simulé, ou création antérieure)
-    zone = await zone_vps_secrets(ctx)
-    n = amont_network()
-    regle = await asyncio.to_thread(
-        n.ajouter_regle_hote,
-        listener_id=zone.get("lb_listener_id"),
-        loadbalancer_id=zone.get("lb_id"),
-        pool_id=pool_id,
-        hote=domaine,
-    )
-    await depot.definir_secrets(ctx, hebergement_id, {cle: regle["policy_id"]})
+    policy_id = await router_hote(ctx, hebergement_id, domaine, domaine)
+    await depot.definir_secrets(ctx, hebergement_id, {cle: policy_id})
 
 
 async def appliquer_version_php(ctx: Contexte, hebergement_id: str, version: str) -> None:
@@ -1433,6 +1568,14 @@ async def reconcilier_statut(ctx: Contexte, h: m.Hebergement) -> m.Hebergement:
     # qu'on sait avoir existé.
     if not sid:
         return h
+    if vps_pve.ici(secrets):
+        try:
+            absente = await (await vps_pve.pilote_vm(ctx)).statut(sid) == StatutVm.absente
+        except erreurs.AppError:
+            return h  # hyperviseur injoignable : inconnu n'est pas absent
+        # Jamais supprimée ici, contrairement à Nova : Proxmox dit aussi « absente » d'une VM
+        # que son administrateur a migrée sur un autre nœud.
+        return await _marquer_suspendu(ctx, h) if absente else h
     statut_amont = await asyncio.to_thread(amont().statut_serveur, sid)
     if statut_amont.upper() in ("ABSENTE", "DELETED"):
         # `ABSENTE` : Nova ignore le serveur (purgé) ; `DELETED` : ligne soft-delete encore
@@ -1445,21 +1588,7 @@ async def reconcilier_statut(ctx: Contexte, h: m.Hebergement) -> m.Hebergement:
 async def reconcilier_metriques_serveur(ctx: Contexte, h: m.Hebergement) -> m.Hebergement:
     """Met à jour `serveur.chargeCpuPct` / `ramUtiliseePct` depuis Nova diagnostics (fiche
     détail uniquement — deux relevés espacés par VM, trop coûteux sur la liste)."""
-    if h.statut != "en_ligne" or not isinstance(amont(), ComputeOpenStack):
-        return h
-    try:
-        secrets = await depot.secrets(ctx, h.id)
-    except Exception:  # noqa: BLE001
-        return h
-    sid = secrets.get("serveur_id")
-    if not sid:
-        return h
-    statut_nova = await asyncio.to_thread(amont().statut_serveur, str(sid))
-    if statut_nova.upper() != "ACTIVE":
-        return h
-    from synelia.modules.vms.service import diagnostics_instantanes_pour_serveur
-
-    valeurs = await diagnostics_instantanes_pour_serveur(str(sid), h.serveur.vcpu)
+    valeurs = await _mesures_serveur(ctx, h)
     if not valeurs:
         return h
     cpu = round(valeurs["cpu"], 1)
@@ -1479,20 +1608,16 @@ async def mesurer_espace_utilise(ctx: Contexte, h: m.Hebergement) -> m.Hebergeme
     le contenu réel déployé dessus. No-op en simulé (`SshSimule.executer` renvoie une chaîne
     vide) et si aucune IP de gestion SSH n'est disponible (VM antérieure au câblage SSH/IP,
     hébergement pas encore en ligne)."""
-    if not isinstance(amont_ssh(), SshReel):
-        return h
-    zone = await zone_vps_secrets(ctx)
-    cle_privee = zone.get("ssh_prive")
-    ip = await ip_gestion_hebergement(ctx, h)
-    if not cle_privee or not ip:
+    if h.statut != "en_ligne":
         return h
     try:
-        sortie = await asyncio.to_thread(
-            amont_ssh().executer,
-            ip,
-            cle_privee,
-            f"du -sb {_RACINE_DOCKER}/sites 2>/dev/null | awk '{{print $1}}'",
-        )
+        vps = await acces_vps(ctx, h.id)
+        if not vps.reel:
+            return h
+        commande = f"du -sb {_RACINE_DOCKER}/sites 2>/dev/null | awk '{{print $1}}'"
+        # Lecture d'une fiche : ne pas attendre un agent invité qui ne répond pas.
+        attente = {"delai_s": 10} if isinstance(vps, vps_pve.VpsPve) else {}
+        sortie = await vps.executer(commande, **attente)
         octets = int((sortie or "0").split()[0])
     except Exception:  # noqa: BLE001
         return h
@@ -1511,7 +1636,7 @@ STATUTS_A_CONTROLER = {"en_ligne", "suspendu"}
 
 ETAPES_SUPPRESSION = [
     {"nom": "Suspension des sites et bases", "dureeS": 8},
-    {"nom": "Suppression du serveur (OpenStack)", "dureeS": 25},
+    {"nom": "Suppression du serveur", "dureeS": 25},
     {"nom": "Clore la facturation", "dureeS": 4},
 ]
 
@@ -2231,13 +2356,51 @@ SERVICES_PARTAGES = [
 ]
 
 
+async def _detruire_sur_proxmox(ctx: Contexte, hebergement_id: str) -> bool:
+    """La VM, ses routes et son port SFTP ; faux si l'hébergement ne vit pas sur Proxmox."""
+    secrets = await _secrets(ctx, hebergement_id)
+    if not vps_pve.ici(secrets):
+        return False
+    if secrets.get("serveur_id"):
+        await (await vps_pve.pilote_hote(ctx)).supprimer(secrets["serveur_id"])
+    await vps_pve.hote_pve.fermer_hebergement(ctx, hebergement_id)
+    return True
+
+
 @executeur("hebergement.creer")
 class ExecuteurHebergementCreer(Executeur):
     compensable = True
 
+    async def _mdp_bases(self, ctx: Contexte, hid: str) -> dict[str, str]:
+        """Mots de passe racine des moteurs partagés (get-or-create : une reprise de travail ne
+        doit jamais régénérer des secrets déjà posés, le compose déjà rendu à la VM embarque les
+        précédents)."""
+        secrets_h = await _secrets(ctx, hid)
+        mdp = {
+            moteur: secrets_h.get(f"mdp_bases_{moteur}") or jeton_opaque(20)
+            for moteur in ("mariadb", "mysql", "postgresql", "mongodb", "redis")
+        }
+        await depot.definir_secrets(ctx, hid, {f"mdp_bases_{k}": v for k, v in mdp.items()})
+        return mdp
+
+    async def _creer_sur_proxmox(self, ctx: Contexte, travail: Travail, h: m.Hebergement) -> str:
+        mdp_bases = await self._mdp_bases(ctx, h.id)
+        vm = await vps_pve.creer_vm(ctx, h)
+        # Inscrite avant d'être configurée : un échec laisse à `compenser` de quoi la supprimer.
+        travail.contexte = {**travail.contexte, **vm}
+        await depot.definir_secrets(ctx, h.id, {**vm, "socle": "proxmox"})
+        await vps_pve.configurer(
+            ctx,
+            vm["serveur_id"],
+            fichiers_vps(h.domaineProvisoire, h.php.versionDefaut, mdp_bases),
+        )
+        return f"Serveur {vm['serveur_id']} créé"
+
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 1:
             h = await depot.obtenir(ctx, travail.cible_id or "")
+            if await vps_pve.hote_pve.pilote_zone(ctx, PiloteHote) is not None:
+                return await self._creer_sur_proxmox(ctx, travail, h)
             zone = await zone_vps_secrets(ctx)
             # Garde-fou franc (constaté en direct sur le lab : sans lui, une zone VPS à
             # moitié provisionnée — `reseau_id` absent des secrets — descend jusqu'à Nova
@@ -2258,20 +2421,7 @@ class ExecuteurHebergementCreer(Executeur):
             # lent gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
             image_id = await asyncio.to_thread(image_ubuntu)
             gabarit_id = await asyncio.to_thread(gabarit_pour_palier, h.palier)
-            # Mots de passe racine des moteurs partagés (get-or-create : une reprise de
-            # travail ne doit jamais régénérer des secrets déjà posés — le compose déjà
-            # rendu à Nova embarque les précédents).
-            try:
-                secrets_h = await depot.secrets(ctx, h.id)
-            except Exception:  # noqa: BLE001
-                secrets_h = {}
-            mdp_bases = {
-                moteur: secrets_h.get(f"mdp_bases_{moteur}") or jeton_opaque(20)
-                for moteur in ("mariadb", "mysql", "postgresql", "mongodb", "redis")
-            }
-            await depot.definir_secrets(
-                ctx, h.id, {f"mdp_bases_{m}": v for m, v in mdp_bases.items()}
-            )
+            mdp_bases = await self._mdp_bases(ctx, h.id)
             srv = await asyncio.to_thread(
                 amont().creer_serveur,
                 nom=h.serveur.nom,
@@ -2323,6 +2473,12 @@ class ExecuteurHebergementCreer(Executeur):
             # d'hébergement partagent le même réseau et le même point d'entrée public.
             hid = travail.cible_id or ""
             h = await depot.obtenir(ctx, hid)
+            if vps_pve.ici(await _secrets(ctx, hid)):
+                await router_hote(ctx, hid, "provisoire", h.domaineProvisoire)
+                # Le domaine du client aussi : sur OpenStack il attend son attachement.
+                if h.domaine:
+                    await router_hote(ctx, hid, h.domaine.replace(".", "_"), h.domaine)
+                return f"Domaine {h.domaineProvisoire} routé sur l'entrée partagée"
             c = dict(travail.contexte)
             zone = await zone_vps_secrets(ctx)
             lb_id = zone.get("lb_id")
@@ -2396,6 +2552,9 @@ class ExecuteurHebergementCreer(Executeur):
         await depot.definir_statut(ctx, travail.cible_id or "", "en_ligne")
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
+        if await _detruire_sur_proxmox(ctx, travail.cible_id or ""):
+            await depot.definir_statut(ctx, travail.cible_id or "", "suspendu")
+            return
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
             await asyncio.to_thread(amont().supprimer_serveur, sid)
@@ -2419,6 +2578,10 @@ class ExecuteurHebergementCreer(Executeur):
 @executeur("hebergement.supprimer")
 class ExecuteurHebergementSupprimer(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        if await _detruire_sur_proxmox(ctx, travail.cible_id or ""):
+            await depot_enfants(ctx, travail.cible_id or "")
+            await depot.supprimer(ctx, travail.cible_id or "", logique=True)
+            return
         try:
             secrets_avant = await depot.secrets(ctx, travail.cible_id or "")
         except Exception:  # noqa: BLE001
@@ -2465,11 +2628,26 @@ ETAPES_REDIMENSIONNEMENT_PALIER = [
 
 @executeur("hebergement.redimensionner")
 class ExecuteurHebergementRedimensionner(Executeur):
-    """Montée de palier Web Cloud : redimensionne la VM Nova de zone VPS et étend la partition racine."""
+    """Montée de palier Web Cloud : redimensionne la VM de zone VPS et étend la partition racine."""
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         entree = travail.entree or {}
         gabarit_id = entree.get("gabarit_id")
+        secrets = await _secrets(ctx, travail.cible_id or "")
+        if vps_pve.ici(secrets):
+            if index == 0:
+                p, sid = await vps_pve.pilote_vm(ctx), secrets["serveur_id"]
+                nom_palier = str(entree["palier"])
+                await p.redimensionner(
+                    sid,
+                    Gabarit(
+                        nom_palier, nom_palier, entree["vcpu"], entree["ramGo"], entree["diskGo"]
+                    ),
+                )
+                # vCPU et RAM s'appliquent au redémarrage ; cloud-init y étend aussi la racine.
+                await p.action(sid, "redemarrage")
+                return f"Serveur porté au palier {nom_palier}"
+            return None
         if index == 0:
             if not gabarit_id:
                 raise erreurs.validation(
@@ -2480,16 +2658,9 @@ class ExecuteurHebergementRedimensionner(Executeur):
             await asyncio.to_thread(amont().redimensionner, sid, str(gabarit_id))
             return f"Gabarit Nova {gabarit_id}"
         if index == 1 and isinstance(amont_ssh(), SshReel):
-            h = await depot.obtenir(ctx, travail.cible_id or "")
-            zone = await zone_vps_secrets(ctx)
-            cle = zone.get("ssh_prive")
-            ip = await ip_gestion_hebergement(ctx, h)
-            if cle and ip:
-                cmd = (
-                    "growpart /dev/vda 3 2>/dev/null || true; "
-                    "resize2fs /dev/vda3 2>/dev/null || true"
-                )
-                await asyncio.to_thread(amont_ssh().executer, ip, cle, cmd)
+            await (await acces_vps(ctx, travail.cible_id or "")).executer(
+                "growpart /dev/vda 3 2>/dev/null || true; resize2fs /dev/vda3 2>/dev/null || true"
+            )
             return "Partition racine étendue"
         return None
 
@@ -2502,7 +2673,10 @@ class ExecuteurHebergementRedemarrer(Executeur):
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 1:
             sid = await serveur_id(ctx, travail.cible_id or "", travail)
-            await asyncio.to_thread(amont().action, sid, "redemarrage")
+            if vps_pve.ici(await _secrets(ctx, travail.cible_id or "")):
+                await (await vps_pve.pilote_vm(ctx)).action(sid, "redemarrage")
+            else:
+                await asyncio.to_thread(amont().action, sid, "redemarrage")
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -2526,60 +2700,17 @@ class ExecuteurSiteInstaller(Executeur):
         site = await depot_sites.obtenir(ctx, travail.cible_id or "")
         if index == 0:
             hebergement = await depot.obtenir(ctx, site.hebergementId)
-            zone = await zone_vps_secrets(ctx)
-            cle_privee = zone.get("ssh_prive")
-            ip = await ip_gestion_hebergement(ctx, hebergement)
-            # `SshSimule` est un no-op qui n'a besoin d'aucun identifiant réel : cette exigence
-            # ne s'applique qu'au vrai SSH, sinon le mode simulé (aucune zone VPS n'existe dans
-            # les tests) échoue systématiquement sur une contrainte purement réelle.
-            if isinstance(amont_ssh(), SshReel) and (not cle_privee or not ip):
-                raise erreurs.amont_indisponible(
-                    "hébergement (SSH)",
-                    "Aucune IP de gestion SSH backend disponible pour cette VM : soit la "
-                    "zone VPS n'est pas encore initialisée, soit cette VM a été créée avant "
-                    "le câblage SSH/IP flottante (non rattrapable a posteriori).",
-                )
-            if isinstance(amont_ssh(), SshReel):
-                sid = await serveur_id(ctx, hebergement.id)
-                if await asyncio.to_thread(amont().statut_serveur, sid) == "absente":
-                    raise erreurs.amont_indisponible(
-                        "hébergement (VM)",
-                        "La VM de cet hébergement n'existe plus côté OpenStack (supprimée hors "
-                        "bande) : l'enregistrement est orphelin, à nettoyer avant de réessayer.",
-                    )
             application = application_pour_site(site.type, site.hote)
             mdp = jeton_opaque(16)
             compose, routage, fichiers = construire_site_stack(
                 application, site.hote, site.phpVersion, mdp, site.id
             )
-            # SSH réel (`SshReel.executer`/`.ecrire_fichier`) : appels bloquants déchargés via
-            # `asyncio.to_thread`, sans quoi l'installation Docker Compose sur la VM cible (par
-            # nature lente) gèlerait la boucle asyncio — donc l'API entière, tous tenants
-            # confondus.
-            ssh = amont_ssh()
-            racine = f"{_RACINE_DOCKER}/sites/{site.id}"
-            await asyncio.to_thread(
-                ssh.ecrire_fichier, ip, cle_privee, f"{racine}/docker-compose.yml", compose
+            # MariaDB (le cas échéant) naît du même `docker compose up -d` que l'application.
+            vps = await installer_stack(
+                ctx, hebergement, "site", site.id, compose, routage, fichiers
             )
-            for chemin, contenu in fichiers.items():
-                await asyncio.to_thread(ssh.ecrire_fichier, ip, cle_privee, chemin, contenu)
-            await asyncio.to_thread(
-                ssh.ecrire_fichier,
-                ip,
-                cle_privee,
-                f"{_RACINE_DOCKER}/traefik-dynamic/site-{site.id}.yml",
-                routage,
-            )
-            # MariaDB (le cas échéant) est créée par ce même `docker compose up -d`, avec
-            # l'application : pas d'étape séparée à distinguer côté SSH.
-            await asyncio.to_thread(
-                ssh.executer, ip, cle_privee, f"cd {racine} && docker compose up -d"
-            )
-            await asyncio.to_thread(
-                ssh.executer,
-                ip,
-                cle_privee,
-                f"chown -R 1000:1000 {racine}/www 2>/dev/null || true",
+            await vps.executer(
+                f"chown -R 1000:1000 {_RACINE_SITES}/{site.id}/www 2>/dev/null || true"
             )
             await depot_sites.definir_secrets(
                 ctx, site.id, {"application": application, "mot_de_passe": mdp}
@@ -2589,20 +2720,9 @@ class ExecuteurSiteInstaller(Executeur):
             travail.contexte = c
             return f"{application} installé sur {hebergement.domaineProvisoire}"
         if index == 2:
-            hebergement = await depot.obtenir(ctx, site.hebergementId)
-            heb_secrets = await depot.secrets(ctx, hebergement.id)
-            zone = await zone_vps_secrets(ctx)
-            regle = await asyncio.to_thread(
-                amont_network().ajouter_regle_hote,
-                listener_id=zone.get("lb_listener_id"),
-                loadbalancer_id=zone.get("lb_id"),
-                pool_id=heb_secrets.get("lb_pool_id"),
-                hote=site.hote,
-            )
-            await depot_sites.definir_secrets(ctx, site.id, {"lb_policy_id": regle["policy_id"]})
-            c = dict(travail.contexte)
-            c["lb_policy_id"] = regle["policy_id"]
-            travail.contexte = c
+            policy_id = await router_hote(ctx, site.hebergementId, site.id, site.hote)
+            await depot_sites.definir_secrets(ctx, site.id, {"lb_policy_id": policy_id})
+            travail.contexte = {**travail.contexte, "lb_policy_id": policy_id}
             return f"Domaine {site.hote} routé sur le load balancer partagé"
         return None
 
@@ -2610,7 +2730,10 @@ class ExecuteurSiteInstaller(Executeur):
         from synelia.modules.projets import entree_dev01
 
         site = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await asyncio.to_thread(entree_dev01.publier_site_web, site.hote)
+        ip = None
+        if vps_pve.ici(await _secrets(ctx, site.hebergementId)):
+            ip = (await zone_vps_secrets(ctx)).get("paas_vip")
+        await asyncio.to_thread(entree_dev01.publier_site_web, site.hote, ip)
         await depot_sites.definir_statut(ctx, site.id, "en_ligne")
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
@@ -2619,24 +2742,9 @@ class ExecuteurSiteInstaller(Executeur):
             secrets = await depot_sites.secrets(ctx, site.id)
         except Exception:  # noqa: BLE001
             secrets = {}
-        zone = await zone_vps_secrets(ctx)
         policy_id = travail.contexte.get("lb_policy_id") or secrets.get("lb_policy_id")
-        if policy_id:
-            await asyncio.to_thread(
-                amont_network().supprimer_regle_hote, policy_id, loadbalancer_id=zone.get("lb_id")
-            )
-        hebergement = await depot.trouver(ctx, site.hebergementId)
-        cle_privee = zone.get("ssh_prive")
-        ip = hebergement and await ip_gestion_hebergement(ctx, hebergement)
-        if hebergement and cle_privee and ip:
-            racine = f"{_RACINE_DOCKER}/sites/{site.id}"
-            await asyncio.to_thread(
-                amont_ssh().executer,
-                ip,
-                cle_privee,
-                f"cd {racine} && docker compose down -v; rm -rf {racine} "
-                f"{_RACINE_DOCKER}/traefik-dynamic/site-{site.id}.yml",
-            )
+        await derouter_hote(ctx, site.hebergementId, site.id, policy_id)
+        await retirer_stack(ctx, site.hebergementId, "site", site.id)
         await depot_sites.definir_statut(ctx, site.id, "suspendu")
 
 
@@ -2648,24 +2756,9 @@ class ExecuteurSiteSupprimer(Executeur):
             secrets = await depot_sites.secrets(ctx, site.id)
         except Exception:  # noqa: BLE001
             secrets = {}
-        zone = await zone_vps_secrets(ctx)
         policy_id = secrets.get("lb_policy_id")
-        if policy_id:
-            await asyncio.to_thread(
-                amont_network().supprimer_regle_hote, policy_id, loadbalancer_id=zone.get("lb_id")
-            )
-        hebergement = await depot.trouver(ctx, site.hebergementId)
-        cle_privee = zone.get("ssh_prive")
-        ip = hebergement and await ip_gestion_hebergement(ctx, hebergement)
-        if hebergement and cle_privee and ip:
-            racine = f"{_RACINE_DOCKER}/sites/{site.id}"
-            await asyncio.to_thread(
-                amont_ssh().executer,
-                ip,
-                cle_privee,
-                f"cd {racine} && docker compose down -v; rm -rf {racine} "
-                f"{_RACINE_DOCKER}/traefik-dynamic/site-{site.id}.yml",
-            )
+        await derouter_hote(ctx, site.hebergementId, site.id, policy_id)
+        await retirer_stack(ctx, site.hebergementId, "site", site.id)
         from synelia.modules.projets import entree_dev01
 
         await asyncio.to_thread(entree_dev01.retirer, site.hote)

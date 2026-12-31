@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
@@ -130,8 +131,8 @@ async def creer_hebergement(
         entree=corps.model_dump(mode="json"),
         etapes=[
             {"nom": "Réserver les quotas du palier", "dureeS": 4},
-            {"nom": "Créer le serveur d'hébergement (OpenStack)", "dureeS": 40},
-            {"nom": "Router le domaine sur le load balancer partagé (Octavia)", "dureeS": 10},
+            {"nom": "Créer le serveur d'hébergement", "dureeS": 40},
+            {"nom": "Router le domaine sur le load balancer partagé", "dureeS": 10},
             {"nom": "Provisionner le serveur de bases", "dureeS": 20},
             {"nom": "Activer la surveillance", "dureeS": 6},
         ],
@@ -186,7 +187,7 @@ async def modifier_hebergement(
         redimensionner = (
             h.statut == "en_ligne"
             and bool(secrets.get("serveur_id"))
-            and isinstance(amont(), ComputeOpenStack)
+            and (service.vps_pve.ici(secrets) or isinstance(amont(), ComputeOpenStack))
         )
         if redimensionner:
             await depot.definir_statut(ctx, hebergementId, "maintenance")
@@ -207,14 +208,18 @@ async def modifier_hebergement(
                 cible_id=hebergementId,
                 entree={
                     "palier": nouveau_palier,
-                    "gabarit_id": gabarit_nova_pour_palier(nouveau_palier),
+                    "gabarit_id": None
+                    if service.vps_pve.ici(secrets)
+                    else gabarit_nova_pour_palier(nouveau_palier),
                     "vcpu": vcpu,
                     "ramGo": ram_go,
                     "diskGo": disk_go,
                 },
                 etapes=ETAPES_REDIMENSIONNEMENT_PALIER,
             )
-            return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=travail)
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED, content=jsonable_encoder(travail)
+            )
     else:
         await depot.modifier(ctx, hebergementId, corps)
     await journaliser(
