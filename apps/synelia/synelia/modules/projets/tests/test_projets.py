@@ -1,6 +1,9 @@
+from datetime import UTC, datetime
+
 import pytest
 from synelia_db.modeles import Ressource
 from synelia_db.session import fabrique
+from synelia_kernel import erreurs
 from synelia_testing import ignorer_si_fip_epuise
 
 pytestmark = pytest.mark.anyio
@@ -320,6 +323,42 @@ async def test_domaines_applicatifs(client_org):
         f"/v1/domaines-applicatifs/{did}", params={"confirmation": "foo.apps.synelia.cloud"}
     )
     assert r.status_code == 204
+
+
+async def test_certificat_constate_sur_l_entree(client_org, monkeypatch):
+    """Avec une vraie entrée, « actif » reprend ce qu'elle sert ; sinon la fiche dit l'échec."""
+    from synelia.modules.projets import entree_dev01
+    from synelia.modules.projets.service import ExecuteurDomaineRoutage
+
+    c = client_org
+    pid = (await _projet(c, await _espace(c)))["id"]
+    await _service(c, pid, "web", "application")
+    sid = (await c.get(f"/v1/projets/{pid}/services")).json()[0]["id"]
+    r = await c.post("/v1/domaines-applicatifs", json={"hote": "foo.exemple.ci", "serviceId": sid})
+    url = f"/v1/domaines-applicatifs/{r.json()['id']}"
+    await c.post(f"{url}/verification")
+
+    async def _ip(*_a):
+        return "192.0.2.20"
+
+    def _absent(hote):
+        raise erreurs.conflit(f"Aucun certificat pour {hote}", code="certificat_absent")
+
+    emis = []
+    monkeypatch.setattr(ExecuteurDomaineRoutage, "_ip_service", _ip)
+    monkeypatch.setattr(entree_dev01, "actif", lambda: True)
+    monkeypatch.setattr(entree_dev01, "emettre_certificat", lambda *a: emis.append(a))
+    monkeypatch.setattr(entree_dev01, "lire_certificat", _absent)
+    r = await c.post(f"{url}/certificat")
+    assert r.status_code == 202 and r.json()["certificat"]["etat"] == "echec", r.text
+
+    fin = datetime(2027, 3, 1, tzinfo=UTC)
+    monkeypatch.setattr(entree_dev01, "lire_certificat", lambda _h: ("Autorité", fin))
+    r = await c.post(f"{url}/certificat")
+    assert r.status_code == 202, r.text
+    cert = r.json()["certificat"]
+    assert cert["etat"] == "actif" and cert["emetteur"] == "Autorité"
+    assert cert["expire"].startswith("2027-03-01") and emis[-1] == ("foo.exemple.ci", "192.0.2.20")
 
 
 async def test_zone_applicative(client_org):

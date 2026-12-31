@@ -15,7 +15,7 @@ _PORT_MAX = 51999
 _SFTP_VM_PORT = 2222
 
 
-def _ssh_hote(commande: str) -> str:
+def _acces_hote() -> tuple[str, str]:
     r = reglages()
     cle = r.openvpn_dev01_ssh_key_path
     hote = r.openvpn_dev01_ssh_host or "dev01.ovh.smile.ci"
@@ -25,8 +25,16 @@ def _ssh_hote(commande: str) -> str:
             "clé SSH hôte manquante (SYNELIA_OPENVPN_DEV01_SSH_KEY_PATH)",
         )
     with open(cle, encoding="utf-8") as f:
-        prive = f.read()
-    return SshReel().executer(hote, prive, commande, "root")
+        return hote, f.read()
+
+
+def _ssh_hote(commande: str) -> str:
+    return SshReel().executer(*_acces_hote(), commande, "root")
+
+
+def _ecrire_hote(chemin: str, contenu: str) -> None:
+    """Par SFTP : un secret ne passe pas par une ligne de commande, lisible dans `ps`."""
+    SshReel().ecrire_fichier(*_acces_hote(), chemin, contenu, "root")
 
 
 def _edge_actif() -> bool:
