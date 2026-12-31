@@ -22,7 +22,6 @@ from synelia_kernel.chiffrement import dechiffrer
 from synelia_kernel.dates import maintenant
 from synelia_kernel.journal import journal
 from synelia_openstack import fournisseur
-from synelia_openstack.compute import GABARITS
 from synelia_openstack.victoria import VictoriaReel, VictoriaSimule
 
 from synelia.cibles import pilote_espace_si
@@ -100,12 +99,11 @@ async def mesurable(
         spec = SpecMesure("vm", _secret(r, "serveur_id"), d["vcpu"], d["statut"] == "running")
         capacites = {"ram": d["ramGo"], "disque": d["diskGo"]}
     elif r.type == "base_managee":
-        from synelia.modules.bases.service import _GABARIT_SIMULE_PAR_PALIER
+        from synelia.modules.bases.service import PALIERS
 
-        nom = _GABARIT_SIMULE_PAR_PALIER.get(d["palier"], "g1.medium")
-        g = next(g for g in GABARITS if g["id"] == nom)
-        spec = SpecMesure("vm", _secret(r, "serveur_id"), g["vcpu"])
-        capacites = {"ram": g["ramGo"], "disque": d["tailleGo"]}
+        vcpu, ram = PALIERS.get(d["palier"], PALIERS["m1"])
+        spec = SpecMesure("vm", _secret(r, "serveur_id"), vcpu)
+        capacites = {"ram": ram, "disque": d["tailleGo"]}
     elif r.type == "load_balancer":
         spec = SpecMesure("lb", _secret(r, "octavia_lb_id", "lb_vm_id"))
         capacites = {}
