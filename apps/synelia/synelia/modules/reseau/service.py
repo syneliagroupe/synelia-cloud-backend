@@ -127,6 +127,20 @@ async def creer_reseau_amont(ctx: Contexte, espace_id: str, nom: str, cidr: str)
     return await p.creer_reseau(await _secrets_espace(ctx, espace_id), nom, cidr)
 
 
+async def reseau_amont(ctx: Contexte, espace_id: str, reseau_id: str | None) -> str | None:
+    """L'identifiant amont du réseau choisi dans l'Espace, son réseau principal sans choix.
+    Celui du portail ne dit rien à l'amont, et un réseau d'ailleurs se refuse."""
+    if reseau_id:
+        r = await depot_reseau.trouver(ctx, reseau_id)
+        if r is None or r.espaceId != espace_id:
+            raise erreurs.validation(
+                "Réseau inconnu dans cet Espace.", {"reseauId": "Identifiant inexistant."}
+            )
+        if rid := (await depot_reseau.secrets(ctx, reseau_id)).get("reseau_id"):
+            return rid
+    return (await _secrets_espace(ctx, espace_id)).get("reseau_id")
+
+
 async def supprimer_reseau_amont(ctx: Contexte, reseau_id_local: str) -> None:
     secrets = await depot_reseau.secrets(ctx, reseau_id_local)
     rid = secrets.get("reseau_id")

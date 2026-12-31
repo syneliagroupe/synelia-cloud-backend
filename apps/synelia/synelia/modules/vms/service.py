@@ -193,6 +193,10 @@ async def _ips_sinceres(ctx: Contexte, vm: m.Vm, p, sid: str) -> m.Vm:
     return await depot.modifier(ctx, vm.id, {"ips": [i.model_dump() for i in ips]})
 
 
+def noms_lot(nom: str, quantite: int | None) -> list[str]:
+    return [f"{nom}{i}" for i in range(1, quantite + 1)] if (quantite or 1) > 1 else [nom]
+
+
 async def exiger_plan(ctx: Contexte, plan_id: str | None) -> None:
     """Un `backupPlanId` inconnu afficherait une machine protégée que rien ne sauvegarde.
     Dépôt déclaré ici : `sauvegarde.service` importe déjà ce module."""
@@ -417,10 +421,10 @@ class ExecuteurVmCreate(Executeur):
         if index == 1:
             vm = await depot.obtenir(ctx, travail.cible_id or "")
             entre = travail.entree or {}
-            from synelia.modules.espaces.service import depot as depot_espaces
+            from synelia.modules.reseau.service import reseau_amont
             from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
-            secrets_espace = await depot_espaces.secrets(ctx, vm.espaceId)
+            reseau_id = await reseau_amont(ctx, vm.espaceId, entre.get("reseauId"))
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             # Clé d'accès admin (même clé de zone que `web_hebergement`/`projets`) ajoutée à
             # celle(s) de l'utilisateur, jamais à la place : sans ça une VM créée sans clé ou
@@ -440,7 +444,7 @@ class ExecuteurVmCreate(Executeur):
                     # compris quand la requête ne donnait que vcpu/ramGo/diskGo : sans lui Nova
                     # aurait reçu un `flavorRef` nul.
                     gabarit=await gabarit_pour(p, vm.flavor, vm.vcpu, vm.ramGo, vm.diskGo),
-                    reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
+                    reseau_id=reseau_id,
                     cles_ssh_publiques=_cles(entre, cle_admin),
                     cloud_init=entre.get("cloudInit"),
                     cle_ssh=entre.get("cleSsh"),
@@ -523,19 +527,17 @@ class ExecuteurVmCompose(Executeur):
         if index == 0:
             entre = travail.entree or {}
             espace_id = entre.get("espaceId")
-            from synelia.modules.espaces.service import depot as depot_espaces
+            from synelia.modules.reseau.service import reseau_amont
             from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
-            secrets_espace = await depot_espaces.secrets(ctx, espace_id) if espace_id else {}
+            reseau_id = await reseau_amont(ctx, espace_id or "", entre.get("reseauId"))
             gabarits = entre.get("gabarits") or {}
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             cle_admin = await assurer_cle_ssh_zone(ctx)
             p = await pilote_vm(ctx, espace_id)
             serveurs: list[dict] = []
             for mac in entre.get("machines") or []:
-                quantite = mac.get("quantite") or 1
-                for i in range(quantite):
-                    machine_nom = mac["nom"] if quantite == 1 else f"{mac['nom']}{i + 1}"
+                for machine_nom in noms_lot(mac["nom"], mac.get("quantite")):
                     gabarit = await gabarit_pour(
                         p, gabarits.get(mac["nom"]), mac["vcpu"], mac["ramGo"], mac["diskGo"]
                     )
@@ -544,7 +546,7 @@ class ExecuteurVmCompose(Executeur):
                             nom=machine_nom,
                             image_id=mac["imageId"],
                             gabarit=gabarit,
-                            reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
+                            reseau_id=reseau_id,
                             cles_ssh_publiques=_cles(entre, cle_admin),
                             cloud_init=entre.get("cloudInit"),
                             cle_ssh=entre.get("cleSsh"),
@@ -563,6 +565,7 @@ class ExecuteurVmCompose(Executeur):
                             "nics": mac.get("nics") or 1,
                             "ip_privee": srv.ip_privee,
                             "backupPlanId": mac.get("backupPlanId") or None,
+                            "tags": [mac["role"]] if mac.get("role") else None,
                         }
                     )
                     # À chaque serveur : si le suivant échoue, `compenser` détruit celui-ci.
@@ -604,6 +607,7 @@ class ExecuteurVmCompose(Executeur):
                 hardware=MATERIEL_DEFAUT.model_copy(update={"nics": srv["nics"]}),
                 site=site,
                 backupPlanId=srv.get("backupPlanId"),
+                tags=srv.get("tags"),
             )
             await depot.creer(ctx, vm, parent_id=espace_id)
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv["serveur_id"]})

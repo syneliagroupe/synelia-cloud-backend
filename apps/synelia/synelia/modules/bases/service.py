@@ -20,6 +20,7 @@ from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.modules.bases import installation as inst
+from synelia.modules.reseau.service import reseau_amont
 from synelia.travaux import Executeur, demarrer_travail, executeur
 
 depot = Depot("base_managee", m.BaseManagee)
@@ -203,7 +204,7 @@ async def creer_instance(
 
     sec = await depot.secrets(ctx, base.id)
     secrets_espace = await depot_espaces.secrets(ctx, base.espaceId)
-    reseau_id = sec.get("reseau_id") or secrets_espace.get("reseau_id")
+    reseau_id = await reseau_amont(ctx, base.espaceId, sec.get("reseau_id"))
     script = inst.amorce(reglages, operation, *arguments)
     p = await hote(ctx, base.espaceId)
     if p is not None:
@@ -330,6 +331,7 @@ async def exiger_disponible(ctx: Contexte, base: m.BaseManagee) -> None:
 
 async def creer(ctx: Contexte, corps: m.BaseManageeCreation) -> tuple[m.BaseManagee, dict]:
     exiger_palier(corps.palier)
+    await reseau_amont(ctx, corps.espaceId, corps.reseauId)
     if await hote(ctx, corps.espaceId) is None:
         await gabarit_pour_palier(corps.palier, corps.tailleGo or 20)
     identifiants = generer_identifiants(corps.moteur)
