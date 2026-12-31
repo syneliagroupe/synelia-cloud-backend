@@ -8,13 +8,23 @@ tarif plat, pas d'usage horaire mesurable), et les VM d'hébergement Web Cloud (
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from collections.abc import Iterable
+from datetime import date, datetime, timedelta
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
+from sqlalchemy import select
 from synelia_contract import modeles as m
+from synelia_db import rls
+from synelia_db.modeles import Organisation, Ressource, Travail
+from synelia_kernel.dates import depuis_iso
+from synelia_kernel.journal import journal
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.travaux import Executeur, executeur
+
+log = journal("metrologie")
 
 # Grille unique (FCFA HT / mois) : gabarits VM du catalogue, projets, simulateur, métrologie et
 # facture en dérivent. Les gabarits de `synelia_openstack.compute.GABARITS` s'en déduisent à
@@ -173,49 +183,113 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
     return res
 
 
-async def consommation(ctx: Contexte, periode: str, espace_id: str | None = None) -> dict[str, Any]:
+TYPE_RELEVE = "releve_usage"
+FAMILLES = ("Calcul", "Stockage", "Réseau")
+_MESURES = ("vcpu", "ram", "go", *FAMILLES)
+
+
+def _somme(lignes: Iterable[dict[str, Any]]) -> dict[str, float]:
+    res = dict.fromkeys(_MESURES, 0.0)
+    for ligne in lignes:
+        for k in _MESURES:
+            res[k] += ligne[k]
+    return res
+
+
+@executeur("metrologie.releve")
+class ExecuteurReleve(Executeur):
+    """Relevé horaire : une ligne par organisation et par jour, qui cumule les heures relevées.
+    Sans lui, un mois se facture sur le parc présent le jour du calcul."""
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        from synelia.modules.organisations.service import contexte_pour
+
+        quand = depuis_iso(travail.contexte["echeance"])
+        echecs = 0
+        async with rls.sans_org(ctx.session):
+            for org_id in (await ctx.session.execute(select(Organisation.id))).scalars().all():
+                try:
+                    async with ctx.session.begin_nested():
+                        await self._relever(ctx, contexte_pour(ctx, org_id), org_id, quand)
+                except Exception:  # noqa: BLE001 — une organisation illisible ne prive pas les autres
+                    log.error("metrologie.releve_echoue", org=org_id, exc_info=True)
+                    echecs += 1
+                await ctx.session.commit()
+        if echecs:
+            raise RuntimeError(f"{echecs} organisation(s) non relevée(s)")
+
+    async def _relever(
+        self, ctx: Contexte, ctx_org: Contexte, org_id: str, quand: datetime
+    ) -> None:
+        jour = quand.date().isoformat()
+        id_ = str(uuid5(NAMESPACE_URL, f"synelia:releve:{org_id}:{jour}"))
+        r = await ctx.session.get(Ressource, id_, with_for_update=True, populate_existing=True)
+        if r is None:
+            r = Ressource(id=id_, org_id=org_id, type=TYPE_RELEVE, nom=jour, donnees={})
+            ctx.session.add(r)
+        heures = r.donnees.get("heures", [])
+        if quand.hour in heures:
+            return
+        espaces = dict(r.donnees.get("espaces", {}))
+        for p in await postes(ctx_org):
+            cle = p["espace"] or ""
+            espaces[cle] = _somme([espaces[cle], p] if cle in espaces else [p])
+        r.donnees = {"heures": [*heures, quand.hour], "espaces": espaces}
+
+
+async def _releves(
+    ctx: Contexte, debut: date, fin: date, espace_id: str | None
+) -> dict[str, dict[str, float]]:
+    """Moyenne des relevés de chaque jour de [debut, fin[."""
+    q = select(Ressource).where(
+        Ressource.type == TYPE_RELEVE,
+        Ressource.org_id == ctx.org_id,
+        Ressource.nom >= debut.isoformat(),
+        Ressource.nom < fin.isoformat(),
+    )
+    res = {}
+    for r in (await ctx.session.execute(q)).scalars():
+        espaces, n = r.donnees["espaces"], len(r.donnees["heures"])
+        somme = _somme(v for k, v in espaces.items() if espace_id is None or k == espace_id)
+        res[r.nom] = {k: v / n for k, v in somme.items()}
+    return res
+
+
+async def consommation(
+    ctx: Contexte, periode: str, espace_id: str | None = None, *, depuis: date | None = None
+) -> dict[str, Any]:
+    """Usage jour par jour. Chaque jour vaut la moyenne de ses relevés ; à défaut le dernier jour
+    relevé du mois, et sans aucun relevé antérieur le parc présent. `depuis` : rien avant."""
     annee, mois = (int(x) for x in periode.split("-")[:2])
     debut = date(annee, mois, 1)
     fin = (debut.replace(day=28) + timedelta(days=4)).replace(day=1)
     jours_mois = (fin - debut).days
     aujourdhui = date.today()
-    espace_cree_le = None
     if espace_id is not None:
         espace = await Depot("espace", m.EspaceCloud).obtenir(ctx, espace_id)
-        espace_cree_le = espace.createdAt.date()
-    lignes = await postes(ctx, espace_id)
-    vcpu = sum(p["vcpu"] for p in lignes)
-    ram = sum(p["ram"] for p in lignes)
-    go = sum(p["go"] for p in lignes)
-    mensuel_total = sum(p["Calcul"] + p["Stockage"] + p["Réseau"] for p in lignes)
+        depuis = espace.createdAt.date()
+    usage = _somme(await postes(ctx, espace_id))
+    releves = await _releves(ctx, debut, fin, espace_id)
+    familles = dict.fromkeys(FAMILLES, 0.0)
 
     jours = []
     j = debut
     while j < fin and j <= aujourdhui:
-        # L'espace n'existait pas encore ce jour-là : pas de fabrication d'usage,
-        # même si le snapshot courant des ressources est non nul.
-        if espace_cree_le is not None and j < espace_cree_le:
-            jours.append(
-                {
-                    "date": j,
-                    "vcpuHeures": 0,
-                    "ramGoHeures": 0,
-                    "stockageToJour": 0,
-                    "egressGo": 0,
-                    "montant": 0,
-                }
-            )
-        else:
-            jours.append(
-                {
-                    "date": j,
-                    "vcpuHeures": round(vcpu * 24, 1),
-                    "ramGoHeures": round(ram * 24, 1),
-                    "stockageToJour": round(go / 1024, 3),
-                    "egressGo": 0,
-                    "montant": round(mensuel_total / jours_mois),
-                }
-            )
+        usage = releves.get(j.isoformat(), usage)
+        # Pas encore créé ce jour-là : pas de fabrication d'usage.
+        u = _somme([]) if depuis is not None and j < depuis else usage
+        for f in FAMILLES:
+            familles[f] += u[f]
+        jours.append(
+            {
+                "date": j,
+                "vcpuHeures": round(u["vcpu"] * 24, 1),
+                "ramGoHeures": round(u["ram"] * 24, 1),
+                "stockageToJour": round(u["go"] / 1024, 3),
+                "egressGo": 0,
+                "montant": round(sum(u[f] for f in FAMILLES) / jours_mois),
+            }
+        )
         j += timedelta(days=1)
     total = sum(x["montant"] for x in jours)
     nb = max(1, len(jours))
@@ -223,6 +297,7 @@ async def consommation(ctx: Contexte, periode: str, espace_id: str | None = None
     return {
         "periode": periode,
         "jours": jours,
+        "familles": familles,
         "total": total,
         "prevision": prevision,
         "totalMoisPrecedent": 0,

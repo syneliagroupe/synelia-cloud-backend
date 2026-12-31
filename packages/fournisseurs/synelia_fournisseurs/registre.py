@@ -21,6 +21,12 @@ from synelia_kernel import erreurs
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import PiloteEspace, PiloteVpn
 from synelia_fournisseurs.kubernetes import PiloteKubernetes
+from synelia_fournisseurs.metriques import (
+    MetriquesOpenStack,
+    MetriquesProxmox,
+    MetriquesSimulees,
+    PiloteMetriques,
+)
 from synelia_fournisseurs.reseau import PiloteLb, PiloteReseau
 
 
@@ -126,6 +132,9 @@ PILOTES: dict[tuple[str, type], Callable[[Cible], Any]] = {
     ("proxmox", PiloteLb): _lb_proxmox,
     ("proxmox", v.PiloteHote): _hote_proxmox,
     ("proxmox", v.PiloteVolume): _volume_proxmox,
+    ("simule", PiloteMetriques): lambda _c: MetriquesSimulees(),
+    ("openstack", PiloteMetriques): lambda _c: MetriquesOpenStack(),
+    ("proxmox", PiloteMetriques): lambda c: MetriquesProxmox(c.config),
 }
 
 
