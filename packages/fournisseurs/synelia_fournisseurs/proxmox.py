@@ -44,13 +44,16 @@ from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
+_ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
+_VERROU = "can't lock file"
+_ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
 _MORCEAU = 45_000  # octets par `file-write` : 60 000 caractères une fois en base64
 _TIMEOUT_HTTP_S = 45  # cf. `synelia_openstack.fabrique._TIMEOUT_API_S` : jamais d'attente infinie
 
 
 @dataclass(frozen=True)
 class ConfigProxmox:
-    url: str  # https://hote:8006/api2/json
+    url: str  # https://hote:8006, `/api2/json` facultatif
     jeton_id: str  # utilisateur@royaume!nom
     jeton_secret: str
     noeud: str
@@ -77,7 +80,8 @@ class _Pve:
     def __init__(self, config: ConfigProxmox, client: httpx.Client | None = None) -> None:
         self.cfg = config
         self._http = client or httpx.Client(
-            base_url=config.url.rstrip("/"),
+            # `https://hote:8006` tel qu'on l'ouvre au navigateur, ou l'URL d'API entière.
+            base_url=config.url.rstrip("/").removesuffix("/api2/json") + "/api2/json",
             headers={"Authorization": f"PVEAPIToken={config.jeton_id}={config.jeton_secret}"},
             verify=config.verifier_tls,
             timeout=_TIMEOUT_HTTP_S,
@@ -86,21 +90,31 @@ class _Pve:
     # ── transport ────────────────────────────────────────────────────────
     def _api(self, methode: str, chemin: str, **params: Any) -> Any:
         donnees = {k: v_ for k, v_ in params.items() if v_ is not None}
-        try:
-            r = self._http.request(
-                methode,
-                chemin,
-                params=donnees if methode in ("GET", "DELETE") else None,
-                data=donnees if methode in ("POST", "PUT") else None,
-            )
-        except httpx.HTTPError as exc:
-            raise erreurs.amont_indisponible("proxmox", f"Proxmox injoignable : {exc}") from None
-        if r.status_code >= 400:
-            message = (r.json().get("message") if _json(r) else None) or r.reason_phrase
-            if "does not exist" in str(message) or r.status_code == 404:
+        fin = time.monotonic() + _ATTENTE_VERROU_S
+        while True:
+            try:
+                r = self._http.request(
+                    methode,
+                    chemin,
+                    params=donnees if methode in ("GET", "DELETE") else None,
+                    data=donnees if methode in ("POST", "PUT") else None,
+                )
+            except httpx.HTTPError as exc:
+                raise erreurs.amont_indisponible(
+                    "proxmox", f"Proxmox injoignable : {exc}"
+                ) from None
+            if r.status_code < 400:
+                return r.json().get("data")
+            corps = r.json() if _json(r) else {}
+            # Un 400 ne dit rien dans `message` : le champ fautif est dans `errors`.
+            details = " ".join(f"{k} : {x}" for k, x in (corps.get("errors") or {}).items())
+            message = f"{corps.get('message') or r.reason_phrase} {details}".strip()
+            if _VERROU in message and time.monotonic() < fin:
+                time.sleep(2)  # rien n'a été fait : la requête n'a pas eu le verrou de la VM
+                continue
+            if r.status_code == 404 or _ABSENT.search(message):
                 raise erreurs.introuvable("Machine virtuelle", chemin)
             raise erreurs.amont_indisponible("proxmox", f"Proxmox {r.status_code} : {message}")
-        return r.json().get("data")
 
     def _attendre(self, upid: str | None) -> None:
         if not upid:
@@ -110,12 +124,26 @@ class _Pve:
             t = self._api("GET", f"/nodes/{self.cfg.noeud}/tasks/{quote(upid, safe='')}/status")
             if t.get("status") == "stopped":
                 if t.get("exitstatus") != "OK":
+                    if _ABSENT.search(str(t.get("exitstatus"))):
+                        raise erreurs.introuvable("Ressource Proxmox", str(t["exitstatus"]))
                     raise erreurs.amont_indisponible(
                         "proxmox", f"Tâche Proxmox en échec : {t.get('exitstatus')}"
                     )
                 return
             time.sleep(1)
         raise erreurs.amont_indisponible("proxmox", "Tâche Proxmox non terminée à temps.")
+
+    def _tache(self, methode: str, chemin: str, **params: Any) -> None:
+        """Lance une tâche et attend sa fin. Un verrou de VM pris ailleurs se retente : la
+        tâche qui n'a pas eu le verrou n'a rien fait."""
+        fin = time.monotonic() + _ATTENTE_VERROU_S
+        while True:
+            try:
+                return self._attendre(self._api(methode, chemin, **params))
+            except erreurs.AppError as exc:
+                if _VERROU not in str(exc) or time.monotonic() > fin:
+                    raise
+                time.sleep(2)
 
     def _qemu(self, vm_id: str) -> str:
         noeud, _, vmid = vm_id.partition("/")
@@ -131,7 +159,7 @@ class _Pve:
                 raise
 
     def _appliquer_sdn(self) -> None:
-        self._attendre(self._api("PUT", "/cluster/sdn"))
+        self._tache("PUT", "/cluster/sdn")
 
     # ── dans l'invité, par l'agent QEMU : ni SSH, ni IP publique ─────────
     def executer(self, vm_id: str, script: str, delai_s: float = _ATTENTE_TACHE_S) -> str:
@@ -238,16 +266,14 @@ class VmProxmox(_Pve):
         n = self.cfg.noeud
         vmid = int(self._api("GET", "/cluster/nextid"))
         vm_id = f"{n}/{vmid}"
-        self._attendre(
-            self._api(
-                "POST",
-                f"/nodes/{n}/qemu/{spec.image_id}/clone",
-                newid=vmid,
-                name=_nom_dns(spec.nom),
-                full=1,
-                storage=self.cfg.stockage,
-                pool=self.cfg.pool,
-            )
+        self._tache(
+            "POST",
+            f"/nodes/{n}/qemu/{spec.image_id}/clone",
+            newid=vmid,
+            name=_nom_dns(spec.nom),
+            full=1,
+            storage=self.cfg.stockage,
+            pool=self.cfg.pool,
         )
         try:
             self._api(
@@ -263,13 +289,11 @@ class VmProxmox(_Pve):
                 else None,
                 tags=";".join(f"{k}-{val}" for k, val in spec.etiquettes.items() if val) or None,
             )
-            self._attendre(
-                self._api(
-                    "PUT",
-                    self._qemu(vm_id) + "/resize",
-                    disk=self.cfg.disque,
-                    size=f"{spec.gabarit.disque_go}G",
-                )
+            self._tache(
+                "PUT",
+                self._qemu(vm_id) + "/resize",
+                disk=self.cfg.disque,
+                size=f"{spec.gabarit.disque_go}G",
             )
             # Refus par défaut en entrée : seuls les groupes de sécurité ouvrent un flux.
             self._api("PUT", self._qemu(vm_id) + "/firewall/options", enable=1, policy_in="DROP")
@@ -281,7 +305,7 @@ class VmProxmox(_Pve):
                     action=groupe,
                     enable=1,
                 )
-            self._attendre(self._api("POST", self._qemu(vm_id) + "/status/start"))
+            self._tache("POST", self._qemu(vm_id) + "/status/start")
         except Exception:
             # Même règle que Nova (`compute.py`) : pas d'orphelin dont personne n'a l'id.
             try:
@@ -319,30 +343,26 @@ class VmProxmox(_Pve):
     def action(self, vm_id: str, action: v.Action) -> None:
         cible = {"demarrage": "start", "arret": "shutdown", "redemarrage": "reboot"}[action]
         params = {"forceStop": 1, "timeout": 120} if cible == "shutdown" else {}
-        self._attendre(self._api("POST", self._qemu(vm_id) + f"/status/{cible}", **params))
+        self._tache("POST", self._qemu(vm_id) + f"/status/{cible}", **params)
 
     def supprimer(self, vm_id: str) -> None:
         statut = self.statut(vm_id)
         if statut == v.StatutVm.absente:
             return  # déjà supprimée : succès de fait, comme `NotFound` côté Nova
         if statut != v.StatutVm.arretee:
-            self._attendre(self._api("POST", self._qemu(vm_id) + "/status/stop"))
-        self._attendre(
-            self._api("DELETE", self._qemu(vm_id), purge=1, **{"destroy-unreferenced-disks": 1})
-        )
+            self._tache("POST", self._qemu(vm_id) + "/status/stop")
+        self._tache("DELETE", self._qemu(vm_id), purge=1, **{"destroy-unreferenced-disks": 1})
 
     def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
         self._api(
             "PUT", self._qemu(vm_id) + "/config", cores=gabarit.vcpu, memory=gabarit.ram_go * 1024
         )
         # Proxmox n'agrandit qu'un disque, jamais ne le réduit : `+0G` serait une erreur.
-        self._attendre(
-            self._api(
-                "PUT",
-                self._qemu(vm_id) + "/resize",
-                disk=self.cfg.disque,
-                size=f"{gabarit.disque_go}G",
-            )
+        self._tache(
+            "PUT",
+            self._qemu(vm_id) + "/resize",
+            disk=self.cfg.disque,
+            size=f"{gabarit.disque_go}G",
         )
 
     def cartes_reseau(self, vm_id: str, nombre: int) -> None:
@@ -382,9 +402,7 @@ class VmProxmox(_Pve):
 
     def instantane(self, vm_id: str, nom: str, memoire: bool = False) -> str:
         ref = f"s{nouvel_id()[:8]}-{_nom_dns(nom)}"[:40].rstrip("-").replace(".", "-")
-        self._attendre(
-            self._api("POST", self._qemu(vm_id) + "/snapshot", snapname=ref, vmstate=int(memoire))
-        )
+        self._tache("POST", self._qemu(vm_id) + "/snapshot", snapname=ref, vmstate=int(memoire))
         return ref
 
     # Une sauvegarde n'est pas un instantané : l'instantané vit sur le disque qu'il protège.
@@ -395,15 +413,13 @@ class VmProxmox(_Pve):
         if not st:
             return self.instantane(vm_id, nom)
         vmid = vm_id.partition("/")[2]
-        self._attendre(
-            self._api(
-                "POST",
-                f"/nodes/{self.cfg.noeud}/vzdump",
-                vmid=vmid,
-                storage=st,
-                mode="snapshot",
-                **{"notes-template": nom[:100]},
-            )
+        self._tache(
+            "POST",
+            f"/nodes/{self.cfg.noeud}/vzdump",
+            vmid=vmid,
+            storage=st,
+            mode="snapshot",
+            **{"notes-template": nom[:100]},
         )
         archives = self._archives(vmid)
         if not archives:
@@ -421,27 +437,21 @@ class VmProxmox(_Pve):
 
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
         if ":" not in instantane_id:
-            self._attendre(
-                self._api(
-                    "POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback", start=1
-                )
-            )
+            self._tache("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback", start=1)
             return
         noeud, _, vmid = vm_id.partition("/")
         if self.statut(vm_id) != v.StatutVm.arretee:
-            self._attendre(self._api("POST", self._qemu(vm_id) + "/status/stop"))
-        self._attendre(
-            self._api(
-                "POST",
-                f"/nodes/{noeud}/qemu",
-                vmid=vmid,
-                archive=instantane_id,
-                force=1,
-                storage=self.cfg.stockage,
-                pool=self.cfg.pool,
-            )
+            self._tache("POST", self._qemu(vm_id) + "/status/stop")
+        self._tache(
+            "POST",
+            f"/nodes/{noeud}/qemu",
+            vmid=vmid,
+            archive=instantane_id,
+            force=1,
+            storage=self.cfg.stockage,
+            pool=self.cfg.pool,
         )
-        self._attendre(self._api("POST", self._qemu(vm_id) + "/status/start"))
+        self._tache("POST", self._qemu(vm_id) + "/status/start")
 
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
         if ":" in instantane_id:
@@ -467,9 +477,7 @@ class VmProxmox(_Pve):
             )
             return
         try:
-            self._attendre(
-                self._api("DELETE", self._qemu(vm_id) + f"/snapshot/{quote(instantane_id)}")
-            )
+            self._tache("DELETE", self._qemu(vm_id) + f"/snapshot/{quote(instantane_id)}")
         except erreurs.AppError as exc:
             if exc.statut != 404:
                 raise
@@ -602,7 +610,7 @@ class ReseauProxmox(_Pve):
     def _redemarrer_si_allumee(self, vm_id: str) -> None:
         etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
         if etat.get("status") == "running":
-            self._attendre(self._api("POST", self._qemu(vm_id) + "/status/reboot"))
+            self._tache("POST", self._qemu(vm_id) + "/status/reboot")
 
     def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
         vnet = _nom_vnet(f"{espace.get('proxmox_pool')}/{nom}")
@@ -992,8 +1000,10 @@ class VolumeProxmox(_Pve):
                     "Sur ce socle, un volume ne se rattache qu'à la VM qui l'a créé.",
                     "volume_detache",
                 )
-            if ancien := self._emplacement(vm_id, volume_id):
-                self._api("PUT", self._qemu(vm_id) + "/config", delete=ancien)
+            # Ne jamais `delete=unusedN` avant de rattacher : Proxmox détruit alors le disque et
+            # ses données. Poser le volid sur `scsiN` suffit, l'entrée `unusedN` part seule.
+            if (self._emplacement(vm_id, volume_id) or "").startswith("scsi"):
+                return volume_id
             valeur = volume_id
         self._api("PUT", self._qemu(vm_id) + "/config", **{libre: valeur})
         apres = self._api("GET", self._qemu(vm_id) + "/config") or {}
@@ -1015,7 +1025,7 @@ class VolumeProxmox(_Pve):
         e = self._emplacement(vm_id, volume_id)
         if not e or e.startswith("unused"):
             raise erreurs.conflit("Attachez le volume pour l'étendre.", "volume_detache")
-        self._api("PUT", self._qemu(vm_id) + "/resize", disk=e, size=f"{taille_go}G")
+        self._tache("PUT", self._qemu(vm_id) + "/resize", disk=e, size=f"{taille_go}G")
 
     def supprimer(self, volume_id: str, identifiants: Any = None) -> None:
         if volume_id.startswith("attente:"):
