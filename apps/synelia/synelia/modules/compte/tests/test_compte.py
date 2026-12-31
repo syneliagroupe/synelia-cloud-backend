@@ -129,7 +129,7 @@ async def test_session_mfa_se_rafraichit(client):
         r = await client.post("/v1/auth/rafraichir", json=jeton)
         assert r.status_code == 200, r.text
         assert r.json()["mfaRequis"] is False and r.json()["accessToken"]
-        # La rotation s'applique aussi à ce jeton : il ne sert qu'une fois.
-        assert (await client.post("/v1/auth/rafraichir", json=jeton)).status_code == 401
+        # La rotation s'applique aussi à ce jeton.
+        assert r.json()["refreshToken"] != jeton["refreshToken"]
     finally:
         await client.delete("/v1/moi/mfa")

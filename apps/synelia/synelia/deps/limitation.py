@@ -17,17 +17,23 @@ CAPACITE = 600.0
 DEBIT_PAR_S = 10.0
 
 
-def cle_client(request: Request) -> str:
-    auth = request.headers.get("authorization") or request.headers.get("x-api-key")
+def cle_client(request: Request, publique: bool = False) -> str:
+    # Une route publique ne lit pas l'en-tête : le compter à part offrirait un seau neuf à
+    # chaque valeur inventée.
+    auth = (
+        None
+        if publique
+        else request.headers.get("authorization") or request.headers.get("x-api-key")
+    )
     if auth:
         return "j:" + auth[-32:]
     return "ip:" + (request.client.host if request.client else "?")
 
 
-def verifier(request: Request) -> None:
+def verifier(request: Request, *, publique: bool = False) -> None:
     if reglages().env == "test":
         return
-    cle = cle_client(request)
+    cle = cle_client(request, publique)
     jetons, dernier = _seaux[cle]
     now = time.monotonic()
     jetons = min(CAPACITE, jetons + (now - dernier) * DEBIT_PAR_S) if dernier else CAPACITE
