@@ -7,6 +7,8 @@ from typing import Any
 from synelia_catalogue import configuration, configurations
 from synelia_openstack.compute import GABARITS
 
+from synelia.modules.services_manages.service import ouvert
+
 CATEGORIES = ["collaboration", "communication", "metier", "web", "donnees", "technique"]
 
 # slug → (nom, solutionOSS, categorie, pitch, paliers FCFA)
@@ -496,6 +498,7 @@ def fiche_catalogue(slug: str) -> dict[str, Any] | None:
         },
         "versionsSupportees": [meta["solutionOSS"]],
         "certifie": True,
+        "commandeOuverte": ouvert(slug),
         "migrationEntrante": [meta["solutionOSS"]],
     }
 
