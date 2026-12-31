@@ -385,8 +385,11 @@ networks:
 """
     routage = f"""http:
   routers:
+    # Le site d'accueil répond à tout nom que l'entrée envoie ici sans application dédiée : le
+    # nom provisoire, mais aussi le domaine du client, qui sinon rendait 404.
     site:
-      rule: "Host(`{domaine}`)"
+      rule: "PathPrefix(`/`)"
+      priority: 1
       entryPoints:
         - web
       service: site
