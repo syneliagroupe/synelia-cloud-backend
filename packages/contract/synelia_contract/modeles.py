@@ -1711,6 +1711,12 @@ class Facture(BaseModel):
     sousTotal: Annotated[int, Field(description="Montant en FCFA.")]
     tvaPct: float
     total: Annotated[int, Field(description="Montant en FCFA.")]
+    avanceDeduite: Annotated[
+        int | None,
+        Field(
+            description="Part du total TTC déjà couverte par le prépayé à l’émission. Net à payer : `total` moins ce montant."
+        ),
+    ] = None
     devise: Literal["XOF", "EUR", "USD"]
     statut: Literal["brouillon", "emise", "payee", "impayee", "annulee"]
     moyen: Literal["carte", "virement", "orange_money", "mtn_momo", "wave", "prepaye"] | None = None
@@ -2861,7 +2867,7 @@ class Scope1(BaseModel):
 
 
 class Destination(BaseModel):
-    type: Literal["local", "autre_site", "immuable"]
+    type: Literal["local", "autre_site", "immuable", "objet"]
     bucketId: str | None = None
 
 
