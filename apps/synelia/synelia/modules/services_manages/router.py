@@ -126,6 +126,11 @@ async def souscrire_service(
     f = fiche(corps.catalogSlug)
     if f is None:
         raise erreurs.introuvable("Fiche catalogue", corps.catalogSlug)
+    if not service.ouvert(corps.catalogSlug):
+        raise erreurs.non_porte(
+            f"« {f['nom']} » n'est pas encore ouvert à la commande : son installation n'est pas "
+            "disponible sur cette plateforme. Rien n'a été commandé ni facturé."
+        )
     pal = _palier(corps.catalogSlug, corps.palier)
     if pal is None:
         raise erreurs.validation("Palier inconnu pour ce service.", {"palier": corps.palier})
