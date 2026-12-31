@@ -45,6 +45,7 @@ _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
+_ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
 _TIMEOUT_HTTP_S = 45  # cf. `synelia_openstack.fabrique._TIMEOUT_API_S` : jamais d'attente infinie
 
 
@@ -102,11 +103,14 @@ class _Pve:
                 ) from None
             if r.status_code < 400:
                 return r.json().get("data")
-            message = str((r.json().get("message") if _json(r) else None) or r.reason_phrase)
+            corps = r.json() if _json(r) else {}
+            # Un 400 ne dit rien dans `message` : le champ fautif est dans `errors`.
+            details = " ".join(f"{k} : {x}" for k, x in (corps.get("errors") or {}).items())
+            message = f"{corps.get('message') or r.reason_phrase} {details}".strip()
             if _VERROU in message and time.monotonic() < fin:
                 time.sleep(2)  # rien n'a été fait : la requête n'a pas eu le verrou de la VM
                 continue
-            if "does not exist" in message or r.status_code == 404:
+            if r.status_code == 404 or _ABSENT.search(message):
                 raise erreurs.introuvable("Machine virtuelle", chemin)
             raise erreurs.amont_indisponible("proxmox", f"Proxmox {r.status_code} : {message}")
 
@@ -118,7 +122,7 @@ class _Pve:
             t = self._api("GET", f"/nodes/{self.cfg.noeud}/tasks/{quote(upid, safe='')}/status")
             if t.get("status") == "stopped":
                 if t.get("exitstatus") != "OK":
-                    if "does not exist" in str(t.get("exitstatus")):
+                    if _ABSENT.search(str(t.get("exitstatus"))):
                         raise erreurs.introuvable("Ressource Proxmox", str(t["exitstatus"]))
                     raise erreurs.amont_indisponible(
                         "proxmox", f"Tâche Proxmox en échec : {t.get('exitstatus')}"
@@ -957,7 +961,7 @@ class VolumeProxmox(_Pve):
         e = self._emplacement(vm_id, volume_id)
         if not e or e.startswith("unused"):
             raise erreurs.conflit("Attachez le volume pour l'étendre.", "volume_detache")
-        self._api("PUT", self._qemu(vm_id) + "/resize", disk=e, size=f"{taille_go}G")
+        self._tache("PUT", self._qemu(vm_id) + "/resize", disk=e, size=f"{taille_go}G")
 
     def supprimer(self, volume_id: str, identifiants: Any = None) -> None:
         if volume_id.startswith("attente:"):

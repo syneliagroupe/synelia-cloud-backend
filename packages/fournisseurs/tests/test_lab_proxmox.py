@@ -61,6 +61,7 @@ def cfg() -> Iterator[ConfigProxmox]:
         yield replace(base, pool=sec["proxmox_pool"], pont=sec["reseau_id"])
     finally:
         esp.supprimer(sec)
+        esp.supprimer(sec)  # idempotent
 
 
 @pytest.fixture(scope="module")

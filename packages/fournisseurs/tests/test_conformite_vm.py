@@ -83,7 +83,13 @@ class FauxPve:
                 return tache()
             vnet = corps.get("vnet") or p[3]
             if req.method != "POST" and vnet not in self.vnets:
-                return httpx.Response(500, json={"message": f"vnet '{vnet}' does not exist"})
+                return httpx.Response(  # relevé sur PVE 9.3.1
+                    400,
+                    json={
+                        "message": "Parameter verification failed.\n",
+                        "errors": {"vnet": f"could not find vnet '{vnet}'"},
+                    },
+                )
             if req.method == "POST" and len(p) == 3:
                 self.vnets[vnet] = []
             elif req.method == "POST":
