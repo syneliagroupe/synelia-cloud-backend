@@ -24,6 +24,7 @@ from synelia_kernel.dates import maintenant
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.ia_agents import budget, service
 from synelia.travaux import Executeur, executeur
 
 depot_connaissance = Depot(
@@ -224,6 +225,11 @@ async def _ajouter_fragments_simules(
     )
 
 
+async def cout_embeddings(ctx: Contexte, jetons: int) -> float:
+    modele = await service.obtenir_modele_par_slug(ctx, SLUG_MODELE_EMBEDDING)
+    return jetons * (modele.prixEntree if modele else 45) / 1_000_000
+
+
 # ─── Recherche ──────────────────────────────────────────────────────────
 
 
@@ -297,7 +303,9 @@ class ExecuteurIngestionDocument(Executeur):
         nom_doc = entree.get("nom") or "document"
 
         if _reel():
-            vecteurs, _jetons = await embeddings(fragments_texte)
+            await budget.verifier(ctx)
+            vecteurs, jetons = await embeddings(fragments_texte)
+            await budget.crediter(ctx, await cout_embeddings(ctx, jetons))
             dimension = len(vecteurs[0])
             collection = nom_collection(connaissance.id)
             await _qdrant_assurer_collection(collection, dimension)

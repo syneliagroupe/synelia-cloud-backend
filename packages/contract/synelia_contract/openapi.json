@@ -14395,6 +14395,109 @@
         }
       }
     },
+    "/ia/budget": {
+      "get": {
+        "tags": [
+          "IA — Clés"
+        ],
+        "operationId": "obtenirBudgetIA",
+        "summary": "Lire le budget IA de l’organisation",
+        "description": "Plafond du mois et dépense réelle de toute l’organisation : appels d’agents, étapes de flux, recherche et ingestion documentaires, avec ou sans clé. Sans réglage enregistré, `plafondMensuel` vaut 0 : la dépense est comptée, rien n’est limité.",
+        "x-rbac": "org.dashboard.view",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetIA"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "IA — Clés"
+        ],
+        "operationId": "modifierBudgetIA",
+        "summary": "Régler le budget IA de l’organisation",
+        "description": "Prend effet au prochain appel. Au plafond, avec `bloquerAuPlafond`, tout appel payant répond 402 `quota_depasse`, même si la clé utilisée a encore du budget. Le coût d’un appel n’est connu qu’à sa fin : les appels déjà partis peuvent dépasser le plafond.",
+        "x-rbac": "ia.budget.update",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetIAModification"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetIA"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/ia/cles": {
       "get": {
         "tags": [
@@ -42747,6 +42850,63 @@
           "region",
           "classe"
         ]
+      },
+      "BudgetIA": {
+        "type": "object",
+        "properties": {
+          "plafondMensuel": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Plafond du mois en FCFA pour toute l’organisation. 0 : aucun plafond."
+          },
+          "seuilAlertePct": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Part du plafond, en pour cent, qui déclenche l’alerte.",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "bloquerAuPlafond": {
+            "type": "boolean",
+            "description": "Refuse les appels payants (402) une fois le plafond atteint."
+          },
+          "consomme": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dépense du mois en cours, en FCFA."
+          },
+          "periode": {
+            "type": "string",
+            "description": "Mois compté, `AAAA-MM` (UTC). La dépense repart de zéro au changement de mois."
+          }
+        },
+        "required": [
+          "plafondMensuel",
+          "seuilAlertePct",
+          "bloquerAuPlafond",
+          "consomme",
+          "periode"
+        ]
+      },
+      "BudgetIAModification": {
+        "type": "object",
+        "properties": {
+          "plafondMensuel": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 retire le plafond.",
+            "minimum": 0
+          },
+          "seuilAlertePct": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "bloquerAuPlafond": {
+            "type": "boolean"
+          }
+        }
       },
       "CampagneMaj": {
         "type": "object",

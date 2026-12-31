@@ -11,7 +11,7 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
-from synelia.modules.ia_agents import cles, connaissances, flux, service
+from synelia.modules.ia_agents import budget, cles, connaissances, flux, service
 from synelia.modules.ia_agents.cles import ENTETE_CLE_IA, depot_cles
 from synelia.modules.ia_agents.connaissances import depot_connaissance
 from synelia.modules.ia_agents.flux import depot_flux
@@ -521,12 +521,11 @@ async def rechercher_connaissance(
         slug_modele=connaissances.SLUG_MODELE_EMBEDDING,
         hebergement_modele="souverain",
     )
+    await budget.verifier(ctx)
     fragments, jetons = await connaissances.rechercher(ctx, base, corps.query, corps.topK or 5)
+    cout_fcfa = await connaissances.cout_embeddings(ctx, jetons)
+    await budget.crediter(ctx, cout_fcfa)
     if cle_ia is not None:
-        modele_embed = await service.obtenir_modele_par_slug(
-            ctx, connaissances.SLUG_MODELE_EMBEDDING
-        )
-        cout_fcfa = jetons * ((modele_embed.prixEntree if modele_embed else 45) / 1_000_000)
         await cles.crediter_apres_appel(ctx, cle_ia, jetons=jetons, cout_fcfa=cout_fcfa)
     await journaliser(
         ctx,
@@ -537,6 +536,23 @@ async def rechercher_connaissance(
         details={"jetons": jetons},
     )
     return {"fragments": fragments}
+
+
+# ─── Budget de l'organisation ────────────────────────────────────────────
+
+
+@router.get("/ia/budget", response_model=m.BudgetIA, response_model_exclude_none=True)
+async def obtenir_budget_ia(
+    ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True)),
+) -> Any:
+    return await budget.lire(ctx)
+
+
+@router.patch("/ia/budget", response_model=m.BudgetIA, response_model_exclude_none=True)
+async def modifier_budget_ia(
+    corps: m.BudgetIAModification, ctx: Contexte = Depends(exige("ia.budget.update"))
+) -> Any:
+    return await budget.regler(ctx, corps)
 
 
 # ─── Clés d'accès IA ────────────────────────────────────────────────────
