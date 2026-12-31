@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -30,6 +30,14 @@ CLE_VERROU_AMORCAGE = 7_130_002
 CLE_VERROU_FACTURATION = 7_130_003
 
 
+def _ecriture_avant_savepoint(conn, _nom) -> None:
+    """SQLite : un SAVEPOINT hors transaction en ouvre une en lecture, et la première écriture
+    échoue aussitôt (« database is locked ») si une autre connexion a écrit entre-temps. Prendre
+    le verrou d'écriture d'abord fait attendre `timeout` à la place."""
+    if not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def engine() -> AsyncEngine:
     global _engine, _fabrique
     if _engine is None:
@@ -41,6 +49,8 @@ def engine() -> AsyncEngine:
             options["pool_pre_ping"] = True
             options["pool_size"] = 5
         _engine = create_async_engine(r.database_url, **options)
+        if r.est_sqlite:
+            event.listen(_engine.sync_engine, "savepoint", _ecriture_avant_savepoint)
         if r.est_postgres and r.rls_active:
             rls.brancher(_engine)
         _fabrique = async_sessionmaker(_engine, expire_on_commit=False)

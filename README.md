@@ -33,6 +33,8 @@ paiement Paystack simulé sans clé, et tout appel sortant bloqué par un proxy 
 (`synelia/graine.py`, `SYNELIA_GRAINE_DEMO=1`) ajoute à l'amorçage un socle Proxmox, ouvre
 le socle OpenStack au client `kanga@demo.synelia.cloud` et le socle Proxmox au client
 `lagune@demo.synelia.cloud` (mot de passe `Demo!2026`), et crée l'Espace et une VM de chacun.
+Elle pose ensuite, pour les trois organisations, une ressource de chaque collection
+(`synelia/graine_ressources.py`) ; `test_demo_publique.py` refuse une liste vide.
 Côté portail, `bun run demo` et `bun run test:e2e` le lancent eux-mêmes.
 
 La même pile sert la démo publique sur Vercel (`vercel.json`, `api/index.py`) : base Postgres
