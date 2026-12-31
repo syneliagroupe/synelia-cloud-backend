@@ -63,7 +63,12 @@ def mois_precedent(periode: str) -> str:
 
 
 async def solde_credit(ctx: Contexte) -> int:
-    ecritures = await depot_ecriture.tous(ctx, filtre=lambda e: e.type == "credit")
+    # Un règlement de facture n'est pas une avance : les plus anciens portent pourtant le type
+    # `credit`, seul leur libellé les distingue.
+    reglement = ("Paiement facture ", "Paiement Paystack facture ")
+    ecritures = await depot_ecriture.tous(
+        ctx, filtre=lambda e: e.type == "credit" and not e.libelle.startswith(reglement)
+    )
     return sum(e.montant for e in ecritures)
 
 

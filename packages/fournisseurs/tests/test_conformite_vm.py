@@ -219,7 +219,8 @@ class FauxPve:
             self.fichiers[corps["file"]] = base64.b64decode(corps.get("content", ""))
             return ok()
         if reste == ["agent", "file-read"]:
-            return ok({"content": "server: https://127.0.0.1:6443\n"})
+            lu = self.fichiers.get(req.url.params["file"], b"server: https://127.0.0.1:6443\n")
+            return ok({"content": lu.decode()})
         if reste == ["rrddata"]:
             return ok([{"cpu": 0.5, "mem": 1, "maxmem": 4, "netin": 2e6}, {"time": 1}])
         if reste == ["agent", "network-get-interfaces"]:
@@ -662,6 +663,8 @@ def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
     assert scripts[-1].startswith("cat /srv/b/gros.part* >/srv/b/gros")
 
     assert hote.mesurer(h["hote_id"]) == {"cpu": 25.0, "ram": 25.0}
+    faux.fichiers["/proc/meminfo"] = b"MemTotal: 2000 kB\nMemFree: 100 kB\nMemAvailable: 1200 kB\n"
+    assert hote.mesurer(h["hote_id"]) == {"cpu": 25.0, "ram": pytest.approx(40)}  # cache exclu
     faux.tronquee = 1
     with pytest.raises(erreurs.AppError):  # jamais un export amputé pris pour entier
         hote.executer(h["hote_id"], "cat gros")
