@@ -69,6 +69,14 @@ def _sans_secrets(p: m.Projet) -> m.Projet:
     )
 
 
+async def _a_lire(ctx: Contexte, p: m.Projet) -> m.Projet:
+    """Sans ses secrets, avec le prix de sa machine dédiée : ses services, eux, sont à 0."""
+    machine = await s.machine_projet(ctx, p)
+    return _sans_secrets(p).model_copy(
+        update={"coutMachine": mensuel(*machine) if machine else None}
+    )
+
+
 @router_projets.get("/synthese", response_model=m.SyntheseProjets, response_model_exclude_none=True)
 async def obtenir_synthese_projets(ctx: Contexte = Depends(exige(None))) -> Any:
     projets = await s.depot_projet.tous(ctx)
@@ -113,7 +121,7 @@ async def lister_projets(
     )
     # Masqués avant la recherche et le tri : leur résultat ne doit rien dire des valeurs.
     return filtrer_trier_paginer(
-        [_sans_secrets(p) for p in projets],
+        [await _a_lire(ctx, p) for p in projets],
         page,
         champs_recherche=s.depot_projet.champs_recherche,
         tri_defaut="nom",
@@ -167,7 +175,7 @@ async def creer_projet(
 async def obtenir_projet(
     projetId: str, ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True))
 ) -> Any:  # noqa: N803
-    return _sans_secrets(await s.depot_projet.obtenir(ctx, projetId))
+    return await _a_lire(ctx, await s.depot_projet.obtenir(ctx, projetId))
 
 
 @router_projets.patch("/{projetId}", response_model=m.Projet, response_model_exclude_none=True)
@@ -194,7 +202,7 @@ async def modifier_projet(
     await journaliser(
         ctx, action="projet.modification", cible_type="projet", cible_id=projetId, cible=p.nom
     )
-    return _sans_secrets(await s.depot_projet.obtenir(ctx, projetId))
+    return await _a_lire(ctx, await s.depot_projet.obtenir(ctx, projetId))
 
 
 @router_projets.delete(

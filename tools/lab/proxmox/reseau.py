@@ -39,7 +39,7 @@ async def sh(commande: str) -> str:
 
 async def dans(nom: str, commande: str) -> str:
     """Dans la VM dont le nom commence par `nom`, par l'agent invité."""
-    vmid = (await sh(f"qm list | awk '$2 ~ /^{nom}/ {{print $1}}' | tail -1")).strip()
+    vmid = (await sh(f"qm list 2>/dev/null | awk '$2 ~ /^{nom}/ {{print $1}}' | tail -1")).strip()
     r = await asyncio.to_thread(
         subprocess.run,
         ["qm", "guest", "exec", vmid, "--timeout", "60", "--", "bash", "-c", commande],
