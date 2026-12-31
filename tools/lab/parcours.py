@@ -337,6 +337,14 @@ class Client(Compte):
             {**regle, "id": "faux", "ports": "70000"},
             quoi="port 70000",
         )
+        # Un groupe qui n'ouvre sa base qu'aux machines du groupe « web ».
+        depuis = {**regle, "id": "sql", "ports": "5432", "cible": g["id"]}
+        corps = {"espaceId": e, "nom": "donnees", "rules": [depuis]}
+        await self.faire("POST", "/groupes-securite", corps)
+        d = await self.trouver("/groupes-securite", nom="donnees")
+        await self.faire(
+            "PUT", f"/groupes-securite/{d['id']}/attachements", {"cibles": [sur_reseau["id"]]}
+        )
         if self.offre("ip_dediee"):
             ip = await self.faire("POST", "/ips", {"espaceId": e, "site": self.esp["site"]})
             await self.faire("PUT", f"/ips/{ip['id']}/attachement", {"cibleId": vm["id"]})
@@ -385,7 +393,11 @@ class Client(Compte):
         await self.faire("POST", "/load-balancers", corps)
         lb = await self.trouver("/load-balancers", nom="frontal")
         await self.faire("PUT", f"/load-balancers/{lb['id']}/pool", {"cibles": corps["cibles"][:1]})
-        await self.lire(f"/load-balancers/{lb['id']}")
+        # Une machine supprimée quitte le pool.
+        await self.faire("DELETE", f"/vms/{vms[0]['id']}", confirmation=vms[0]["nom"])
+        lu = await self.lire(f"/load-balancers/{lb['id']}")
+        if any(x.get("targetId") == vms[0]["id"] for x in lu["pool"]):
+            ecart(self.nom, "la machine supprimée reste dans le pool du répartiteur")
         await self.lire(f"/load-balancers/{lb['id']}/metriques")
 
     async def vpn(self) -> None:
@@ -653,12 +665,13 @@ class Client(Compte):
     async def tout_supprimer(self) -> None:
         e = self.esp["id"]
         # L'instantané « oublie » et l'IP restent attachés exprès : la machine les emporte ou les rend.
+        # Les volumes avant les machines : une machine ne part pas avec un volume attaché.
         ordre = (
             ("load-balancers", "nom"),
             ("sauvegarde/plans", "nom"),
             ("bases", "nom"),
-            ("vms", "nom"),
             ("volumes", "nom"),
+            ("vms", "nom"),
             ("ips", "adresse"),
             ("groupes-securite", "nom"),
             ("reseaux", "nom"),
