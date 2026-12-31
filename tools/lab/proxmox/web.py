@@ -288,7 +288,7 @@ def services() -> None:
         ("drive-pro", "/status.php", '"installed":true'),
     ):
         fiche = api("GET", f"/catalogue/services/{slug}")
-        corps = {"catalogSlug": slug, "nom": slug, "mode": fiche["mode"], "site": "GBM"}
+        corps = {"catalogSlug": slug, "nom": slug, "mode": fiche["modes"][0], "site": "GBM"}
         corps |= {"palier": fiche["paliers"][0]["code"], "domaine": DOMAINE}
         api("POST", "/services", json=corps)
         sv = next(x for x in liste("/services") if x["nom"] == slug)
