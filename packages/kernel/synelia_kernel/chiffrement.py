@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import os
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -16,6 +17,11 @@ def _cle() -> bytes:
     if r.cle_maitre:
         return base64.b64decode(r.cle_maitre)
     return hashlib.sha256(f"synelia-cle-maitre:{r.secret}".encode()).digest()
+
+
+def deriver(usage: str) -> bytes:
+    """32 octets propres à un usage, tirés de la clé maître : un secret stable sans le stocker."""
+    return hmac.new(_cle(), f"synelia:{usage}".encode(), hashlib.sha256).digest()
 
 
 def chiffrer(clair: str) -> str:

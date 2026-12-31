@@ -9,6 +9,8 @@ dependencies = [
   "kubernetes>=31",
   "minio>=7.2",
   "paramiko>=3.4",
+  "acme>=5.1",
+  "dnspython>=2.7",
 ]
 
 [build-system]

@@ -21,7 +21,8 @@ Proxmox réel.
 4. DNS : faire pointer sur cette IP le joker des noms provisoires et
    `SYNELIA_DOMAINE_DNS_ENTREE_A`.
 
-L'entrée doit joindre le portail (`SYNELIA_URL_PUBLIQUE`) : elle y relit ses routes. Les VM
+L'entrée doit joindre le portail (`SYNELIA_URL_PUBLIQUE`) : elle y relit ses routes et les
+certificats commandés, **clés privées comprises**. Cette adresse doit donc être en HTTPS. Les VM
 doivent joindre Internet (Docker et ses images).
 
 ## Ce qui diffère d'OpenStack
@@ -30,6 +31,7 @@ doivent joindre Internet (Docker et ses images).
 |---|---|
 | Pilotage du serveur | agent invité QEMU, ni SSH ni cloud-init libre |
 | Entrée publique | Traefik de la zone : HTTP, HTTPS (Let's Encrypt), un port TCP par SFTP |
+| Certificat commandé | servi par le portail à l'entrée, qui le relit seule (voir `certificats-web.md`) |
 | SFTP | ports 49000 à 51999 de l'entrée, ouverts par lots de 20 ; un lot neuf redémarre l'entrée |
 | SSH direct | refusé (`422`) : pas d'IP publique par serveur |
 | Sauvegarde | `vzdump` de la VM, au lieu d'une image Glance |
