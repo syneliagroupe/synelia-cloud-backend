@@ -13,6 +13,7 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
+from synelia.cibles import exiger_espace
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
 from synelia.modules.observabilite.mesures import series_ressource
@@ -110,6 +111,7 @@ async def creer_reseau(
 ) -> Any:
     await depot_reseau.exiger_nom_libre(ctx, corps.nom)
     _valider_cidr(corps.cidr)
+    await exiger_espace(ctx, corps.espaceId)
     secrets_amont = await creer_reseau_amont(ctx, corps.espaceId, corps.nom, corps.cidr)
     reseau = m.Reseau(
         id=nouvel_id(),
@@ -200,6 +202,7 @@ async def lister_ips(
 async def reserver_ip(
     corps: m.IpPubliqueReservation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
+    await exiger_espace(ctx, corps.espaceId)
     ip, _ = await service.reserver_ip(ctx, corps.espaceId, ptr=corps.ptr, antiDdos=corps.antiDdos)
     await journaliser(
         ctx, action="ip.reservation", cible_type="ip_publique", cible_id=ip.id, cible=ip.adresse
@@ -337,6 +340,7 @@ async def creer_groupe_securite(
     corps: m.GroupeSecuriteCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
     await depot_groupe.exiger_nom_libre(ctx, corps.nom)
+    await exiger_espace(ctx, corps.espaceId)
     pp = corps.defaultPolicy
     politique = (
         m.DefaultPolicy(ingress=pp.ingress or "deny", egress=pp.egress or "deny")
@@ -590,6 +594,7 @@ async def _exiger_socle_lb(ctx: Contexte, corps: m.LoadBalancerCreation, exposur
 async def creer_load_balancer(
     corps: m.LoadBalancerCreation, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:
+    await exiger_espace(ctx, corps.espaceId)
     await _exiger_socle_lb(ctx, corps, corps.exposure)
     await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
@@ -771,6 +776,7 @@ async def creer_tunnel(
     corps: m.TunnelVpnCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
     await depot_vpn.exiger_nom_libre(ctx, corps.nom)
+    await exiger_espace(ctx, corps.espaceId)
     tunnel = m.TunnelVpn(
         id=nouvel_id(),
         espaceId=corps.espaceId,

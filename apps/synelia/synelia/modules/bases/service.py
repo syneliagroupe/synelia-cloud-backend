@@ -194,9 +194,10 @@ async def creer_instance(
 ) -> dict[str, str]:
     """La VM de la base et son moteur : `{id, ip_privee}`."""
     from synelia.modules.espaces.service import depot as depot_espaces
+    from synelia.modules.reseau.service import reseau_amont
 
     secrets_espace = await depot_espaces.secrets(ctx, base.espaceId)
-    reseau_id = entree.get("reseauId") or secrets_espace.get("reseau_id")
+    reseau_id = await reseau_amont(ctx, base.espaceId, entree.get("reseauId"))
     port = PORTS.get(base.moteur, 5432)
     p = await hote(ctx, base.espaceId)
     if p is not None:
