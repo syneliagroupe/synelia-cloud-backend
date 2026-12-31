@@ -119,6 +119,31 @@ async def essai(app: Any) -> None:
     dire("service publié :", ip)
     k("delete", "svc", "temoin")
 
+    pvc = {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "donnees"},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "1Gi"}},
+        },
+    }
+    fichier = KC.with_name("pvc.json")
+    fichier.write_text(json.dumps(pvc))
+    k("apply", "-f", str(fichier))
+
+    async def lie() -> bool:
+        return k("get", "pvc", "donnees", "-o", "jsonpath={.status.phase}") == "Bound"
+
+    await jusqu_a("un volume Cinder répond à la demande du cluster", lie, 300)
+    k("delete", "pvc", "donnees")
+
+    async def rendu() -> bool:
+        return not json.loads(k("get", "pv", "-o", "json"))["items"]
+
+    await jusqu_a("le volume est rendu", rendu, 180)
+    dire("volume créé puis rendu par le cluster")
+
     await faire("PATCH", fiche + "/pools/Web", json=pool(2))
     await prets(3, DEPART)
     await faire("PATCH", fiche + "/pools/Web", json=pool(1))

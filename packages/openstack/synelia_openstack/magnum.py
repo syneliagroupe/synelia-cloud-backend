@@ -257,7 +257,13 @@ class MagnumOpenStack(MagnumSimule):
         def fini() -> bool:
             g = self._api(c, "GET", f"/clusters/{cluster_id}/nodegroups/{groupe}")
             _refuser_echec(g)
-            return g["node_count"] == n and _complet(g)
+            return g["node_count"] == n and _complet(g) and serveurs_la(g["name"])
+
+        def serveurs_la(nom: str) -> bool:
+            # Le pilote Cluster API dit parfois `UPDATE_COMPLETE` avant d'avoir créé le serveur
+            # demandé. Le pilote Heat nomme autrement ses serveurs : rien à compter, on le croit.
+            vus = [s for s in self.cluster_nodes(cluster_id) if f"-{nom}-" in s["nom"]]
+            return not vus or [s["statut"] for s in vus] == ["ACTIVE"] * n
 
         self._attendre(fini, "L'opération sur le pool")
 
@@ -319,7 +325,9 @@ class MagnumOpenStack(MagnumSimule):
             vcpu = getattr(flavor, "vcpus", None)
             if vcpu is None and isinstance(flavor, dict):
                 vcpu = flavor.get("vcpus")
-            noeuds.append({"id": s.id, "vcpu": int(vcpu or 0), "statut": str(s.status)})
+            noeuds.append(
+                {"id": s.id, "nom": s.name, "vcpu": int(vcpu or 0), "statut": str(s.status)}
+            )
         return noeuds
 
 
