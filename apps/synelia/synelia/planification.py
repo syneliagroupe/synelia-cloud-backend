@@ -122,6 +122,13 @@ PLANIFICATIONS = [
         "Suppression des copies expirées",
         heure=5,
     ),
+    Planification(
+        "domaines-suivi",
+        "domaine.suivi",
+        "Suivi des commandes et transferts de domaines",
+        pas_min=10,
+        retention=timedelta(days=1),
+    ),
 ]
 
 
