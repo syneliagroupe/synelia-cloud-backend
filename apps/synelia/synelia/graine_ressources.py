@@ -433,7 +433,7 @@ async def compte(c: Client, p: Profil, espace: dict, vm: dict) -> None:
     await poser(
         c,
         "/conformite/rapports",
-        {"referentiel": "ISO 27001", "periode": f"{maintenant():%Y-%m}"},
+        {"referentiel": "3-2-1", "periode": f"{maintenant():%Y-%m}"},
     )
     # Deux devis attendent l'organisation (`synelia.demo.papiers`) : en accepter un ouvre la
     # souscription.
