@@ -104,6 +104,9 @@ class VmOpenStack:
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
         return self._nova.statut_image(instantane_id) == "active"
 
+    def taille_instantane(self, vm_id: str, instantane_id: str) -> float | None:
+        return self._nova.taille_image(instantane_id)
+
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         self._nova.supprimer_image(instantane_id)  # un instantané Nova est une image Glance
 

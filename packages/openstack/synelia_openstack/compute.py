@@ -181,6 +181,9 @@ class ComputeSimule:
     def statut_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> str:
         return "active"
 
+    def taille_image(self, image_id: str) -> float | None:
+        return 4.0
+
     def supprimer_image(self, image_id: str) -> None:
         return None
 
@@ -546,6 +549,12 @@ class ComputeOpenStack(ComputeSimule):
         c = self._connexion_pour(identifiants)
         img = c.image.find_image(image_id, ignore_missing=True)
         return str(img.status) if img else "absente"
+
+    def taille_image(self, image_id: str) -> float | None:
+        """Taille Glance en Go ; `None` quand Glance n'en donne pas (serveur démarré sur volume :
+        son image ne fait que pointer vers des instantanés Cinder)."""
+        img = self._c().image.find_image(image_id, ignore_missing=True)
+        return round(img.size / 1e9, 1) if img and img.size else None
 
     def supprimer_image(self, image_id: str) -> None:
         """Supprime réellement l'image Glance d'un instantané — sans cet appel, `DELETE

@@ -113,6 +113,9 @@ class VmSimulee:
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
         return self._instantanes.get(instantane_id) == vm_id
 
+    def taille_instantane(self, vm_id: str, instantane_id: str) -> float | None:
+        return 4.0
+
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         self._instantanes.pop(instantane_id, None)
 

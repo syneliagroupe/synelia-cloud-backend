@@ -109,6 +109,19 @@ PLANIFICATIONS = [
         pas_min=5,
         retention=timedelta(days=1),
     ),
+    Planification(
+        "sauvegardes-planifiees",
+        "backup.planifier",
+        "Lancement des sauvegardes échues",
+        pas_min=5,
+        retention=timedelta(days=1),
+    ),
+    Planification(
+        "sauvegardes-expirees",
+        "backup.expiration",
+        "Suppression des copies expirées",
+        heure=5,
+    ),
 ]
 
 

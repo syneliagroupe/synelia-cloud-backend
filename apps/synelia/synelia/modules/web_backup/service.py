@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Ressource, Travail
+from synelia_kernel import erreurs
+from synelia_kernel.chiffrement import dechiffrer
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.sauvegarde.service import heure_minute, prevenir_echec
 from synelia.travaux import Executeur, executeur
 
 depot = Depot(
@@ -59,169 +63,270 @@ async def assurer_plan_pour_hebergement(
     return await depot.creer(ctx, plan)
 
 
-def point(nombre: str = "1.2 Go", contenu: list[str] | None = None) -> m.ExecutionSauvegarde:
-    return m.ExecutionSauvegarde(
-        id=nouvel_id(),
-        ts=maintenant(),
-        statut="ok",
-        taille=nombre,
-        dureeMin=5,
-        contenu=contenu or ["Site", "Base de données"],
-        immuableJusqua=None,
-        message=None,
+ETAPES_EXECUTION = [
+    {"nom": "Copier le serveur entier", "dureeS": 300},
+    {"nom": "Contrôler la présence de la copie", "dureeS": 10},
+]
+ETAPES_RESTAURATION = [
+    {"nom": "Vérifier le point de restauration", "dureeS": 10},
+    {"nom": "Restaurer le serveur entier", "dureeS": 340},
+]
+ETAPES_TEST_RESTAURATION = [
+    {"nom": "Contrôler que la dernière copie existe et est utilisable", "dureeS": 10},
+]
+
+# Jours de semaine (lundi = 0) où chaque fréquence s'exécute.
+JOURS = {"quotidienne": range(7), "bihebdomadaire": (2, 6), "hebdomadaire": (6,)}
+
+
+def derniere_echeance(s: m.SauvegardeWeb, quand: datetime) -> datetime:
+    try:
+        h, mn = heure_minute(s.heure)
+    except ValueError:  # enregistrée avant que l'heure ne soit contrôlée
+        h, mn = 2, 30
+    d = quand.replace(hour=h, minute=mn, second=0, microsecond=0)
+    while d > quand or d.weekday() not in JOURS[s.frequence]:
+        d -= timedelta(days=1)
+    return d
+
+
+def taille_go(e: m.ExecutionSauvegarde) -> float:
+    try:
+        return float(e.taille.split()[0]) if e.statut == "ok" else 0.0
+    except ValueError:  # « non mesurée »
+        return 0.0
+
+
+async def enregistrer_executions(
+    ctx: Contexte,
+    s: m.SauvegardeWeb,
+    executions: list[m.ExecutionSauvegarde],
+    org_id: str | None = None,
+) -> None:
+    """La plus récente d'abord : c'est la première que la console présente comme la dernière."""
+    triees = sorted(executions, key=lambda e: e.ts, reverse=True)
+    await depot.modifier(
+        ctx,
+        s.id,
+        {
+            "executions": [e.model_dump(mode="json") for e in triees],
+            "espaceOccupeGo": round(sum(map(taille_go, triees)), 1),
+        },
+        org_id=org_id,
     )
 
 
-async def _vm_proxmox(ctx: Contexte, hebergement_id: str) -> tuple[Any, str]:
-    """(pilote, id) de la VM quand l'hébergement vit sur Proxmox, sinon `(None, "")`."""
-    from synelia.modules.web_hebergement import vps_pve
-    from synelia.modules.web_hebergement.service import _secrets
+class _Copies:
+    """Copies du serveur d'un hébergement, chez le socle qui le porte (Proxmox ou Nova)."""
 
-    secrets = await _secrets(ctx, hebergement_id)
-    if not vps_pve.ici(secrets):
-        return None, ""
-    return await vps_pve.pilote_vm(ctx), secrets["serveur_id"]
+    def __init__(self, pve: Any, serveur: str) -> None:
+        self.pve, self.serveur = pve, serveur
+
+    @classmethod
+    async def de(cls, ctx: Contexte, hebergement_id: str) -> _Copies:
+        from synelia.modules.web_hebergement import vps_pve
+        from synelia.modules.web_hebergement.service import depot as depot_hebergements
+
+        # Hébergement supprimé compris : ses copies lui survivent jusqu'à leur expiration.
+        r = await depot_hebergements.ligne(ctx, hebergement_id, inclure_supprimes=True)
+        secrets = {k: dechiffrer(v) for k, v in ((r.secrets if r else None) or {}).items()}
+        pve = await vps_pve.pilote_vm(ctx) if vps_pve.ici(secrets) else None
+        return cls(pve, secrets.get("serveur_id") or "")
+
+    async def _nova(self, geste: str, *args: Any) -> Any:
+        from synelia.modules.web_hebergement.service import amont
+
+        # openstacksdk est synchrone : hors de la boucle, sinon l'API entière attendrait.
+        return await asyncio.to_thread(getattr(amont(), geste), *args)
+
+    async def creer(self, nom: str) -> str:
+        if not self.serveur:
+            raise erreurs.conflit(
+                "Cet hébergement n'a pas de serveur : rien à sauvegarder.",
+                code="sauvegarde_sans_ressource_reelle",
+            )
+        if self.pve:
+            return await self.pve.sauvegarder(self.serveur, nom)
+        return await self._nova("instantane", self.serveur, nom)
+
+    async def presente(self, ref: str) -> bool:
+        if self.pve:
+            return await self.pve.instantane_utilisable(self.serveur, ref)
+        return await self._nova("statut_image", ref) == "active"
+
+    async def taille(self, ref: str) -> float | None:
+        if self.pve:
+            return await self.pve.taille_instantane(self.serveur, ref)
+        return await self._nova("taille_image", ref)
+
+    async def restaurer(self, ref: str) -> None:
+        if self.pve:
+            await self.pve.restaurer(self.serveur, ref)
+        else:
+            await self._nova("restaurer", self.serveur, ref)
+
+    async def supprimer(self, ref: str) -> None:
+        """Lève si le socle refuse ; une copie déjà absente est un succès."""
+        try:
+            if self.pve:
+                await self.pve.supprimer_instantane(self.serveur, ref)
+            else:
+                await self._nova("supprimer_image", ref)
+        except erreurs.AppError as exc:
+            if exc.statut != 404:
+                raise
 
 
 @executeur("web.backup.run")
 class ExecuteurSauvegardeRun(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        from synelia.modules.web_hebergement.service import amont, serveur_id
+    """L'exécution n'est inscrite « ok » qu'une fois la copie retrouvée chez le socle ; sinon elle
+    l'est « echec », sans taille ni copie."""
 
+    compensable = True
+
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         s = await depot.obtenir(ctx, travail.cible_id or "")
-        image_id = None
-        p_vm, vm_id = await _vm_proxmox(ctx, s.hebergementId)
-        if p_vm:  # un échec est un échec : pas de point « ok » sans sauvegarde derrière
-            image_id = await p_vm.sauvegarder(vm_id, f"backup-{s.nomServi}")
-        try:
-            sid = await serveur_id(ctx, s.hebergementId)
-            if p_vm is None and sid and sid != s.hebergementId:
-                # `amont().instantane` (openstacksdk, synchrone) est déchargé via
-                # `asyncio.to_thread` : même garde que `vms.service`, sans quoi un appel amont
-                # lent gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
-                image_id = await asyncio.to_thread(
-                    amont().instantane, sid, f"backup-{s.nomServi}-{nouvel_id()[:8]}"
+        copies = await _Copies.de(ctx, s.hebergementId)
+        if index == 0:
+            ref = await copies.creer(f"backup-{s.nomServi}-{nouvel_id()[-8:]}")
+            travail.contexte = {**travail.contexte, "image_id": ref}
+            await ctx.session.commit()
+            return f"Copie {ref} créée."
+        if index == 1:
+            ref = travail.contexte["image_id"]
+            if not await copies.presente(ref):
+                raise erreurs.conflit(
+                    f"La copie {ref} est introuvable sur le socle.", code="copie_introuvable"
                 )
-        except Exception:  # noqa: BLE001 — hébergement de démo sans serveur réel, ou amont absent
-            image_id = None
-        p = point()
-        if image_id:
-            p = p.model_copy(
-                update={"message": f"{'Sauvegarde' if p_vm else 'Image Glance'} {image_id}"}
-            )
-        executions = [*s.executions, p]
-        await depot.modifier(
-            ctx, s.id, {"executions": [e.model_dump(mode="json") for e in executions]}
+            travail.contexte = {**travail.contexte, "taille_go": await copies.taille(ref)}
+            return "Copie retrouvée sur le socle."
+        return None
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        s = await depot.obtenir(ctx, travail.cible_id or "")
+        taille = travail.contexte.get("taille_go")
+        await self._inscrire(
+            ctx,
+            s,
+            travail,
+            statut="ok",
+            taille=f"{taille} Go" if taille else "non mesurée",
+            contenu=["Serveur entier"],
+            message=f"Copie {travail.contexte['image_id']}",
         )
-        if image_id:
-            await depot.definir_secrets(ctx, s.id, {f"image_{p.id}": image_id})
+        await depot.definir_secrets(
+            ctx, s.id, {f"image_{travail.id}": travail.contexte["image_id"]}
+        )
+
+    async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
+        s = await depot.trouver(ctx, travail.cible_id or "")
+        if s is None:
+            return
+        if not any(e.id == travail.id for e in s.executions):  # nettoyage rejoué
+            message = (travail.erreur or {}).get("message")
+            await self._inscrire(
+                ctx, s, travail, statut="echec", taille="0 Go", contenu=[], message=message
+            )
+            await prevenir_echec(ctx, travail, f"/app/web/backup/{s.id}")
+        if ref := travail.contexte.get("image_id"):
+            await (await _Copies.de(ctx, s.hebergementId)).supprimer(ref)
+            travail.contexte = {k: v for k, v in travail.contexte.items() if k != "image_id"}
+
+    async def _inscrire(
+        self, ctx: Contexte, s: m.SauvegardeWeb, travail: Travail, **champs: Any
+    ) -> None:
+        fin = maintenant()
+        execution = m.ExecutionSauvegarde(
+            id=travail.id,
+            ts=fin,
+            dureeMin=max(1, round((fin - travail.started_at).total_seconds() / 60)),
+            immuableJusqua=fin + timedelta(days=s.retentionJours)
+            if s.immuable and champs["statut"] == "ok"
+            else None,
+            **champs,
+        )
+        await enregistrer_executions(
+            ctx, s, [execution, *(e for e in s.executions if e.id != travail.id)]
+        )
 
 
 @executeur("web.backup.restore")
 class ExecuteurSauvegardeRestore(Executeur):
-    """Jusqu'ici ce type de travail n'avait **aucun** exécuteur enregistré du tout : le
-    guide (`docs/GUIDE-MODULE.md`) est explicite — « sans exécuteur, le travail réussit en
-    simulation » — donc `POST .../restauration` rendait déjà un 202 `done` sans qu'aucun code
-    ne s'exécute, jamais la moindre écriture DB. Pire que `vm.compose` avant son fix (qui, lui,
-    écrivait au moins en base sans toucher l'amont)."""
-
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
-        if index == 1:  # « Restaurer les fichiers » (catalogue `web.backup.restore`)
-            from synelia_kernel import erreurs
-
-            entre = travail.entree or {}
-            s = await depot.obtenir(ctx, travail.cible_id or "")
-            execution = next((e for e in s.executions if e.id == entre.get("executionId")), None)
-            if execution is None:
-                raise erreurs.introuvable("Point de restauration", entre.get("executionId") or "")
-            # La sauvegarde ne capture qu'un instantané Nova/Glance de la VM entière : aucune
-            # granularité fine (fichiers/base/boîte mail/configuration seuls) n'est réellement
-            # implémentée. Avant ce correctif, une demande sur ces granularités rendait un job
-            # `done` sans avoir rien restauré — faux succès silencieux. On échoue franchement
-            # plutôt que d'inventer un résultat.
-            granularite = entre.get("granularite")
-            if granularite != "complete":
-                raise erreurs.validation(
-                    "Seule la restauration complète (VM entière) est prise en charge : "
-                    "la sauvegarde ne capture pas de granularité fine.",
-                    champs={
-                        "granularite": f"'{granularite}' non pris en charge, utilisez 'complete'."
-                    },
-                )
-            from synelia.modules.web_hebergement.service import amont, serveur_id
-
-            try:
-                secrets = await depot.secrets(ctx, s.id)
-            except Exception:  # noqa: BLE001
-                secrets = {}
-            image_id = secrets.get(f"image_{execution.id}")
-            if not image_id:
+        s = await depot.obtenir(ctx, travail.cible_id or "")
+        execution_id = travail.entree["executionId"]
+        if not any(e.id == execution_id for e in s.executions):
+            raise erreurs.introuvable("Point de restauration", execution_id)
+        ref = (await depot.secrets(ctx, s.id)).get(f"image_{execution_id}")
+        if not ref:
+            raise erreurs.conflit(
+                "Cette exécution n'a laissé aucune copie : restauration impossible.",
+                code="image_restauration_absente",
+            )
+        copies = await _Copies.de(ctx, s.hebergementId)
+        if index == 0:
+            if not await copies.presente(ref):
                 raise erreurs.conflit(
-                    "Aucune image amont associée à ce point de restauration (sauvegarde de "
-                    "démo ou antérieure au câblage réel) : restauration impossible.",
-                    code="image_restauration_absente",
+                    f"La copie {ref} est introuvable sur le socle.", code="copie_introuvable"
                 )
-            p_vm, vm_id = await _vm_proxmox(ctx, s.hebergementId)
-            if p_vm:
-                await p_vm.restaurer(vm_id, image_id)
-                return f"Serveur restauré depuis {image_id}"
-            sid = await serveur_id(ctx, s.hebergementId)
-            await asyncio.to_thread(amont().restaurer, sid, image_id)
-            return f"Serveur restauré depuis l'image {image_id}"
+            return "Copie retrouvée et utilisable."
+        if index == 1:
+            await copies.restaurer(ref)
+            return f"Serveur restauré depuis {ref}"
         return None
 
 
 @executeur("web.backup.testrestauration")
 class ExecuteurSauvegardeTestRestauration(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        from synelia.modules.web_hebergement.service import amont
+    """Contrôle que la dernière copie existe et est utilisable. Ne la remonte pas ailleurs : ce
+    n'est pas un exercice de reprise, et le message du travail le dit."""
 
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        if index != 0:
+            return None
         s = await depot.obtenir(ctx, travail.cible_id or "")
-        derniere = s.executions[-1] if s.executions else None
-        resultat = "ok"
-        if derniere is not None:
-            try:
-                secrets = await depot.secrets(ctx, s.id)
-                image_id = secrets.get(f"image_{derniere.id}")
-                p_vm, vm_id = await _vm_proxmox(ctx, s.hebergementId)
-                if image_id and p_vm:
-                    utilisable = await p_vm.instantane_utilisable(vm_id, image_id)
-                    resultat = "ok" if utilisable else "echec"
-                elif image_id:
-                    # Une restauration ne vaut que ce que vaut l'image qu'elle restaurerait :
-                    # on vérifie que le snapshot Glande de la dernière exécution existe
-                    # toujours et est réellement utilisable, pas seulement qu'il l'était
-                    # au moment de la sauvegarde.
-                    statut = await asyncio.to_thread(amont().statut_image, image_id)
-                    resultat = "ok" if statut == "active" else "echec"
-                else:
-                    # Aucune image réelle associée (hébergement de démo, ou sauvegarde
-                    # antérieure au câblage réel) : rien à vérifier, pas d'échec inventé.
-                    resultat = "ok"
-            except Exception:  # noqa: BLE001
-                resultat = "echec"
-        else:
-            # Pas de sauvegarde du tout : un test de restauration n'a rien à restaurer.
-            resultat = "echec"
+        secrets = await depot.secrets(ctx, s.id)
+        copiees = [e for e in s.executions if f"image_{e.id}" in secrets]
+        utilisable = False
+        if copiees:
+            derniere = max(copiees, key=lambda e: e.ts)
+            copies = await _Copies.de(ctx, s.hebergementId)
+            utilisable = await copies.presente(secrets[f"image_{derniere.id}"])
+        duree = (maintenant() - travail.started_at).total_seconds() / 60
         await depot.modifier(
             ctx,
             s.id,
             {
                 "dernierTestRestauration": {
                     "date": maintenant().date().isoformat(),
-                    "resultat": resultat,
-                    "dureeMin": 3,
+                    "resultat": "ok" if utilisable else "echec",
+                    "dureeMin": max(1, round(duree)),
                 }
             },
         )
+        if not utilisable:
+            return "Aucune copie utilisable : lancez une sauvegarde."
+        return "Copie présente et utilisable. Elle n'a pas été remontée sur un autre serveur."
 
 
-ETAPES_TEST_RESTAURATION = [
-    {"nom": "Vérifier l'intégrité du dépôt", "dureeS": 8},
-    {"nom": "Restaurer sur un environnement isolé", "dureeS": 60},
-    {"nom": "Comparer les contenus", "dureeS": 15},
-    {"nom": "Supprimer l'environnement de test", "dureeS": 6},
-]
+async def supprimer_execution(
+    ctx: Contexte, s: m.SauvegardeWeb, execution_id: str, org_id: str | None = None
+) -> None:
+    """La copie chez le socle d'abord : si le socle refuse, l'exécution reste listée."""
+    cle = f"image_{execution_id}"
+    ref = (await depot.secrets(ctx, s.id, org_id=org_id)).get(cle)
+    if ref:
+        await (await _Copies.de(ctx, s.hebergementId)).supprimer(ref)
+    r = await depot.ligne(ctx, s.id, org_id=org_id)
+    if r is None:
+        return
+    # Une sauvegarde a pu s'inscrire pendant la suppression amont : relire, verrouillé.
+    await ctx.session.refresh(r, with_for_update=True)
+    r.secrets = {k: v for k, v in (r.secrets or {}).items() if k != cle}
+    frais = m.SauvegardeWeb.model_validate(r.donnees)
+    await enregistrer_executions(
+        ctx, frais, [e for e in frais.executions if e.id != execution_id], org_id
+    )
 
 
 @peupleur
