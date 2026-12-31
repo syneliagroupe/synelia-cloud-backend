@@ -1,4 +1,4 @@
-"""CLI : `synelia api|worker|scheduler|contrat|amorcer|seed`."""
+"""CLI : `synelia api|worker|planification|contrat|amorcer|seed`."""
 
 from __future__ import annotations
 
@@ -62,6 +62,7 @@ def worker() -> None:
             from temporalio.worker import Worker
 
             from synelia.app import routeurs_modules
+            from synelia.planification import horloge
             from synelia.travaux import temporal
 
             routeurs_modules()  # importe les modules → enregistre les exécuteurs
@@ -72,7 +73,11 @@ def worker() -> None:
             wfs, acts = temporal.definitions()
             w = Worker(client, task_queue=temporal.FILE, workflows=wfs, activities=acts)
             typer.echo(f"worker sur {temporal.FILE} ({r.temporal_adresse})")
-            await w.run()
+            tache_horloge = asyncio.create_task(horloge(asyncio.Event()))
+            try:
+                await w.run()
+            finally:
+                tache_horloge.cancel()
 
         asyncio.run(_run_temporal())
         return
@@ -91,11 +96,17 @@ def relais_smtp() -> None:
 
 
 @cli.command()
-def scheduler() -> None:
-    """Déclare les Temporal Schedules (cycle de facturation, relances, ACME…). Idempotent."""
-    from synelia.planification import declarer
+def planification(le: str = "") -> None:
+    """Aperçu des tâches planifiées, sans rien écrire ni envoyer : prochaines échéances, factures
+    et relances que l'horloge de `synelia worker` produirait. `--le 2027-01-01` pour une autre date."""
+    from synelia_kernel.dates import depuis_iso, maintenant
 
-    asyncio.run(declarer())
+    from synelia.app import routeurs_modules
+    from synelia.planification import apercu
+
+    routeurs_modules()
+    for ligne in asyncio.run(apercu(depuis_iso(le) if le else maintenant())):
+        typer.echo(ligne)
 
 
 @cli.command()

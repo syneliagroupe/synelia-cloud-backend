@@ -14,6 +14,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
+from synelia.modules.observabilite.mesures import series_ressource
 from synelia.modules.reseau import traefik
 from synelia.modules.reseau.service import (
     ajouter_regle_amont,
@@ -702,7 +703,7 @@ async def obtenir_metriques_load_balancer(
     lbId: str, fenetre: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     await depot_lb.obtenir(ctx, lbId)
-    return {"series": [], "liens": None}
+    return {"series": await series_ressource(ctx, lbId, fenetre, "load_balancer")}
 
 
 @router_lb.put("/{lbId}/pool", response_model=m.LoadBalancer, response_model_exclude_none=True)
