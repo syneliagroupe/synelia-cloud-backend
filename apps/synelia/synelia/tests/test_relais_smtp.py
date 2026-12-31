@@ -147,6 +147,40 @@ async def test_handle_data_quota_depasse_rejette(client, monkeypatch):
     assert deuxieme.startswith("552")
 
 
+async def test_expediteur_borne_aux_domaines_autorises(client, monkeypatch):
+    creds = await _activer_relais(client)
+    r = await client.post(
+        "/v1/web/smtp/cles", json={"nom": "app", "domainesAutorises": ["mail.exemple.ci"]}
+    )
+    await rs._rafraichir_cache()
+    monkeypatch.setattr(rs, "_relayer_vers_amont", lambda *a, **k: ("remis", "250", "ok"))
+
+    async def envoyer(identifiant: str, de: str, entete: str) -> str:
+        return await rs.GestionnaireRelais().handle_DATA(
+            None,
+            SimpleNamespace(auth_data=rs._CACHE[identifiant]),
+            SimpleNamespace(
+                mail_from=de,
+                rcpt_tos=["d@ailleurs.ci"],
+                original_content=f"{entete}\r\n\r\nCorps\r\n".encode(),
+            ),
+        )
+
+    relais, cle = creds["identifiant"], r.json()["cle"]["identifiant"]
+    assert (await envoyer(relais, "a@exemple.ci", "From: A <a@Exemple.ci>")).startswith("250")
+    assert (await envoyer(relais, "", "From: a@lettre.exemple.ci")).startswith("250")
+    assert (await envoyer(cle, "a@mail.exemple.ci", "Subject: x")).startswith("250")
+    for qui, de, entete in [
+        (relais, "a@autre.ci", "Subject: x"),
+        (relais, "a@exemple.ci", "From: Banque <a@autre.ci>"),
+        (relais, "a@exemple.ci", "From: a@exemple.ci\r\nFrom: a@autre.ci"),
+        (relais, "a@exemple.ci", "From: a@fauxexemple.ci"),
+        (relais, "a@exemple.ci", "From: Banque"),
+        (cle, "a@exemple.ci", "Subject: x"),
+    ]:
+        assert (await envoyer(qui, de, entete)).startswith("550 5.7.1 Domaine"), (de, entete)
+
+
 async def test_handle_data_sans_auth_refuse():
     handler = rs.GestionnaireRelais()
     session = SimpleNamespace(auth_data=None)
