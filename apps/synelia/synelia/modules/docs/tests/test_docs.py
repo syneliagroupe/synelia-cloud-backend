@@ -3,26 +3,27 @@
 PUB = {"Authorization": ""}
 
 
-async def test_bac_a_sable_cycle(client_org):
+async def test_bac_a_sable_refuse(client_org):
+    # Aucun environnement n'est créé : l'API le dit au lieu d'annoncer un bac « actif ».
+    r = await client_org.post("/v1/docs/bac-a-sable", json={"dureeHeures": 4})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", r.text
     r = await client_org.get("/v1/docs/bac-a-sable")
     assert r.status_code == 404
 
-    r = await client_org.post(
-        "/v1/docs/bac-a-sable", json={"dureeHeures": 4, "parcoursSlug": "decouverte"}
-    )
-    assert r.status_code == 202, r.text
-    assert r.json()["statut"] == "done"
-    assert r.json()["type"] == "docs.bac_a_sable"
 
-    r = await client_org.get("/v1/docs/bac-a-sable")
-    assert r.status_code == 200, r.text
-    assert r.json()["statut"] == "actif"
-
-    r = await client_org.delete("/v1/docs/bac-a-sable")
-    assert r.status_code == 204
-
-    r = await client_org.get("/v1/docs/bac-a-sable")
-    assert r.status_code == 404
+async def test_attestation_de_suivi(client_org):
+    url = "/v1/docs/certificats/services-manages"
+    assert (await client_org.get(url)).status_code == 404
+    for module in ("mod-drive", "mod-email", "mod-web"):
+        r = await client_org.post(
+            f"/v1/docs/parcours/services-manages/modules/{module}/completion", json={}
+        )
+        assert r.status_code == 200, r.text
+        assert ("attestationUrl" in r.json()) is (module == "mod-web")
+    assert r.json()["attestationUrl"].endswith(url)
+    r = await client_org.get(url)
+    assert r.status_code == 200 and r.content.startswith(b"%PDF")
+    assert b"ni certification" in r.content
 
 
 async def test_parcours_liste(client_org):

@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Response, status
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
+from synelia import fichiers
 from synelia.audit import journaliser
 from synelia.deps import Ctx, CtxPublic, Page, pagine
 from synelia.modules.admin.service import sla_restant_min
+from synelia.modules.support import service
 from synelia.modules.support.service import ARTICLES_KB, detenteur_pieces, detenteur_tickets
 
 router = APIRouter(prefix="/support", tags=["Support client"])
 
-_SLA = {
+_PIECE_MAX = 10 * 1024 * 1024
+
+SLA = {
     "critique": {"premiereReponseMin": 30, "resolutionMin": 240},
     "majeure": {"premiereReponseMin": 120, "resolutionMin": 480},
     "mineure": {"premiereReponseMin": 480, "resolutionMin": 2880},
@@ -31,7 +36,7 @@ def _vue(t: m.Ticket) -> dict[str, Any]:
     return d
 
 
-def _nouveau_numero() -> str:
+def nouveau_numero() -> str:
     return f"T-{maintenant().strftime('%Y%m')}-{nouvel_id()[-4:].upper()}"
 
 
@@ -62,18 +67,39 @@ async def obtenir_article_kb(articleId: str, ctx: CtxPublic) -> Any:  # noqa: N8
     response_model_exclude_none=True,
 )
 async def televerser_piece_jointe(corps: m.SupportPiecesPostRequest, ctx: Ctx) -> Any:
-    from synelia_kernel.erreurs import validation
-
-    if corps.tailleOctets > 10 * 1024 * 1024 or len(corps.contenuBase64) > (
-        10 * 1024 * 1024 * 4 // 3 + 64
-    ):
-        raise validation("Pièce jointe trop volumineuse (maximum 10 Mo).", {"piece": "10 Mo max"})
-    piece = m.SupportPiecesPostResponse(id=nouvel_id(), nom=corps.nom, url=None, expire=None)
-    await detenteur_pieces.creer(ctx, piece)
-    await journaliser(
-        ctx, action="support.piece", cible_type="ticket_piece", cible_id=piece.id, cible=corps.nom
+    trop_gros = erreurs.validation(
+        "Pièce jointe trop volumineuse (maximum 10 Mo).", {"piece": "10 Mo max"}
     )
+    if len(corps.contenuBase64) > _PIECE_MAX * 4 // 3 + 64:
+        raise trop_gros
+    try:
+        contenu = base64.b64decode(corps.contenuBase64, validate=True)
+    except ValueError as exc:
+        raise erreurs.validation(
+            "Contenu illisible : base64 attendu.", {"contenuBase64": "base64 attendu"}
+        ) from exc
+    if not contenu:
+        raise erreurs.validation("Pièce jointe vide.", {"contenuBase64": "vide"})
+    if len(contenu) > _PIECE_MAX:
+        raise trop_gros
+    id_ = nouvel_id()
+    piece = m.SupportPiecesPostResponse(
+        id=id_,
+        nom=corps.nom,
+        # Même authentification que le reste de l'API : ce n'est pas un lien public.
+        url=f"{ctx.reglages.url_publique}{ctx.reglages.prefixe_api}/support/pieces/{id_}",
+    )
+    await fichiers.deposer(service.BUCKET_PIECES, id_, contenu, "application/octet-stream")
+    await detenteur_pieces.creer(ctx, piece)
+    # Sans le nom du fichier : le client lit ce journal, et la pièce peut aller à une note interne.
+    await journaliser(ctx, action="support.piece", cible_type="ticket_piece", cible_id=piece.id)
     return piece
+
+
+@router.get("/pieces/{pieceId}")
+async def telecharger_piece_jointe(pieceId: str, ctx: Ctx) -> Response:  # noqa: N803
+    contenu, nom = await service.lire_piece(ctx, pieceId)
+    return fichiers.telechargement(contenu, nom, "application/octet-stream")
 
 
 @router.get(
@@ -104,7 +130,8 @@ async def lister_tickets(
     response_model_exclude_none=True,
 )
 async def creer_ticket(corps: m.TicketCreation, ctx: Ctx) -> Any:
-    numero = _nouveau_numero()
+    await service.exiger_mes_pieces(ctx, corps.pieces)
+    numero = nouveau_numero()
     now = maintenant()
     t = m.Ticket(
         id=nouvel_id(),
@@ -113,8 +140,8 @@ async def creer_ticket(corps: m.TicketCreation, ctx: Ctx) -> Any:
         sujet=corps.sujet,
         gravite=corps.gravite,
         statut="ouvert",
-        slaCible=m.SlaCible(**_SLA[corps.gravite]),
-        slaRestantMin=_SLA[corps.gravite]["premiereReponseMin"],
+        slaCible=m.SlaCible(**SLA[corps.gravite]),
+        slaRestantMin=SLA[corps.gravite]["premiereReponseMin"],
         ressourcesLiees=list(corps.ressourcesLiees or []),
         service=corps.service,
         assigneA=None,
@@ -192,6 +219,7 @@ async def escalader_ticket(
 )
 async def repondre_ticket(ticketId: str, corps: m.MessageTicket, ctx: Ctx) -> Any:  # noqa: N803
     t = await detenteur_tickets.obtenir(ctx, ticketId)
+    await service.exiger_mes_pieces(ctx, corps.pieces)
     msg = m.Message(
         auteur="Client",
         role="client",

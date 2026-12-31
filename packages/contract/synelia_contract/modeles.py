@@ -3995,6 +3995,20 @@ class TicketCreation(BaseModel):
     ] = None
 
 
+class TicketOuverture(BaseModel):
+    orgId: Annotated[
+        str | None,
+        Field(
+            description="Client pour lequel le ticket est ouvert ; absent pour un ticket interne."
+        ),
+    ] = None
+    sujet: str
+    gravite: Literal["critique", "majeure", "mineure", "question"]
+    contenu: str
+    ressourcesLiees: list[str] | None = None
+    service: str | None = None
+
+
 class TransfertDomaine(BaseModel):
     nom: str
     codeAuth: str
@@ -4673,6 +4687,12 @@ class AdminMigrationCampagnesPostRequest(BaseModel):
     ressources: list[str] | None = None
     fenetre: str
     notifierClients: bool | None = None
+
+
+class AdminMigrationCampagnesCampagneIdPatchRequest(BaseModel):
+    nom: str | None = None
+    fenetre: str | None = None
+    statut: Literal["planifiee"] | None = None
 
 
 class AdminOrganisationsOrgIdNotificationPostRequest(BaseModel):
@@ -5989,6 +6009,12 @@ class Corbeille1(BaseModel):
 
 class WebDriveDriveIdPatchRequest(BaseModel):
     palier: str | None = None
+    sieges: Annotated[
+        int | None,
+        Field(
+            description="Sièges souscrits. Jamais sous le nombre de sièges attribués, ni au-delà du palier."
+        ),
+    ] = None
     partage: Partage1 | None = None
     versionsFichiers: VersionsFichiers1 | None = None
     corbeille: Corbeille1 | None = None

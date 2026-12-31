@@ -123,19 +123,6 @@ class K8sWorkloadSimule:
     def exposer_service(self, namespace: str, nom: str, port: int) -> str:
         return "192.0.2.10"
 
-    def appliquer_regle_alerte(
-        self,
-        regle_id: str,
-        *,
-        groupe: str,
-        alerte: str,
-        expr: str,
-        duree: str,
-        labels: dict[str, str],
-        annotations: dict[str, str],
-    ) -> None:
-        return None
-
     def supprimer_regle_alerte(self, regle_id: str) -> None:
         return None
 
@@ -475,63 +462,6 @@ class K8sWorkloadReel(K8sWorkloadSimule):
 
         slug = re.sub(r"[^a-z0-9-]", "-", regle_id.lower()).strip("-") or "regle"
         return f"synelia-regle-{slug}"[:253]
-
-    def appliquer_regle_alerte(
-        self,
-        regle_id: str,
-        *,
-        groupe: str,
-        alerte: str,
-        expr: str,
-        duree: str,
-        labels: dict[str, str],
-        annotations: dict[str, str],
-    ) -> None:
-        """Crée/remplace un `VMRule` (opérateur victoria-metrics-k8s-stack) : `vmalert` le
-        sélectionne automatiquement (`selectAllByDefault: true`) sans redéploiement."""
-        from kubernetes import client as k8s_client
-
-        namespace = os.environ.get(ENV_OBSERVABILITE_NAMESPACE, "observability")
-        nom = self._nom_vmrule(regle_id)
-        corps = {
-            "apiVersion": f"{_GROUPE_VMRULE}/{_VERSION_VMRULE}",
-            "kind": "VMRule",
-            "metadata": {
-                "name": nom,
-                "namespace": namespace,
-                "labels": {"synelia.cloud/regle-alerte": regle_id},
-            },
-            "spec": {
-                "groups": [
-                    {
-                        "name": groupe,
-                        "rules": [
-                            {
-                                "alert": alerte,
-                                "expr": expr,
-                                "for": duree,
-                                "labels": labels,
-                                "annotations": annotations,
-                            }
-                        ],
-                    }
-                ]
-            },
-        }
-        custom = k8s_client.CustomObjectsApi(self._api_client())
-        try:
-            custom.create_namespaced_custom_object(
-                _GROUPE_VMRULE, _VERSION_VMRULE, namespace, _PLURIEL_VMRULE, corps
-            )
-        except k8s_client.exceptions.ApiException as exc:
-            if exc.status != 409:
-                raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
-            try:
-                custom.replace_namespaced_custom_object(
-                    _GROUPE_VMRULE, _VERSION_VMRULE, namespace, _PLURIEL_VMRULE, nom, corps
-                )
-            except k8s_client.exceptions.ApiException as exc2:
-                raise erreurs.amont_indisponible("kubernetes", str(exc2)) from exc2
 
     def supprimer_regle_alerte(self, regle_id: str) -> None:
         from kubernetes import client as k8s_client
