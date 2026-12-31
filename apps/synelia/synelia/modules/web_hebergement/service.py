@@ -1292,6 +1292,8 @@ def _compose_fichiers(comptes: list[dict[str, Any]]) -> str:
         services += f"""  sftp:
     image: atmoz/sftp:latest
     restart: unless-stopped
+    ulimits:
+      nofile: 65536  # au-delà, ce sshd passe des minutes à fermer des descripteurs
     ports:
       - "2222:22"
     volumes:

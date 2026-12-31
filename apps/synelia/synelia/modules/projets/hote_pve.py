@@ -113,6 +113,13 @@ INSTALLER_DOCKER = """if ! docker compose version >/dev/null 2>&1; then
   apt-get update -q
   compose="docker-cli docker-compose"
   if apt-cache show docker-compose-v2 >/dev/null 2>&1; then compose=docker-compose-v2; fi
+  # Debian laisse les conteneurs ouvrir un milliard de descripteurs : sshd ou MySQL les parcourent
+  # un à un et ne répondent plus. Et sans borne, les journaux d'un conteneur remplissent le disque.
+  mkdir -p /etc/docker
+  [ -e /etc/docker/daemon.json ] || cat >/etc/docker/daemon.json <<'JSON'
+{"default-ulimits": {"nofile": {"Name": "nofile", "Soft": 65536, "Hard": 65536}},
+ "log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
+JSON
   apt-get -o DPkg::Lock::Timeout=300 install -y -q docker.io $compose
 fi
 systemctl enable --now docker

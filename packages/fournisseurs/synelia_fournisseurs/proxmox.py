@@ -197,6 +197,7 @@ class _Pve:
         ligne de commande. `file-write` borne un envoi à 60 Ko : au-delà, par morceaux."""
         dossiers = sorted({c.rsplit("/", 1)[0] for c in fichiers})
         self.executer(vm_id, "mkdir -p " + " ".join(shq(d) for d in dossiers))
+        finir = []
         for chemin, contenu in fichiers.items():
             brut = contenu.encode()
             morceaux = [brut[i : i + _MORCEAU] for i in range(0, len(brut), _MORCEAU)] or [b""]
@@ -210,7 +211,10 @@ class _Pve:
                 )
             if len(morceaux) > 1:
                 q = shq(chemin)
-                self.executer(vm_id, f"cat {q}.part* >{q} && rm -f {q}.part*")
+                finir.append(f"cat {q}.part* >{q} && rm -f {q}.part*")
+        # L'agent crée ses fichiers en 0666 : n'importe quel compte de la VM les modifierait.
+        finir.append("chmod go-w " + " ".join(shq(c) for c in fichiers))
+        self.executer(vm_id, " && ".join(finir))
 
     def lire_fichier(self, vm_id: str, chemin: str) -> str:
         return (self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}).get(
