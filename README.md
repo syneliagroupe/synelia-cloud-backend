@@ -60,6 +60,8 @@ Neon, `SYNELIA_GRAINE_DEMO=1`, et une tâche planifiée qui remet tout à zéro 
   voir [`docs/runbooks/deploiement-vercel-github.md`](docs/runbooks/deploiement-vercel-github.md) et
   [ADR 0002](docs/ADR/0002-vercel-et-travaux-en-ligne.md).
 - **Docker / Dokploy / Kubernetes** (production, près du lab) : `Dockerfile` unique, `docker-compose.yml`.
+- **Mise en service** (ordre, réglages, contrôles, retour arrière) :
+  [`docs/runbooks/mise-en-service.md`](docs/runbooks/mise-en-service.md).
 - **CI** : `.github/workflows/ci.yml` (ruff, pytest, couverture du contrat, image) ; `vercel.yml` (déploiement
   par Actions si l'intégration Git native n'est pas utilisée).
 
