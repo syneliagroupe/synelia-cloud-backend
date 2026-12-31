@@ -13,7 +13,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import depuis_iso, iso, maintenant
 from synelia_kernel.ids import nouvel_id
 
-from synelia import cibles
+from synelia import cibles, push
 from synelia.audit import journaliser
 from synelia.cibles import depot_backend, depot_placement
 from synelia.deps import Contexte, Page, exige_admin, exiger_confirmation
@@ -131,21 +131,6 @@ async def lister_audit_plateforme(  # noqa: PLR0913,PLR0917
 
 
 # ── backends ─────────────────────────────────────────────────────────────────
-def _backend_usage(b: m.Backend, usage: dict[str, float]) -> m.Backend:
-    cap = b.capacite
-    pct_v = min(100.0, round(100 * usage["vcpu"] / cap.vcpu, 1)) if cap.vcpu else 0.0
-    pct_r = min(100.0, round(100 * usage["ramGo"] / cap.ramGo, 1)) if cap.ramGo else 0.0
-    pct_s = (
-        min(100.0, round(100 * usage["stockageTo"] / cap.stockageTo, 1)) if cap.stockageTo else 0.0
-    )
-    return b.model_copy(
-        update={
-            "usage": m.Usage(vcpuPct=pct_v, ramPct=pct_r, stockagePct=pct_s),
-            "saturation": m.Saturation(j30=pct_v, j60=pct_v, j90=pct_v),
-        }
-    )
-
-
 @router.get(
     "/backends", response_model=m.AdminBackendsGetResponse, response_model_exclude_none=True
 )
@@ -158,9 +143,8 @@ async def lister_backends(  # noqa: PLR0917
     ctx: Contexte = Depends(exige_admin("capacity.manage")),  # noqa: A002,N803
 ) -> Any:
     backends = await service.amacer_backends(ctx)
-    usage = await service.usage_plateforme(ctx)
     items = [
-        await cibles.presenter_backend(ctx, _backend_usage(b, usage))
+        await cibles.presenter_backend(ctx, b)
         for b in backends
         if (not type or b.type == type)
         and (not site or b.site == site)
@@ -175,9 +159,8 @@ async def obtenir_backend(
     backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
 ) -> Any:  # noqa: N803
     b = await depot_backend.obtenir(ctx, backendId)
-    return await cibles.presenter_backend(
-        ctx, _backend_usage(b, await service.usage_plateforme(ctx))
-    )
+    [b] = await service.avec_occupation(ctx, [b])
+    return await cibles.presenter_backend(ctx, b)
 
 
 @router.post(
@@ -215,7 +198,15 @@ async def declarer_backend(
 async def tester_backend(
     backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
 ) -> Any:  # noqa: N803
-    return await cibles.tester_backend(ctx, await depot_backend.obtenir(ctx, backendId))
+    b = await depot_backend.obtenir(ctx, backendId)
+    resultat = await cibles.tester_backend(ctx, b)
+    # Un Proxmox naît sans capacité : le premier test réussi la relève. Une capacité déjà
+    # saisie (grappe de plusieurs nœuds) n'est jamais écrasée.
+    if b.type == "proxmox" and not b.capacite.vcpu:
+        releve = await cibles.capacite_proxmox(ctx, b)
+        if releve:
+            await depot_backend.modifier(ctx, b.id, releve)
+    return resultat
 
 
 @router.put(
@@ -281,7 +272,7 @@ async def modifier_backend(
         details=corps.model_dump(mode="json", exclude_none=True)
         | ({"connexion": "remplacée"} if connexion else {}),
     )
-    b = _backend_usage(b, await service.usage_plateforme(ctx))
+    [b] = await service.avec_occupation(ctx, [b])
     return await cibles.presenter_backend(ctx, b)
 
 
@@ -364,15 +355,14 @@ async def obtenir_capacite(
     site: str | None = None, ctx: Contexte = Depends(exige_admin("capacity.manage"))
 ) -> Any:
     backends = await service.amacer_backends(ctx)
-    usage = await service.usage_plateforme(ctx)
     if site:
         backends = [b for b in backends if b.site == site]
-    backends_enrichis = [_backend_usage(b, usage) for b in backends]
+    conso = await service.consommation_par_socle(ctx)
     placements = await depot_placement.tous(ctx)
     projection = [
-        m.ProjectionItem(backendId=b.backendId, j30=b.percent, j60=b.percent, j90=b.percent)
-        for b in placements
-        if any(x.id == b.backendId for x in backends)
+        m.ProjectionItem(backendId=b.id, **b.saturation.model_dump())
+        for b in backends
+        if b.saturation
     ]
     par_site = []
     for c in sorted({b.site for b in backends}):
@@ -384,15 +374,15 @@ async def obtenir_capacite(
             ramGo=sum(x.capacite.ramGo for x in s_backends),
             stockageTo=sum(x.capacite.stockageTo for x in s_backends),
         )
-        n = len(s_backends) or 1
+        ici = [conso[x.id][0] for x in s_backends if x.id in conso]
         ut = m.Quota(
-            vcpu=int(usage["vcpu"] / n),
-            ramGo=int(usage["ramGo"] / n),
-            stockageTo=round(usage["stockageTo"] / n, 2),
+            vcpu=int(sum(u["vcpu"] for u in ici)),
+            ramGo=int(sum(u["ramGo"] for u in ici)),
+            stockageTo=round(sum(u["stockageTo"] for u in ici), 2),
         )
         par_site.append(m.CapaciteParSiteItem(site=c, capacite=cap, utilise=ut))
     return {
-        "backends": backends_enrichis,
+        "backends": backends,
         "placements": placements,
         "projection": projection,
         "capaciteParSite": par_site or None,
@@ -866,7 +856,8 @@ async def creer_campagne_maj(
     if corps.instances:
         instances = len(corps.instances)
     else:
-        instances = len(await service.lignes_type(ctx, "service_manage"))
+        parc = await service.lignes_type(ctx, "service_manage")
+        instances = sum(r.donnees.get("catalogSlug") == corps.catalogSlug for r in parc)
     campagne = m.CampagneMaj(
         id=nouvel_id(),
         nom=corps.nom,
@@ -909,12 +900,11 @@ async def lancer_campagne_maj(
         raise erreurs.conflit(
             "La campagne ne peut pas être lancée dans son état actuel.", code="etat_invalide"
         )
-    await depot_campagne_maj.definir_statut(ctx, c.id, "en_cours")
-    await journaliser(
-        ctx, action="campagne_maj.lancement", cible_type="campagne_maj", cible_id=c.id, cible=c.nom
-    )
-    return await demarrer_travail(
-        ctx, "admin.maj.lancement", c.nom, cible_type="campagne_maj", cible_id=c.id, entree={}
+    # Aucun pilote ne met à jour le logiciel d'un service managé. Refuser vaut mieux qu'une
+    # campagne « terminée » qui n'a touché aucune instance.
+    raise erreurs.non_porte(
+        "La mise à jour groupée des services managés n'est pas encore automatisée : la campagne "
+        "garde son état et aucune instance n'a été modifiée."
     )
 
 
@@ -1065,21 +1055,9 @@ async def lancer_campagne_migration(
         raise erreurs.conflit(
             "La campagne ne peut pas être lancée dans son état actuel.", code="etat_invalide"
         )
-    await depot_campagne_migration.definir_statut(ctx, c.id, "en_cours")
-    await journaliser(
-        ctx,
-        action="campagne_migration.lancement",
-        cible_type="campagne_migration",
-        cible_id=c.id,
-        cible=c.nom,
-    )
-    return await demarrer_travail(
-        ctx,
-        "admin.migration.lancement",
-        c.nom,
-        cible_type="campagne_migration",
-        cible_id=c.id,
-        entree={},
+    raise erreurs.non_porte(
+        "Le déplacement de machines d'un socle à l'autre n'est pas encore automatisé : la "
+        "campagne garde son état et aucune ressource n'a été déplacée."
     )
 
 
@@ -1154,14 +1132,25 @@ async def notifier_organisation(
     org = await ctx.session.get(Organisation, orgId)
     if org is None:
         raise erreurs.introuvable("Organisation", orgId)
-    q = (
-        select(func.count())
-        .select_from(Membership)
-        .where(Membership.org_id == orgId, Membership.scope_type == "org")
-    )
-    if corps.roles:
-        q = q.where(Membership.role.in_(corps.roles))
-    destinataires = int((await ctx.session.execute(q)).scalar_one())
+    sans_fournisseur = sorted({"sms", "whatsapp"} & set(corps.canaux))
+    if sans_fournisseur or not corps.canaux:
+        raise erreurs.validation(
+            "Aucun fournisseur SMS ni WhatsApp n'est branché : choisissez email ou portail.",
+            champs={"canaux": ", ".join(sans_fournisseur) or "au moins un canal"},
+        )
+    membres = await service.membres_a_prevenir(ctx, orgId, corps.roles)
+    joints: set[str] = set()
+    if "email" in corps.canaux:
+        joints = await service.envoyer_courriels(membres, corps.sujet, corps.message.splitlines())
+        if membres and not joints and "portail" not in corps.canaux:
+            raise erreurs.amont_indisponible(
+                "smtp", "Aucun courriel n'est parti : vérifiez le compte SMTP de la plateforme."
+            )
+    if "portail" in corps.canaux:
+        equipes = [u.id for u in membres if (u.preferences or {}).get("appareils")]
+        await push.notifier(ctx.session, corps.sujet, corps.message, utilisateur_ids=equipes)
+        joints |= set(equipes)
+    destinataires = len(joints)
     ctx.session.add(
         Ressource(
             id=nouvel_id(),
@@ -1316,8 +1305,7 @@ async def modifier_placements(
 # ── santé, sites, statut ─────────────────────────────────────────────────────
 @router.get("/sante", response_model=m.SanteePlateforme, response_model_exclude_none=True)
 async def obtenir_sante_plateforme(ctx: Contexte = Depends(exige_admin("capacity.manage"))) -> Any:
-    backends = await service.amacer_backends(ctx)
-    usage = await service.usage_plateforme(ctx)
+    backends = await service.amacer_backends(ctx, tolerer_panne=True)
     en_attente = en_cours = en_echec = 0
     for t in (await ctx.session.execute(select(Travail))).scalars():
         if t.statut == "queued":
@@ -1327,7 +1315,7 @@ async def obtenir_sante_plateforme(ctx: Contexte = Depends(exige_admin("capacity
         elif t.statut in ("failed", "rolled_back"):
             en_echec += 1
     return {
-        "backends": [_backend_usage(b, usage) for b in backends],
+        "backends": backends,
         "filesProvisioning": {"enAttente": en_attente, "enCours": en_cours, "enEchec24h": en_echec},
         "integrations": await service.sante_integrations(ctx),
         "alertes": [],

@@ -6,18 +6,21 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Audit, Ressource, Travail, Utilisateur
-from synelia_kernel import erreurs
+from synelia_db.modeles import Audit, Membership, Ressource, Travail, Utilisateur
+from synelia_kernel import courriel, erreurs
 from synelia_kernel.dates import depuis_iso, maintenant
+from synelia_kernel.journal import journal
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
-from synelia.cibles import depot_backend
+from synelia.cibles import depot_backend, depot_placement, socle_repond
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, executeur
+
+log = journal("admin")
 
 BACKEND_REEL_ID = "backend-abj"  # seul backend réellement adossé au lab OpenStack.
 # `backend-gbm` (18 hosts, 768 vCPU, 6 TiB, statut « maintenance ») a été retiré de
@@ -78,11 +81,11 @@ async def lignes_type(ctx: Contexte, type_: str, org_id: str | None = None) -> l
     return list((await ctx.session.execute(q)).scalars().all())
 
 
-async def amacer_backends(ctx: Contexte) -> list[m.Backend]:
-    """Crée les backends par défaut si la table est vide (actif ABJ + maintenance GBM), puis
-    rafraîchit la capacité de `backend-abj` depuis la statistique Nova réelle du lab (mode
-    OpenStack réel seulement — en simulation, `capacite_plateforme()` renvoie `None` et les
-    valeurs de secours ci-dessous restent inchangées, comme avant)."""
+async def amacer_backends(ctx: Contexte, *, tolerer_panne: bool = False) -> list[m.Backend]:
+    """Les socles avec leur occupation mesurée. Crée `backend-abj` si la table est vide, puis
+    rafraîchit sa capacité depuis la statistique Nova réelle (`None` en simulation : la capacité
+    enregistrée reste). `tolerer_panne` garde la dernière capacité connue quand OpenStack ne
+    répond pas, pour les écrans qui doivent justement s'afficher pendant une panne."""
     existants = await depot_backend.tous(ctx)
     if not existants:
         base = [
@@ -116,7 +119,12 @@ async def amacer_backends(ctx: Contexte) -> list[m.Backend]:
     # `amont().capacite_plateforme` (openstacksdk, synchrone) est déchargé via
     # `asyncio.to_thread` : même garde que `vms.service`, sans quoi un appel amont lent
     # gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
-    reel = await asyncio.to_thread(amont().capacite_plateforme)
+    try:
+        reel = await asyncio.to_thread(amont().capacite_plateforme)
+    except Exception:
+        if not tolerer_panne:
+            raise
+        reel = None
     if reel is not None:
         actuel = next((b for b in existants if b.id == BACKEND_REEL_ID), None)
         cap = m.Quota(vcpu=reel["vcpu"], ramGo=reel["ramGo"], stockageTo=reel["stockageTo"])
@@ -127,7 +135,7 @@ async def amacer_backends(ctx: Contexte) -> list[m.Backend]:
                 {"hosts": reel["hosts"], "capacite": cap.model_dump(mode="json")},
             )
             existants = await depot_backend.tous(ctx)
-    return existants
+    return await avec_occupation(ctx, existants)
 
 
 async def sante_integrations(ctx: Contexte) -> list[dict[str, Any]]:
@@ -149,9 +157,13 @@ async def sante_integrations(ctx: Contexte) -> list[dict[str, Any]]:
     def ligne(nom: str, statut: str) -> dict[str, Any]:
         return {"nom": nom, "statut": statut, "dernierControle": horodatage}
 
-    # OpenStack : réutilise l'appel Nova déjà fait par `amacer_backends` (pas de second appel).
-    reel_os = await asyncio.to_thread(amont().capacite_plateforme)
-    statut_os = "ok" if reel_os is not None else "panne"
+    # Un cloud sans socle réel à joindre (simulé, non déclaré) est « degrade », comme toute
+    # intégration non configurée ; « panne » veut dire qu'un socle déclaré ne répond pas.
+    sondes = await sonder_socles(ctx)
+
+    def statut_cloud(type_: str) -> str:
+        r = [ok for b, ok in sondes if b.type == type_ and ok is not None]
+        return "degrade" if not r else "ok" if all(r) else "panne"
 
     # VictoriaLogs : ping HTTP court si l'URL est configurée, sinon non-vérifiable (pas « ok »).
     url_logs = os.environ.get(ENV_LOGS_URL)
@@ -197,7 +209,12 @@ async def sante_integrations(ctx: Contexte) -> list[dict[str, Any]]:
         ligne("Centreon", "degrade"),
         ligne("Grafana", statut_grafana),
         ligne("VictoriaLogs", statut_logs),
-        ligne("OpenStack", statut_os),
+        ligne("OpenStack", statut_cloud("openstack")),
+        *(
+            [ligne("Proxmox", statut_cloud("proxmox"))]
+            if any(b.type == "proxmox" for b, _ in sondes)
+            else []
+        ),
         ligne("Temporal", statut_temporal),
     ]
 
@@ -210,20 +227,53 @@ _SERVICES_PLATEFORME = (
 )
 
 
+async def sonder_socles(ctx: Contexte) -> list[tuple[m.Backend, bool | None]]:
+    """Chaque socle déclaré et s'il répond (`None` : rien à joindre, cf. `socle_repond`)."""
+    socles = await depot_backend.tous(ctx)
+    return list(
+        zip(socles, await asyncio.gather(*(socle_repond(ctx, b) for b in socles)), strict=True)
+    )
+
+
+async def etat_par_site(ctx: Contexte) -> dict[str, str]:
+    """État de chaque site d'après ses socles, quel que soit leur cloud : `panne` quand aucun ne
+    sert, `degrade` quand une partie seulement sert. Dès qu'un socle réel existe, les socles sans
+    amont (le `backend-abj` amorcé sur une plateforme toute Proxmox) ne comptent pas ; s'il n'y
+    en a aucun, la plateforme est simulée et répond toujours."""
+    sondes = await sonder_socles(ctx)
+    if any(ok is not None for _, ok in sondes):
+        sondes = [(b, ok) for b, ok in sondes if ok is not None]
+    par_site: dict[str, set[str]] = {}
+    for b, ok in sondes:
+        etat = {"maintenance": "maintenance", "degrade": "degrade"}.get(b.statut, "operationnel")
+        if ok is False and etat != "maintenance":
+            etat = "panne"
+        par_site.setdefault(b.site, set()).add(etat)
+    if not par_site:
+        return {"ABJ": "operationnel"}
+
+    def resume(etats: set[str]) -> str:
+        if len(etats) == 1:
+            return next(iter(etats))
+        return "degrade" if etats & {"operationnel", "degrade"} else "panne"
+
+    return {site: resume(e) for site, e in sorted(par_site.items())}
+
+
 async def statut_services_effectif(ctx: Contexte) -> list[dict[str, Any]]:
     """États publiés : la liste saisie par l'opérateur si elle existe, sinon dérivée du réel —
-    OpenStack joignable (tous ces services en dépendent) et incidents ouverts/passés sur 90 j.
-    Seul ABJ est adossé au lab : pas de colonne GBM inventée."""
+    socles de chaque site (tous ces services en dépendent) et incidents ouverts/passés sur 90 j.
+    Un site sans socle n'a pas de colonne."""
     saisis = await depot_statut_service.tous(ctx)
     if saisis:
         return [s.model_dump(mode="json") for s in saisis]
-    os_ok = await asyncio.to_thread(amont().capacite_plateforme) is not None
+    sites = await etat_par_site(ctx)
     fin = utc(maintenant())
     debut_fenetre = fin - timedelta(days=90)
     incidents = await depot_incident.tous(ctx)
     services = []
     for nom, categorie in _SERVICES_PLATEFORME:
-        etat = "operationnel" if os_ok else "panne"
+        etats = dict(sites)
         arret = timedelta()
         for i in incidents:
             if nom not in i.services or i.gravite == "mineur":
@@ -231,13 +281,16 @@ async def statut_services_effectif(ctx: Contexte) -> list[dict[str, Any]]:
             d = max(utc(i.debut), debut_fenetre)
             f = utc(i.fin) if i.fin else fin
             arret += max(f - d, timedelta())
-            if i.statut != "resolu" and etat == "operationnel":
-                etat = "maintenance" if i.gravite == "maintenance" else "panne"
+            if i.statut == "resolu":
+                continue
+            for site in i.sites:
+                if etats.get(site) == "operationnel":
+                    etats[site] = "maintenance" if i.gravite == "maintenance" else "panne"
         services.append(
             {
                 "nom": nom,
                 "categorie": categorie,
-                "etats": {"ABJ": etat},
+                "etats": etats,
                 "uptime90j": round(100 * (1 - min(arret / timedelta(days=90), 1)), 2),
             }
         )
@@ -291,8 +344,12 @@ async def tickets_sla_risque(ctx: Contexte) -> int:
 
 async def usage_plateforme(ctx: Contexte) -> dict[str, float]:
     """Consommation agrégée des machines `vm` à travers toutes les organisations."""
+    return _consommation(await lignes_type(ctx, "vm"))
+
+
+def _consommation(vms: list[Ressource]) -> dict[str, float]:
     vcpu = ram_go = disk_go = 0
-    for r in await lignes_type(ctx, "vm"):
+    for r in vms:
         vcpu += int(r.donnees.get("vcpu") or 0)
         ram_go += int(r.donnees.get("ramGo") or 0)
         disk_go += int(r.donnees.get("diskGo") or 0)
@@ -301,6 +358,113 @@ async def usage_plateforme(ctx: Contexte) -> dict[str, float]:
         "ramGo": ram_go,
         "stockageTo": round(disk_go / 1024, 2),
     }
+
+
+PERIODE_CROISSANCE = timedelta(days=30)
+
+
+async def consommation_par_socle(
+    ctx: Contexte,
+) -> dict[str, tuple[dict[str, float], dict[str, float]]]:
+    """Par socle, la consommation des VM qu'il héberge : aujourd'hui, et il y a 30 jours.
+
+    ponytail: le passé se relit sur les dates de création et de suppression, avec la taille
+    actuelle des VM ; un redimensionnement ne compte pas comme croissance. Un relevé quotidien
+    par socle le jour où cela fausse une commande de matériel."""
+    jadis = utc(maintenant()) - PERIODE_CROISSANCE
+    connus = {b.id for b in await depot_backend.tous(ctx)}
+    placement: dict[str, m.Placement] = {}
+    for p in await depot_placement.tous(ctx):
+        # Même choix que `cibles.backend_de_l_espace` : la plus grosse part désigne le socle.
+        if p.espaceId not in placement or p.percent > placement[p.espaceId].percent:
+            placement[p.espaceId] = p
+    vms = (
+        await ctx.session.execute(
+            select(Ressource).where(
+                Ressource.type == "vm",
+                or_(Ressource.supprime_le.is_(None), Ressource.supprime_le > jadis),
+            )
+        )
+    ).scalars()
+    par_socle: dict[str, tuple[list[Ressource], list[Ressource]]] = {}
+    for r in vms:
+        p = placement.get(r.parent_id or "")
+        socle = p.backendId if p and p.backendId in connus else BACKEND_REEL_ID
+        actuelles, passees = par_socle.setdefault(socle, ([], []))
+        if r.supprime_le is None:
+            actuelles.append(r)
+        if utc(r.cree_le) <= jadis:
+            passees.append(r)
+    return {s: (_consommation(a), _consommation(p)) for s, (a, p) in par_socle.items()}
+
+
+async def avec_occupation(ctx: Contexte, backends: list[m.Backend]) -> list[m.Backend]:
+    """`usage` et `saturation` de chaque socle. La saturation prolonge la croissance des 30
+    derniers jours sur la ressource qui se remplit la première ; absente sans capacité connue."""
+    conso = await consommation_par_socle(ctx)
+    return [_occupation(b, *conso.get(b.id, ({}, {}))) for b in backends]
+
+
+def _occupation(b: m.Backend, actuel: dict[str, float], passe: dict[str, float]) -> m.Backend:
+    def pct(c: dict[str, float], cle: str) -> float:
+        total = getattr(b.capacite, cle)
+        return 100 * c.get(cle, 0) / total if total else 0.0
+
+    def borne(v: float) -> float:
+        return round(min(100.0, max(0.0, v)), 1)
+
+    cles = ("vcpu", "ramGo", "stockageTo")
+    v, r, s = (borne(pct(actuel, c)) for c in cles)
+
+    def projete(mois: int) -> float:
+        return borne(max(pct(actuel, c) + mois * (pct(actuel, c) - pct(passe, c)) for c in cles))
+
+    connue = any(getattr(b.capacite, c) for c in cles)
+    return b.model_copy(
+        update={
+            "usage": m.Usage(vcpuPct=v, ramPct=r, stockagePct=s),
+            "saturation": m.Saturation(j30=projete(1), j60=projete(2), j90=projete(3))
+            if connue
+            else None,
+        }
+    )
+
+
+async def membres_a_prevenir(
+    ctx: Contexte, org_id: str, roles: list[str] | None = None
+) -> list[Utilisateur]:
+    """Membres actifs de l'organisation, une fois chacun, filtrés par rôle si demandé."""
+    q = (
+        select(Utilisateur)
+        .join(Membership, Membership.utilisateur_id == Utilisateur.id)
+        .where(
+            Membership.org_id == org_id,
+            Membership.scope_type == "org",
+            Membership.statut == "actif",
+        )
+    )
+    if roles:
+        q = q.where(Membership.role.in_(roles))
+    return list((await ctx.session.execute(q)).scalars().unique().all())
+
+
+async def envoyer_courriels(
+    destinataires: list[Utilisateur], sujet: str, paragraphes: list[str], **bouton: str
+) -> set[str]:
+    """Un courriel par destinataire ; rend les identifiants de ceux dont l'envoi a abouti.
+    Rien ne part sans compte SMTP configuré, et personne n'est alors compté."""
+    if not courriel.configure():
+        return set()
+
+    async def un(u: Utilisateur) -> str | None:
+        try:
+            await courriel.envoyer(u.email, sujet, f"Bonjour {u.nom},", paragraphes, **bouton)
+        except Exception as exc:  # noqa: BLE001 — une boîte en panne n'arrête pas les autres
+            log.warning("admin.courriel_echoue", utilisateur=u.id, erreur=str(exc))
+            return None
+        return u.id
+
+    return {i for i in await asyncio.gather(*(un(u) for u in destinataires)) if i}
 
 
 def _equipe(u: Utilisateur) -> dict[str, Any] | None:
@@ -342,20 +506,6 @@ def elevation_contrat(e: dict[str, Any], membre: str | None = None) -> dict[str,
         "actionsJournalisees": e.get("actionsJournalisees"),
     }
     return {k: v for k, v in out.items() if v is not None}
-
-
-@executeur("admin.maj.lancement")
-class ExecuteurMaj(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        campagne = await depot_campagne_maj.obtenir(ctx, travail.cible_id or "")
-        await depot_campagne_maj.definir_statut(ctx, campagne.id, "terminee")
-
-
-@executeur("admin.migration.lancement")
-class ExecuteurMigration(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        campagne = await depot_campagne_migration.obtenir(ctx, travail.cible_id or "")
-        await depot_campagne_migration.definir_statut(ctx, campagne.id, "terminee")
 
 
 @executeur("admin.suspension")
