@@ -37,6 +37,8 @@ iface vmbr0 inet static
     bridge-ports none
     bridge-stp off
     bridge-fd 0
+    post-up iptables -t nat -A POSTROUTING -s 10.10.10.0/24 -o eth0 -j MASQUERADE
+    post-down iptables -t nat -D POSTROUTING -s 10.10.10.0/24 -o eth0 -j MASQUERADE
 
 # « Pont public » : plage de documentation RFC 5737, joignable depuis l'hôte seulement
 auto vmbr1
@@ -45,6 +47,8 @@ iface vmbr1 inet static
     bridge-ports none
     bridge-stp off
     bridge-fd 0
+    post-up iptables -t nat -A POSTROUTING -s 203.0.113.0/24 -o eth0 -j MASQUERADE
+    post-down iptables -t nat -D POSTROUTING -s 203.0.113.0/24 -o eth0 -j MASQUERADE
 
 source /etc/network/interfaces.d/*
 S
@@ -55,4 +59,10 @@ apt-get install -qy --no-install-recommends -o Dpkg::Options::=--force-confold \
 systemctl disable --now dnsmasq 2>/dev/null || true   # le SDN lance le sien, un par zone
 rm -f /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources
 apt-get clean
+rm -f /etc/network/interfaces.new
+
+# Sur iximiuz, une policy-rc.d empêche les paquets de lancer leurs services.
+systemctl start rrdcached pve-cluster
+systemctl start networking qmeventd pvedaemon pveproxy pvestatd pvescheduler pve-firewall \
+  pve-lxc-syscalld pve-notify-worker pve-query-machine-capabilities pve-guests
 pveversion
