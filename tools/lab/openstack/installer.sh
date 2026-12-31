@@ -68,6 +68,10 @@ elif [ "$(hostname -s)" = ctrl ]; then
   amphore=/opt/stack/amphora-x64-haproxy.qcow2
   [ -f $amphore ] || sudo -u stack curl -fsSL -o $amphore \
     https://tarballs.opendev.org/openstack/octavia/test-images/test-only-amphora-x64-haproxy-ubuntu-noble.qcow2
+  # MAGNUM=1 : Kubernetes à la place de Designate, les deux ne tiennent pas ensemble en mémoire.
+  options="enable_plugin designate https://opendev.org/openstack/designate $branche
+enable_service designate designate-central designate-api designate-worker designate-producer designate-mdns"
+  [ -z "${MAGNUM:-}" ] || options="enable_plugin magnum https://opendev.org/openstack/magnum $branche"
   cat > /opt/stack/devstack/local.conf <<EOF
 $commun
 disable_service n-cpu tempest etcd3 dstat horizon
@@ -76,8 +80,7 @@ enable_plugin neutron https://opendev.org/openstack/neutron $branche
 enable_plugin octavia https://opendev.org/openstack/octavia $branche
 enable_service octavia o-api o-cw o-hm o-hk o-da
 OCTAVIA_AMP_IMAGE_FILE=$amphore
-enable_plugin designate https://opendev.org/openstack/designate $branche
-enable_service designate designate-central designate-api designate-worker designate-producer designate-mdns
+$options
 GLANCE_LIMIT_IMAGE_SIZE_TOTAL=20000
 
 [[post-config|\$NOVA_CONF]]

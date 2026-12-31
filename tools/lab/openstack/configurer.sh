@@ -6,8 +6,9 @@ cd /root
 set +u; . /opt/stack/devstack/openrc admin admin >/dev/null; set -u
 
 ip=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
-calculs="comp1 comp2" processus=3
-[[ $(hostname -s) = solo* ]] && calculs="" processus=2
+calculs="" processus=3
+for n in comp1 comp2; do getent hosts $n >/dev/null && calculs+=" $n"; done
+[[ $(hostname -s) = solo* ]] && processus=2
 
 until [ "$(openstack compute service list --service nova-compute -f value -c State | grep -c up)" = "$(set -- $calculs; echo $(($# > 0 ? $# : 1)))" ]; do
   sleep 10
