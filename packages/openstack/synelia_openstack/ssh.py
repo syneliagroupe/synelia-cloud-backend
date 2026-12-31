@@ -93,7 +93,7 @@ class SshReel(SshSimule):
             erreur = stderr.read().decode(errors="replace")
             if code != 0:
                 raise erreurs.amont_indisponible(
-                    "hébergement (SSH)", f"`{commande}` a échoué ({code}) : {erreur[:300]}"
+                    "hébergement (SSH)", f"`{commande[:80]}` a échoué ({code}) : {erreur[:300]}"
                 )
             return sortie
         finally:

@@ -16,6 +16,7 @@ from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
 from synelia.modules.facturation.metrologie import mensuel
 from synelia.modules.modeles import service as modeles_service
+from synelia.modules.observabilite.mesures import series_ressource
 from synelia.modules.projets import entree_dev01, hote_pve
 from synelia.modules.projets import service as s
 from synelia.modules.web_hebergement.sftp_dev01 import _edge_actif
@@ -623,13 +624,11 @@ async def obtenir_journaux_service_projet(
 async def obtenir_metriques_service_projet(
     projetId: str, serviceId: str, fenetre: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
-    # Volontairement pas câblé à une source réelle, cible `vm` incluse : aucune collecte de
-    # métriques (CPU/RAM/réseau par conteneur, ou diagnostics Nova/libvirt) n'existe nulle
-    # part dans cette base — `vms.obtenir_metriques_vm` et `web_hebergement.metriques` sont
-    # eux-mêmes des séries à points vides, pas une intégration réelle à reproduire ici.
     await _projet(ctx, projetId)
-    await s.depot_service.obtenir(ctx, serviceId)
-    return m.ProjetsProjetIdServicesServiceIdMetriquesGetResponse(series=[])
+    svc = await s.depot_service.obtenir(ctx, serviceId)
+    if svc.projetId != projetId:
+        raise erreurs.introuvable("Service de projet", serviceId)
+    return {"series": await series_ressource(ctx, serviceId, fenetre, "projet_service")}
 
 
 @router_projets.get("/{projetId}/variables", response_model=m.ProjetsProjetIdVariablesGetResponse)

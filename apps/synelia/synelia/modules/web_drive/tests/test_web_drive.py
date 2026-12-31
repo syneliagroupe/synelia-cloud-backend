@@ -106,6 +106,29 @@ async def test_quota_drive(client_org):
     r = await client_org.post(f"/v1/web/drive/{did}/sieges", json={"userId": "u-x"})
     assert r.status_code == 402 and r.json()["erreur"]["code"] == "quota_depasse"
 
+    # Souscrire plus libère la place ; réduire sous l'occupé ou dépasser le palier, non.
+    r = await client_org.patch(f"/v1/web/drive/{did}", json={"sieges": 3})
+    assert r.status_code == 200 and r.json()["sieges"] == {"attribues": 2, "souscrits": 3}
+    r = await client_org.patch(f"/v1/web/drive/{did}", json={"sieges": 1})
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "sieges_attribues"
+    r = await client_org.patch(f"/v1/web/drive/{did}", json={"sieges": 11})
+    assert r.status_code == 402
+
+    # Retirer un siège le rend attribuable à nouveau, y compris à la même personne.
+    siege = next(
+        s
+        for s in (await client_org.get(f"/v1/web/drive/{did}/sieges")).json()
+        if s["userId"] == "u-0"
+    )
+    r = await client_org.delete(f"/v1/web/drive/{did}/sieges/{siege['id']}")
+    assert r.status_code == 204
+    r = await client_org.delete(f"/v1/web/drive/{did}/sieges/{siege['id']}")
+    assert r.status_code == 404
+    r = await client_org.get(f"/v1/web/drive/{did}")
+    assert r.json()["sieges"] == {"attribues": 1, "souscrits": 3}
+    r = await client_org.post(f"/v1/web/drive/{did}/sieges", json={"userId": "u-0"})
+    assert r.status_code == 201, r.text
+
 
 async def test_erreurs_drive(client_org):
     # Branches d'erreur simule-couvrables : 404 sur les endpoints détail, 409 doublon

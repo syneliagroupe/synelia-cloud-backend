@@ -64,8 +64,27 @@ class VictoriaSimule:
         """Dernière valeur instantanée d'une requête PromQL — `0.0` hors intégration réelle."""
         return 0.0
 
+    def ecrit(self) -> bool:
+        """Vrai quand un relevé déposé ici sera conservé."""
+        return False
+
+    def ecrire(self, lignes: list[str]) -> None:
+        """Dépose des mesures au format d'exposition Prometheus."""
+        return None
+
 
 class VictoriaReel(VictoriaSimule):
+    def ecrit(self) -> bool:
+        return bool(os.environ.get(ENV_METRICS_URL))
+
+    def ecrire(self, lignes: list[str]) -> None:
+        url = os.environ.get(ENV_METRICS_URL)
+        if url and lignes:
+            r = httpx.post(
+                f"{url}/api/v1/import/prometheus", content="\n".join(lignes) + "\n", timeout=10
+            )
+            r.raise_for_status()
+
     def lien_grafana(self) -> str | None:
         return os.environ.get(ENV_GRAFANA_URL)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Response, status
@@ -14,7 +15,8 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
-from synelia.modules.reseau import traefik
+from synelia.modules.observabilite.mesures import series_ressource
+from synelia.modules.reseau import service, traefik
 from synelia.modules.reseau.service import (
     ajouter_regle_amont,
     associer_ip_amont,
@@ -36,7 +38,6 @@ from synelia.modules.reseau.service import (
     reconcilier_ip,
     reconcilier_lb,
     reconcilier_reseau,
-    reserver_ip_amont,
     resoudre_cible_attachement_ip,
     sante_defaut,
     spec_traefik,
@@ -57,6 +58,7 @@ router_vpn = APIRouter(prefix="/vpn", tags=["Réseau"])
 router_interne = APIRouter(prefix="/interne", include_in_schema=False)
 
 _rbac_lecture = "org.dashboard.view"
+_NOM_PROFIL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 async def _reconcilier_liste(
@@ -198,17 +200,7 @@ async def lister_ips(
 async def reserver_ip(
     corps: m.IpPubliqueReservation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
-    amont_ip = await reserver_ip_amont(ctx, corps.espaceId)
-    ip = m.IpPublique(
-        id=nouvel_id(),
-        espaceId=corps.espaceId,
-        adresse=amont_ip["adresse"],
-        ptr=corps.ptr,
-        attachedTo=None,
-        attachedLabel=None,
-        antiDdos=corps.antiDdos,
-    )
-    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": amont_ip["id"]})
+    ip, _ = await service.reserver_ip(ctx, corps.espaceId, ptr=corps.ptr, antiDdos=corps.antiDdos)
     await journaliser(
         ctx, action="ip.reservation", cible_type="ip_publique", cible_id=ip.id, cible=ip.adresse
     )
@@ -242,6 +234,15 @@ async def liberer_ip(
 ) -> Response:  # noqa: N803
     ip = await depot_ip.obtenir(ctx, ipId)
     exiger_confirmation(ip.adresse, confirmation)
+    if await service.ip_de_plateforme(ctx, ip):
+        raise erreurs.conflit(
+            f"Cette adresse porte « {ip.attachedLabel} » : elle est rendue à sa suppression.",
+            code="ip_utilisee",
+        )
+    if ip.attachedTo:
+        # Rendue sans être détachée, l'adresse resterait configurée sur la VM et pourrait être
+        # attribuée une seconde fois.
+        await detacher_ip(ipId, ctx)
     await liberer_ip_amont(ctx, ipId)
     await journaliser(
         ctx, action="ip.liberation", cible_type="ip_publique", cible_id=ipId, cible=ip.adresse
@@ -702,7 +703,7 @@ async def obtenir_metriques_load_balancer(
     lbId: str, fenetre: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     await depot_lb.obtenir(ctx, lbId)
-    return {"series": [], "liens": None}
+    return {"series": await series_ressource(ctx, lbId, fenetre, "load_balancer")}
 
 
 @router_lb.put("/{lbId}/pool", response_model=m.LoadBalancer, response_model_exclude_none=True)
@@ -838,6 +839,12 @@ async def creer_profil_vpn(
     ctx: Contexte = Depends(exige("network.manage")),
 ) -> Any:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
+    if not _NOM_PROFIL.fullmatch(corps.nom):
+        # Le nom devient celui du certificat et d'un fichier sur la passerelle.
+        raise erreurs.validation(
+            "Nom de profil invalide.",
+            {"nom": "Lettres sans accent, chiffres, point, tiret et souligné, 64 au plus."},
+        )
     if any(p.nom == corps.nom for p in (t.profils or [])):
         raise erreurs.conflit("Ce profil existe déjà.", code="profil_existant")
     profil = m.Profil(nom=corps.nom, utilisateur=corps.utilisateur, cree=maintenant(), revoque=None)
@@ -871,17 +878,13 @@ async def telecharger_profil_vpn(
     if profil is None:
         raise erreurs.introuvable("Profil VPN", profilNom)
     if profil.revoque:
-        raise erreurs.non_porte("Ce profil a été révoqué.", code="profil_revoque")
+        raise erreurs.conflit("Ce profil a été révoqué.", code="profil_revoque")
     from synelia.modules.espaces import openvpn
 
     configuration = await openvpn.emettre_profil_openvpn(
         ctx, tunnelId, profilNom, profil.utilisateur
     )
     return m.VpnTunnelIdProfilsPostResponse(nom=profilNom, configuration=configuration, expire=None)
-
-
-def certificat_bidon(nom: str, utilisateur: str) -> str:
-    return f"-----BEGIN CERTIFICATE-----\n{nom}://{utilisateur}/{nouvel_id()}\n-----END CERTIFICATE-----"
 
 
 @router_vpn.delete("/{tunnelId}/profils/{profilNom}", status_code=status.HTTP_204_NO_CONTENT)
@@ -893,6 +896,11 @@ async def revoquer_profil_vpn(
     nouveau = [p.model_copy(update={"revoque": True}) if p.nom == profilNom else p for p in profils]
     if not any(p.nom == profilNom for p in profils):
         raise erreurs.introuvable("Profil VPN", profilNom)
+    from synelia.modules.espaces import openvpn
+
+    # La passerelle d'abord : si elle ne répond pas, le profil ne s'affiche pas révoqué. Tous
+    # les profils révoqués repartent, y compris ceux dont la passerelle n'avait rien su.
+    await openvpn.revoquer_profils_openvpn(ctx, tunnelId, [p.nom for p in nouveau if p.revoque])
     await depot_vpn.modifier(ctx, tunnelId, {"profils": [p.model_dump() for p in nouveau]})
     await journaliser(
         ctx,
@@ -911,6 +919,12 @@ async def renegocier_tunnel_vpn(
     tunnelId: str, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
+    if t.type == "ssl":
+        from synelia.modules.espaces import openvpn
+
+        # Le serveur redémarre : chaque poste renégocie, avec la liste des profils à jour.
+        revoques = [p.nom for p in (t.profils or []) if p.revoque]
+        await openvpn.revoquer_profils_openvpn(ctx, tunnelId, revoques)
     await depot_vpn.modifier(ctx, tunnelId, {"derniereNegociation": maintenant(), "statut": "up"})
     await journaliser(
         ctx, action="vpn.renegociation", cible_type="vpn_tunnel", cible_id=tunnelId, cible=t.nom
