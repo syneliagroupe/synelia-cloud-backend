@@ -67,6 +67,8 @@ x-env-backend: &env-backend
   SYNELIA_FACTURATION_AUTO: ${SYNELIA_FACTURATION_AUTO:-false}
   # Paystack (sandbox) — voir modules/facturation/paystack.py. Vide tant que non configuré :
   # l'API répond alors `clePublique: ""` plutôt que de planter au démarrage.
+  # Adresse du proxy inverse vue par l'API (voir .env.example) ; défaut d'uvicorn : 127.0.0.1.
+  FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
   PAYSTACK_PUBLIC_KEY: ${PAYSTACK_PUBLIC_KEY:-}
   PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
   # IA — bases de connaissances (module ia_agents/connaissances.py) : Docling extrait,
