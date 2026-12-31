@@ -6304,6 +6304,12 @@ class WebSitesSiteIdPatchRequest(BaseModel):
     statut: Literal["en_ligne", "maintenance"] | None = None
 
 
+class WebSitesSiteIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
+
+
 class WebSitesSiteIdMiseAJourPostRequest(BaseModel):
     coeur: bool | None = None
     extensions: bool | None = None
