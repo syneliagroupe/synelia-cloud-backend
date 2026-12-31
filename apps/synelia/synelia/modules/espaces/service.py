@@ -306,6 +306,8 @@ class ExecuteurEspaceCreate(Executeur):
                 {k: str(v) for k, v in vpn.items() if k.startswith("vpn_")},
             )
             travail.contexte = c
+            if not vpn:
+                return "Passerelle VPN éteinte sur cette plateforme"
             return f"Passerelle OpenVPN : {vpn.get('vpn_endpoint', 'simulée')}"
         return None
 

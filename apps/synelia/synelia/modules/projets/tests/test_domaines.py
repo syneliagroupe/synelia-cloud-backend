@@ -1,6 +1,8 @@
 """Domaines applicatifs : vérification DNS, route jusqu'au conteneur, certificat constaté, et un
 nom qui n'a qu'un détenteur sur l'entrée partagée. L'entrée et l'hôte sont des faux."""
 
+import json
+import shlex
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -225,3 +227,46 @@ async def test_les_secrets_du_projet_ne_se_relisent_pas(client_org):
         reponses.append(await c.get(url))
     for r in reponses:
         assert r.status_code == 200 and "LANGUE" in r.text and "tres-secret" not in r.text
+
+
+async def test_redirections(client_org, entree):
+    """Posées dans la route de l'hôte ; ce qui bouclerait, ou viserait un autre nom, est refusé."""
+    c, hote = client_org, "ancien.exemple.ci"
+    sid = await _service(c)
+    entree.dns[hote] = "203.0.113.5"
+    base = {"hote": hote, "serviceId": sid}
+    for de, vers in (
+        ("/a", "/a/"),
+        ("/a", f"https://{hote}/a"),
+        ("autre.ci", "/b"),
+        ("/a`) || Host(`x", "/b"),
+        ("/a", "javascript:x"),
+        ("/a", "https://b.ci/$1"),
+    ):
+        r = await c.post(
+            "/v1/domaines-applicatifs", json={**base, "redirections": [{"de": de, "vers": vers}]}
+        )
+        assert r.status_code == 422, (de, vers, r.text)
+    voulues = [{"de": "/a", "vers": "/b"}, {"de": "/", "vers": "https://c.ci/x?y=1", "code": 302}]
+    r = await c.post("/v1/domaines-applicatifs", json={**base, "redirections": voulues})
+    assert r.status_code == 201, r.text
+    d = r.json()
+    assert [x["code"] for x in d["redirections"]] == [301, 302]
+    route = json.loads(shlex.split(entree.scripts[-1])[2])["http"]
+    ident = f"domaine-{d['id']}"
+    assert (
+        route["routers"][f"{ident}-r0"]["rule"] == f"Host(`{hote}`) && (Path(`/a/`) || Path(`/a`))"
+    )
+    vers = route["middlewares"][f"{ident}-r0"]["redirectRegex"]
+    assert (vers["replacement"], vers["permanent"]) == (f"https://{hote}/b", True)
+
+    r = await c.patch(f"/v1/domaines-applicatifs/{d['id']}", json={**base, "redirections": []})
+    assert r.status_code == 200 and r.json()["redirections"] == []
+    assert "redirectRegex" not in entree.scripts[-1]
+
+
+async def test_redirections_refusees_sur_kubernetes(client_org):
+    sid = await _service(client_org, "k8s")
+    corps = {"hote": "k.exemple.ci", "serviceId": sid, "redirections": [{"de": "/a", "vers": "/b"}]}
+    r = await client_org.post("/v1/domaines-applicatifs", json=corps)
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"

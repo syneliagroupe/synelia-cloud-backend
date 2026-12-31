@@ -252,6 +252,7 @@ async def _principal_depuis_cle(session: AsyncSession, cle: str, ip: str | None)
             "Cette clé d'API n'est pas autorisée depuis cette adresse IP.",
             code="ip_non_autorisee",
         )
+    await _verifier_organisation_active(session, ligne.org_id, admin_plateforme=False)
     ligne.derniere_utilisation_le = maintenant()
     ligne.utilisations = (ligne.utilisations or 0) + 1
     if ligne.org_id is None:

@@ -22,7 +22,6 @@ from synelia_kernel.chiffrement import dechiffrer
 from synelia_kernel.dates import maintenant
 from synelia_kernel.journal import journal
 from synelia_openstack import fournisseur
-from synelia_openstack.compute import GABARITS
 from synelia_openstack.victoria import VictoriaReel, VictoriaSimule
 
 from synelia.cibles import pilote_espace_si
@@ -100,12 +99,11 @@ async def mesurable(
         spec = SpecMesure("vm", _secret(r, "serveur_id"), d["vcpu"], d["statut"] == "running")
         capacites = {"ram": d["ramGo"], "disque": d["diskGo"]}
     elif r.type == "base_managee":
-        from synelia.modules.bases.service import _GABARIT_SIMULE_PAR_PALIER
+        from synelia.modules.bases.service import PALIERS
 
-        nom = _GABARIT_SIMULE_PAR_PALIER.get(d["palier"], "g1.medium")
-        g = next(g for g in GABARITS if g["id"] == nom)
-        spec = SpecMesure("vm", _secret(r, "serveur_id"), g["vcpu"])
-        capacites = {"ram": g["ramGo"], "disque": d["tailleGo"]}
+        vcpu, ram = PALIERS.get(d["palier"], PALIERS["m1"])
+        spec = SpecMesure("vm", _secret(r, "serveur_id"), vcpu)
+        capacites = {"ram": ram, "disque": d["tailleGo"]}
     elif r.type == "load_balancer":
         spec = SpecMesure("lb", _secret(r, "octavia_lb_id", "lb_vm_id"))
         capacites = {}
@@ -208,27 +206,30 @@ async def octets_sortants(cibles: list[Mesurable]) -> dict[str, int]:
 
 
 async def historique(c: Mesurable, fenetre: str) -> dict[str, Points]:
-    if c.pilote is not None and (h := await c.pilote.historique(c.spec, fenetre)):
+    h = await c.pilote.historique(c.spec, fenetre) if c.pilote is not None else {}
+    # Proxmox garde l'historique de la VM, pas celui des requêtes que Traefik y sert.
+    manque = c.portee - set(h)
+    if h and not manque:
         return h
     if victoria().ecrit():
         requetes = c.promql or {
             k: f'avg_over_time({_SERIE_VICTORIA}{{ressource="{c.id}",metrique="{k}"}}'
             f"[{FENETRES[fenetre][1]}s])"
-            for k in c.portee
+            for k in manque
         }
         series = await asyncio.gather(
             *(asyncio.to_thread(victoria().serie, q, fenetre) for q in requetes.values())
         )
-        h = {
+        h |= {
             k: [(p["ts"].timestamp(), p["valeur"]) for p in s]
             for k, s in zip(requetes, series, strict=True)
             if s
         }
-        if h:
+        if not (c.portee | set(c.promql)) - set(h):
             return h
     # Aucun historique : le point du moment vaut mieux qu'une courbe inventée.
     t = maintenant().timestamp()
-    return {k: [(t, v)] for k, v in (await releve(c)).items()}
+    return {k: [(t, v)] for k, v in (await releve(c)).items()} | h
 
 
 async def series(c: Mesurable, fenetre: str | None) -> list[m.Serie]:
@@ -258,6 +259,12 @@ async def series_ressource(
     if not trouvees or (type_ and trouvees[0].type != type_):
         raise erreurs.introuvable("Ressource", ressource_id)
     return await series(await mesurable(ctx, trouvees[0]), fenetre)
+
+
+async def releve_ressource(ctx: Contexte, ressource_id: str) -> dict[str, float]:
+    """Les valeurs du moment, `{}` si le socle ne répond pas : une fiche s'affiche sans elles."""
+    c = await mesurable(ctx, (await lignes(ctx, Ressource.id == ressource_id))[0])
+    return (await relever_tous([c]))[c.id]
 
 
 async def conserver(org_id: str, releves: dict[str, dict[str, float]]) -> None:

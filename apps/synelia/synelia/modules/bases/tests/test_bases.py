@@ -503,13 +503,19 @@ async def test_openstack_attend_le_battement_de_la_console(client_org, monkeypat
             self.redim.append((serveur_id, gabarit_id))
 
         def gabarits(self):
-            return [{"id": n, "nom": n} for n in ("k8s.worker", "k8s.master")]
+            # Deux disques pour s2, pas de machine m2.
+            tailles = [(2, 4, 80), (2, 4, 20), (1, 2, 20), (2, 8, 40), (4, 8, 40), (8, 32, 10)]
+            return [
+                {"id": f"{v}-{r}-{d}", "nom": "x", "vcpu": v, "ramGo": r, "diskGo": d}
+                for v, r, d in tailles
+            ]
 
     nova = Nova()
     monkeypatch.setattr(service, "amont", lambda: nova)
     monkeypatch.setattr(service, "_PAUSE_S", 0)
     corps, base = await _creer(client_org, moteur="postgresql", version="16")
     assert base["statut"] == "running" and nova.vues == 2
+    assert nova.demandes[0]["gabarit_id"] == "2-4-20"
     assert "CONSOLE=1" in _script_cloud_init(nova.demandes[0]["cloud_init"])
 
     r = await client_org.post(
@@ -521,9 +527,19 @@ async def test_openstack_attend_le_battement_de_la_console(client_org, monkeypat
 
     url = f"/v1/bases/{base['id']}"
     assert (await client_org.patch(url, json={**corps, "version": "17"})).status_code == 422
-    assert (await client_org.patch(url, json={**corps, "palier": "s1"})).status_code == 422
+    # Ce que le socle n'a pas se refuse dès la demande, à la création comme au changement.
+    for refus, dit in (
+        ({"palier": "m2"}, "4 vCPU et 16 Go"),
+        ({"palier": "l1"}, "10 Go de disque"),
+    ):
+        r = await client_org.patch(url, json={**corps, **refus})
+        assert r.status_code == 422 and dit in r.text, r.text
+        r = await client_org.post("/v1/bases", json={**corps, "nom": "refusee", **refus})
+        assert r.status_code == 422 and dit in r.text, r.text
+    assert "refusee" not in (await client_org.get("/v1/bases")).text
+    assert len(nova.demandes) == 2 and nova.redim == []
     r = await client_org.patch(url, json={**corps, "palier": "m1"})
-    assert r.status_code == 200 and nova.redim == [("srv-1", "k8s.master")], r.text
+    assert r.status_code == 200 and nova.redim == [("srv-1", "2-8-40")], r.text
     assert (await _base(client_org, "pve-db"))["palier"] == "m1"
 
 

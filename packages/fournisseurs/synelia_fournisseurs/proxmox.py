@@ -943,9 +943,9 @@ _KUBECTL = "k3s kubectl"
 
 # Copie de la base du serveur avant une montée de version : etcd en HA, sinon SQLite (dont
 # l'API de sauvegarde rend une copie cohérente sans arrêter k3s). Rejouée, elle ne remplace pas
-# une copie déjà prise.
+# une copie déjà prise. k3s crée `db/etcd` même en SQLite : seul `member` prouve etcd.
 _COPIE = r"""set -e
-if [ -d /var/lib/rancher/k3s/server/db/etcd ]; then
+if [ -d /var/lib/rancher/k3s/server/db/etcd/member ]; then
   k3s etcd-snapshot save --name avant-{version} >/dev/null; exit 0
 fi
 umask 077; f=/var/lib/rancher/k3s-avant-{version}.db
@@ -1312,7 +1312,7 @@ class VpnProxmox(_Pve):
                 type="in",
                 action="ACCEPT",
                 proto="udp",
-                dport="1194",
+                dport="500,1194,4500",  # IPsec (toujours en UDP) et OpenVPN
                 enable=1,
                 comment="synelia:vpn",
             )
@@ -1344,6 +1344,11 @@ def _point_entree(protocole: str, port: int) -> str:
     return f"{'udp' if protocole == 'udp' else 'tcp'}-{port}"
 
 
+# Les métriques de Traefik, lues sur place par l'agent QEMU : jamais ouvertes au réseau.
+POINT_MESURES = "synelia-mesures"
+_SEAUX = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+
+
 def _traefik_statique(spec: Any) -> str:
     """Configuration statique : points d'entrée et fournisseur HTTP. Tout le reste (routeurs,
     services, membres, santé) vient du portail à chaque lecture."""
@@ -1353,8 +1358,12 @@ def _traefik_statique(spec: Any) -> str:
         _point_entree(proto, port): {"address": f":{port}" + ("/udp" if proto == "udp" else "")}
         for proto, port in spec.ecouteurs
     }
+    pris = {port for _, port in spec.ecouteurs}
+    libre = next(p for p in range(8082, 8200) if p not in pris)
+    points[POINT_MESURES] = {"address": f"127.0.0.1:{libre}"}
     conf: dict[str, Any] = {
         "entryPoints": points,
+        "metrics": {"prometheus": {"entryPoint": POINT_MESURES, "buckets": _SEAUX}},
         "providers": {
             "http": {
                 "endpoint": spec.url_config,
