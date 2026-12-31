@@ -343,6 +343,80 @@ def projet_partage() -> None:
     projet("vm_partagee")
 
 
+def cron_projet() -> None:
+    """Une tâche chaque minute sur le projet dédié : lancée par l'hôte, puis à la main."""
+    s = f"/projets/{etat['projet_vm'][0]}/services"
+    if "horloge" not in {x["nom"] for x in liste(s)}:
+        corps = {"nom": "horloge", "type": "cron", "environnement": "production"}
+        corps |= {"source": {"type": "image", "ref": "alpine:3.23"}}  # type: ignore[dict-item]
+        corps |= {"cron": {"expression": "* * * * *", "commande": "echo top; exit 0"}}  # type: ignore[dict-item]
+        api("POST", s, json=corps)
+    sid = next(x["id"] for x in liste(s) if x["nom"] == "horloge")
+    fin = time.time() + 130
+    while not (d := api("GET", f"{s}/{sid}")["cron"]).get("derniereExecution"):
+        assert time.time() < fin, d
+        time.sleep(5)
+    print("  par l'horaire :", d, flush=True)
+    api("POST", f"{s}/{sid}/execution")
+    assert api("GET", f"{s}/{sid}")["cron"]["statut"] == "ok"
+    api("DELETE", f"{s}/{sid}", params={"confirmation": "horloge"})
+
+
+def tache() -> None:
+    """Une tâche de l'hébergement, dans le conteneur du site."""
+    corps = {"libelle": "essai", "expression": "* * * * *", "commande": "php -r 'exit(0);'"}
+    url = heb() + "/taches"
+    tid = api("POST", url, json=corps)["id"]
+    fin = time.time() + 130
+    while not (d := next(x for x in liste(url) if x["id"] == tid)).get("derniereExecution"):
+        assert time.time() < fin, d
+        time.sleep(5)
+    assert d["statut"] == "ok", d
+    api("PATCH", f"{url}/{tid}", json={**corps, "commande": "php -r 'exit(3);'"})
+    api("POST", f"{url}/{tid}/execution")
+    d = next(x for x in liste(url) if x["id"] == tid)
+    assert d["statut"] == "echec", d
+    api("DELETE", f"{url}/{tid}")
+
+
+def modele() -> None:
+    """Un modèle avec sa base, dans un projet à lui : servi, connecté, gardé au redémarrage."""
+    from synelia.modules.projets.service import domaine_service_vm
+
+    esp = liste("/espaces")[0]["id"]
+    p = api("POST", "/projets", json={"nom": "lab-modele", "espaceId": esp, "cible": "vm"})
+    s = f"/projets/{p['id']}/services"
+    corps = {"nom": "n8n", "type": "application", "environnement": "production"}
+    api("POST", s, json={**corps, "modeleSlug": "n8n"})
+    assert {x["statut"] for x in liste(s)} == {"running"}, liste(s)
+    sv = next(x for x in liste(s) if x["nom"] == "n8n")
+    ident = api("GET", f"{s}/{sv['id']}/identifiants")
+    hote = domaine_service_vm(sv["id"])
+
+    def connecter() -> None:
+        r = httpx.post(
+            f"http://{etat['vip']}/rest/login",
+            headers={"Host": hote},
+            json={
+                "emailOrLdapLoginId": ident["utilisateur"],
+                "password": ident["motDePasse"],
+            },
+            timeout=30,
+        )
+        assert r.status_code == 200, r.text[:300]
+        print("  compte annoncé : connecté", flush=True)
+
+    visite(hote, "n8n")
+    connecter()
+    api("POST", f"{s}/{sv['id']}/arret")
+    api("POST", f"{s}/{sv['id']}/demarrage")
+    visite(hote, "n8n")
+    connecter()
+    for x in sorted(liste(s), key=lambda x: x["type"] == "base"):
+        api("DELETE", f"{s}/{x['id']}", params={"confirmation": x["nom"]})
+    api("DELETE", f"/projets/{p['id']}", params={"confirmation": "lab-modele"})
+
+
 def _supprimer_projet(cible: str) -> None:
     pid, nom, hote = etat[f"projet_{cible}"]
     for s in liste(f"/projets/{pid}/services"):

@@ -178,6 +178,52 @@ async def test_taches(client_org):
     assert r.status_code == 204
 
 
+async def test_tache_posee_sur_le_serveur(client_org, monkeypatch):
+    """L'horaire va au `cron` du serveur, la commande dans un fichier (jamais dans la ligne que
+    root lit), et la liste rend la dernière exécution notée là-bas."""
+    from synelia.modules.web_hebergement import service
+
+    hid = (await _creer_hebergement(client_org))["id"]
+    ecrits, commandes = {}, []
+
+    class Vps:
+        reel = True
+
+        async def ecrire(self, fichiers):
+            ecrits.update(fichiers)
+
+        async def executer(self, commande):
+            commandes.append(commande)
+            return f"{tid}.etat 1798700000 1798700042 3\n" if ".etat" in commande else ""
+
+    async def acces(_ctx, _hid):
+        return Vps()
+
+    monkeypatch.setattr(service, "acces_vps", acces)
+    url, tid = f"{DES}/web/hebergements/{hid}/taches", "x"
+    corps = {"libelle": "Purge", "expression": "*/5 * * * *", "commande": "php a.php; id"}
+    for refus in ({"expression": "* * * * * root id"}, {"siteId": "../../etc"}):
+        r = await client_org.post(url, json={**corps, **refus})
+        assert r.status_code in {404, 422}, r.text
+    assert not ecrits and not commandes
+
+    r = await client_org.post(url, json=corps)
+    assert r.status_code == 201, r.text
+    tid = r.json()["id"]
+    racine = f"/srv/synelia/taches/{tid}"
+    assert ecrits[f"{racine}.commande"] == corps["commande"]
+    assert "php a.php" not in ecrits[f"{racine}.sh"] and "php a.php" not in commandes[-1]
+    assert f"*/5 * * * * root sh {racine}.sh" in commandes[-1]
+
+    t = (await client_org.get(url)).json()[0]
+    assert (t["statut"], t["dureeS"]) == ("echec", 42)
+
+    r = await client_org.patch(f"{url}/{tid}", json={**corps, "actif": False})
+    assert r.status_code == 200 and commandes[-1] == f"rm -f /etc/cron.d/synelia-{tid}"
+    assert (await client_org.delete(f"{url}/{tid}")).status_code == 204
+    assert commandes[-1].startswith("rm -f /etc/cron.d/")
+
+
 async def test_attachement_domaine(client_org):
     hid = (await _creer_hebergement(client_org))["id"]
     domaine_attache = await allouer_domaine_demo(client_org)

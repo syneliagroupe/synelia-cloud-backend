@@ -2896,25 +2896,12 @@ class ExecuteurBaseImport(Executeur):
 @executeur("tache.execution")
 class ExecuteurTacheExecution(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        from synelia.modules.web_hebergement import taches
+
+        # La commande qui échoue n'est pas une panne : la tâche passe en « échec », le travail
+        # aboutit. Un serveur injoignable, lui, fait échouer le travail.
         t = await depot_taches.obtenir(ctx, travail.cible_id or "")
-        debut = maintenant()
-        statut = "ok"
-        try:
-            # Avant ce correctif : `t.commande` n'était jamais exécutée, la tâche se
-            # marquait `ok` sans que rien ne tourne réellement sur le VPS — faux succès
-            # silencieux. `executer_commande_vps` garde la même discipline que partout
-            # ailleurs (no-op simulé, 424 franc en réel si le VPS n'est pas joignable).
-            await executer_commande_vps(ctx, t.hebergementId, t.commande)
-        except Exception:  # noqa: BLE001 — une tâche cron qui échoue n'est pas une panne API
-            statut = "echec"
-        duree_s = max(1, int((maintenant() - debut).total_seconds()))
-        await depot_taches.remplacer(
-            ctx,
-            t.id,
-            t.model_copy(
-                update={"derniereExecution": maintenant(), "statut": statut, "dureeS": duree_s}
-            ),
-        )
+        await depot_taches.remplacer(ctx, t.id, await taches.executer(ctx, t))
 
 
 async def depot_enfants(ctx: Contexte, hebergement_id: str) -> None:
