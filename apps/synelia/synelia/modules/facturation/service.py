@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -9,6 +10,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
+from synelia_kernel import erreurs, pdf
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
@@ -139,6 +141,61 @@ async def revenu_mensuel(ctx: Contexte, org_id: str) -> tuple[int, int]:
         offre.prix if offre else 0
     )
     return ca, int(sum(p["vcpu"] for p in lignes))
+
+
+_STATUTS_PDF = {
+    "brouillon": "Brouillon, sans valeur de facture",
+    "emise": "À régler",
+    "impayee": "Impayée",
+    "payee": "Réglée",
+    "annulee": "Annulée",
+}
+
+
+def _montant(n: int, devise: str) -> str:
+    return f"{n:,} {'FCFA' if devise == 'XOF' else devise}".replace(",", " ")
+
+
+async def pdf_facture(ctx: Contexte, facture_id: str) -> tuple[str, bytes]:
+    """`(numéro, PDF)`. Le client est décrit tel qu'il est enregistré aujourd'hui."""
+    r = await Depot("facture", m.Facture).ligne(ctx, facture_id)
+    if r is None:
+        raise erreurs.introuvable("Facture", facture_id)
+    f = m.Facture.model_validate(r.donnees)
+    org = await ctx.session.get(Organisation, f.orgId)
+    # ponytail: ni adresse, ni RCCM, ni compte contribuable de l'émetteur : ils ne sont nulle part
+    # dans la plateforme. Les ajouter ici quand ils y seront.
+    lignes = [
+        "Émetteur : Synelia Cloud",
+        f"Client   : {org.nom} ({org.pays})" if org else "Client   : inconnu",
+        *([f"N° de TVA du client : {org.tva}"] if org and org.tva else []),
+        "",
+        f"Période facturée : {f.periode}",
+        f"Date d'émission  : {r.cree_le:%d/%m/%Y}",
+        *([f"Échéance         : {f.echeance:%d/%m/%Y}"] if f.echeance else []),
+        f"Statut           : {_STATUTS_PDF[f.statut]}",
+        *([f"Moyen de paiement : {f.moyen.replace('_', ' ')}"] if f.moyen else []),
+        "",
+        f"{'Désignation':<46}{'Qté':>6}{'P.U. HT':>20}{'Total HT':>20}",
+        "-" * 92,
+    ]
+    for x in f.lignes:
+        debut, *suite = textwrap.wrap(x.libelle, 45) or [""]
+        pu, total = _montant(x.pu, f.devise), _montant(x.total, f.devise)
+        lignes += [f"{debut:<46}{x.quantite:>6g}{pu:>20}{total:>20}", *suite]
+    taxe = f.total - f.sousTotal
+    lignes += [
+        "-" * 92,
+        *(
+            f"{libelle:>72}{_montant(v, f.devise):>20}"
+            for libelle, v in (
+                ("Total HT", f.sousTotal),
+                (f"TVA {f.tvaPct:g} %", taxe),
+                ("Total TTC", f.total),
+            )
+        ),
+    ]
+    return f.numero, pdf.document(f"Facture {f.numero}", lignes)
 
 
 BUCKET_EXPORTS = "synelia-exports-facturation"

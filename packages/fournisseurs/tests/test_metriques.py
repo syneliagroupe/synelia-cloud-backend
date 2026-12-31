@@ -90,3 +90,29 @@ def test_simulateur_plausible_et_stable(genre) -> None:
         assert len({v for _, v in h["reseau_entrant"]}) > 1
     assert p._valeur(spec, "cpu", 1e9) == MetriquesSimulees()._valeur(spec, "cpu", 1e9)
     assert p.releve(SpecMesure(genre, "a", actif=False)) == {}
+
+
+def test_octets_sortants(monkeypatch) -> None:
+    """Un compteur cumulé, ou rien : jamais le zéro d'une VM éteinte."""
+    spec, eteinte = SpecMesure("vm", "pve/104"), SpecMesure("vm", "pve/104", actif=False)
+    etat = {"status": "running", "netin": 5, "netout": 42}
+
+    def pve(req: httpx.Request) -> httpx.Response:
+        assert req.url.path.endswith("/nodes/pve/qemu/104/status/current")
+        return httpx.Response(200, json={"data": etat})
+
+    p = _proxmox(pve)
+    assert p.octets_sortants(spec) == 42 and p.octets_sortants(eteinte) is None
+    etat |= {"status": "stopped", "netout": 0}
+    assert p.octets_sortants(spec) is None
+
+    diag = {"tapa_tx": 10, "tapb_tx": 5, "tapa_rx": 99, "tapa_tx_drop": 7}
+    monkeypatch.setattr(ComputeOpenStack, "__init__", lambda self: None)
+    monkeypatch.setattr(ComputeOpenStack, "diagnostics", lambda self, _id: diag)
+    assert MetriquesOpenStack().octets_sortants(spec) == 15
+    monkeypatch.setattr(ComputeOpenStack, "diagnostics", lambda self, _id: None)
+    assert MetriquesOpenStack().octets_sortants(spec) is None
+
+    s = MetriquesSimulees()
+    premier = s.octets_sortants(spec)
+    assert premier <= s.octets_sortants(spec) and s.octets_sortants(eteinte) is None
