@@ -12,6 +12,7 @@ base=$(mktemp -d)
 export SYNELIA_ENV=test SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0 SYNELIA_TEMPORAL_ADRESSE=
 export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
 [ "${1:-}" = api ] && exec uv run synelia api --hote 0.0.0.0 --port 4000
-[ "${1:-}" = k8s ] && exec uv run python -u tools/lab/proxmox/k8s.py "${@:2}"
+# En fond, comme en production : l'essai vérifie le refus d'une opération pendant une autre.
+[ "${1:-}" = k8s ] && SYNELIA_TRAVAUX_EN_LIGNE=0 exec uv run python -u tools/lab/proxmox/k8s.py "${@:2}"
 [ "${1:-}" = bases ] && exec uv run python -u tools/lab/proxmox/bases.py "${@:2}"
 exec uv run python -u tools/lab/proxmox/portail.py
