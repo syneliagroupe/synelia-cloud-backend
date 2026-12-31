@@ -25,7 +25,7 @@ else
   (cd "zfs-$ZFS" && ./configure -q --with-config=kernel --with-linux="$M/build" \
     --with-linux-obj="$M/build" && make -s -j"$(nproc)")
   mkdir -p "$M/extra"
-  find "$T" -name '*.ko' -exec cp {} "$M/extra/" \;
+  cp vrf.ko softdog.ko "zfs-$ZFS"/module/{spl,zfs}.ko "$M/extra/"
   strip --strip-debug "$M"/extra/*.ko
   tar czf /root/modules.tgz -C / "${M#/}/extra"
   cd / && rm -rf "$T"
