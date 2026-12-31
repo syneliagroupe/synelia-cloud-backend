@@ -139,7 +139,7 @@ async def lister_datacenters(ctx: CtxPublic) -> Any:
 async def capacite_par_site(ctx: CtxPublic) -> Any:
     """Capacité installée et charge moyenne par site, agrégées depuis les socles du back-office."""
     par_site: dict[str, list[Any]] = {}
-    for b in await amacer_backends(ctx):
+    for b in await amacer_backends(ctx, tolerer_panne=True):
         par_site.setdefault(b.site, []).append(b)
     return [
         {
@@ -322,7 +322,7 @@ async def obtenir_sla_public(ctx: CtxPublic) -> Any:
 
 @router.get("/souverainete", response_model=m.Souverainete, response_model_exclude_none=True)
 async def obtenir_souverainete(ctx: CtxPublic) -> Any:
-    return souverainete(SITES_PHYSIQUES, await amacer_backends(ctx))
+    return souverainete(SITES_PHYSIQUES, await amacer_backends(ctx, tolerer_panne=True))
 
 
 @router.get("/statut", response_model=m.PublicStatutGetResponse, response_model_exclude_none=True)

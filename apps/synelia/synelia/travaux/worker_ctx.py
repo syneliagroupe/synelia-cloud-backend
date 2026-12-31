@@ -7,7 +7,6 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from synelia_db.modeles import Travail
-from synelia_db.session import fabrique
 from synelia_kernel.config import reglages
 
 from synelia.deps.contexte import Contexte, Principal
@@ -57,18 +56,5 @@ def contexte_travail(session: AsyncSession, travail: Travail) -> Contexte:
     )
 
 
-async def executer_depuis_worker(travail_id: str, depuis: int | None) -> str:
-    async with fabrique()() as session:
-        travail = await session.get(Travail, travail_id)
-        if travail is None:
-            return "introuvable"
-        ctx = contexte_travail(session, travail)
-        if depuis is None:
-            taches = travail.taches or []
-            depuis = next((i for i, t in enumerate(taches) if t["statut"] == "failed"), 0)
-            for t in taches[depuis:]:
-                t["statut"] = "pending"
-            travail.taches = list(taches)
-        await moteur._executer(ctx, travail, depuis=depuis)
-        await session.commit()
-        return travail.statut
+async def executer_depuis_worker(travail_id: str) -> str:
+    return await moteur.executer_hors_requete(travail_id, contexte_travail)
