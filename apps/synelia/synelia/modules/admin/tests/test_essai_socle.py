@@ -183,7 +183,7 @@ async def test_essai_interrompu_le_worker_nettoie(client_org, monkeypatch):
         raise RuntimeError("socle injoignable")
 
     with monkeypatch.context() as mp:
-        mp.setattr(VmSimulee, "supprimer_marquees", panne)
+        mp.setattr(_vm_simulee(), "supprimer_marquees", panne)
         assert await local.purger_interrompus() == 1
     essai = (await c.get(f"/v1/admin/backends/{b}/essais")).json()[0]
     assert essai["statut"] == "interrompu" and essai["resteANettoyer"]
@@ -203,7 +203,7 @@ async def test_nettoyage_refuse_est_un_echec_que_l_essai_suivant_solde(client_or
         raise RuntimeError("socle injoignable")
 
     with monkeypatch.context() as mp:
-        mp.setattr(VmSimulee, "supprimer_marquees", panne)
+        mp.setattr(_vm_simulee(), "supprimer_marquees", panne)
         essai = await _essayer(c, b)
     assert essai["statut"] == "echoue" and essai["resteANettoyer"]
     assert essai["etapes"][-1]["statut"] == "echoue"
