@@ -37,9 +37,11 @@ async def archives() -> list[str]:
 
 
 async def exercer(c: Any, plan: dict) -> dict:
-    avant = await sh("qm list | awk '{print $1, $2, $3}'")
+    avant = await sh("qm list 2>/dev/null | awk '{print $1, $2, $3}'")
     await travail(c, await c.post(f"/pra/{plan['id']}/bascule", json={"type": "test"}))
-    assert await sh("qm list | awk '{print $1, $2, $3}'") == avant, "une machine d'essai reste"
+    assert await sh("qm list 2>/dev/null | awk '{print $1, $2, $3}'") == avant, (
+        "une machine d'essai reste"
+    )
     lu = (await c.get(f"/pra/{plan['id']}")).json()
     dire("exercice :", lu["statut"], lu["exercices"][0])
     return lu
@@ -92,7 +94,9 @@ async def essai(app: Any) -> None:
     await travail(c, await c.post("/sauvegarde/restaurations", json=corps_r))
     for _ in range(60):
         if (
-            await sh("qm list | awk '$2 ~ /^web-01/ {print $1}' | xargs -I_ qm agent _ ping")
+            await sh(
+                "qm list 2>/dev/null | awk '$2 ~ /^web-01/ {print $1}' | xargs -I_ qm agent _ ping 2>&1"
+            )
         ) == "":
             break
         await asyncio.sleep(3)
@@ -115,7 +119,7 @@ async def essai(app: Any) -> None:
     dire("archives à la fin :", await archives())
     await travail(c, await c.delete(f"/vms/{vm['id']}", params={"confirmation": "web-01"}))
     await fermer_espace(c, esp)
-    dire("terminé :", await sh("qm list"))
+    dire("terminé :", await sh("qm list 2>/dev/null"))
 
 
 if __name__ == "__main__":
