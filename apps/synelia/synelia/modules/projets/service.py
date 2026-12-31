@@ -1313,6 +1313,43 @@ def valider_chemin(chemin: str | None) -> None:
         raise erreurs.validation("Chemin invalide : il commence par « / ».", {"chemin": chemin})
 
 
+def redirections(
+    projet: m.Projet, hote: str, demandees: list[m.Redirection1] | None
+) -> list[m.Redirection] | None:
+    """D'un chemin de ce domaine vers un autre chemin ou une adresse complète. Un autre nom
+    d'hôte n'arrive ici que s'il est lui-même déclaré comme domaine."""
+    if not demandees:
+        return demandees if demandees is None else []
+    if projet.cible not in CIBLES_DOCKER:
+        raise erreurs.non_porte(
+            "Les redirections n'existent pas encore pour un projet sur Kubernetes : "
+            "faites-les dans l'application.",
+            "redirections",
+        )
+    lues = [m.Redirection(de=r.de or "", vers=r.vers or "", code=r.code or 301) for r in demandees]
+    for r in lues:
+        externe = re.fullmatch(r"https?://[A-Za-z0-9.-]+(:\d+)?(/[^\s\"'`$<>\\]*)?", r.vers)
+        if not r.de.startswith("/") or not (r.vers.startswith("/") or externe):
+            raise erreurs.validation(
+                "Une redirection part d'un chemin de ce domaine (« /ancien ») vers un chemin ou "
+                "une adresse complète.",
+                {"redirections": f"{r.de} → {r.vers}"},
+            )
+        valider_chemin(r.de)
+        if not externe:
+            valider_chemin(r.vers)
+        cible = r.vers.split("://", 1)[-1] if externe else hote + r.vers
+        if cible.rstrip("/").lower() == (hote + r.de).rstrip("/").lower():
+            raise erreurs.validation(
+                "Cette redirection tournerait en rond.", {"redirections": r.de}
+            )
+    if len({r.de.rstrip("/") for r in lues}) < len(lues):
+        raise erreurs.validation(
+            "Un même chemin est redirigé deux fois.", {"redirections": "doublon"}
+        )
+    return lues
+
+
 def _route_domaine(d: m.DomaineApplicatif) -> str:
     return f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/domaine-{d.id}.yml"
 
@@ -1335,6 +1372,22 @@ async def _brancher_domaine_docker(
         routeur["middlewares"] = [ident]
         en_tete = {"customRequestHeaders": {"X-Forwarded-Proto": "https"}}
         route["middlewares"] = {ident: {"headers": en_tete}}
+    for i, r in enumerate(d.redirections or []):
+        if not r.de.startswith("/"):
+            continue  # fiche d'avant la vérification
+        de = r.de.rstrip("/")
+        vers = r.vers if "://" in r.vers else f"http{'s' if d.https else ''}://{d.hote}{r.vers}"
+        # Un routeur à part : le chemin quitté peut être hors de celui que sert le domaine.
+        route["routers"][f"{ident}-r{i}"] = {
+            "rule": f"Host(`{d.hote}`) && (Path(`{de}/`)" + (f" || Path(`{de}`))" if de else ")"),
+            "entryPoints": ["web"],
+            "service": ident,
+            "priority": 10000,
+            "middlewares": [f"{ident}-r{i}"],
+        }
+        route.setdefault("middlewares", {})[f"{ident}-r{i}"] = {
+            "redirectRegex": {"regex": ".*", "replacement": vers, "permanent": r.code == 301}
+        }
     # Traefik lit le YAML, dont le JSON est un sous-ensemble : rien à citer à la main.
     contenu = shlex.quote(json.dumps({"http": route}))
     await executer_sur_hote(ctx, projet, f"printf %s {contenu} > {_route_domaine(d)}")

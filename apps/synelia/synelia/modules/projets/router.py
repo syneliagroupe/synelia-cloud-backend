@@ -912,7 +912,7 @@ async def creer_domaine_applicatif(
         verification=m.Verification(
             etat="attente", enregistrement=_enregistrement(hote, entree.adresse)
         ),
-        redirections=corps.redirections,
+        redirections=s.redirections(projet, hote, corps.redirections),
     )
     await s.depot_domaine.creer(ctx, domaine, parent_id=corps.serviceId)
     await s.depot_domaine.definir_statut(ctx, domaine.id, "en_verification")
@@ -964,7 +964,10 @@ async def modifier_domaine_applicatif(
                 etat="attente", enregistrement=_enregistrement(hote, entree.adresse)
             ).model_dump(mode="json"),
         }
-    for champ in ("chemin", "portConteneur", "https", "redirections"):
+    if corps.redirections is not None:
+        demandees = s.redirections(projet, changements.get("hote", d.hote), corps.redirections)
+        changements["redirections"] = [r.model_dump() for r in demandees or []]
+    for champ in ("chemin", "portConteneur", "https"):
         valeur = getattr(corps, champ, None)
         if valeur is not None:
             changements[champ] = valeur
