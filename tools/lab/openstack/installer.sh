@@ -52,7 +52,9 @@ if [ "$(hostname -s)" = ctrl ]; then
     https://tarballs.opendev.org/openstack/octavia/test-images/test-only-amphora-x64-haproxy-ubuntu-noble.qcow2
   cat > /opt/stack/devstack/local.conf <<EOF
 $commun
-disable_service n-cpu tempest etcd3 dstat
+disable_service n-cpu tempest etcd3 dstat horizon
+# Le greffon Neutron pose l'interface de gestion d'Octavia (o-hm0) : sans lui, l'installation s'arrête.
+enable_plugin neutron https://opendev.org/openstack/neutron $branche
 enable_plugin octavia https://opendev.org/openstack/octavia $branche
 enable_service octavia o-api o-cw o-hm o-hk o-da
 OCTAVIA_AMP_IMAGE_FILE=$amphore
