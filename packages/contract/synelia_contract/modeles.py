@@ -407,6 +407,33 @@ class BucketCreation(BaseModel):
     ] = None
 
 
+class BudgetIA(BaseModel):
+    plafondMensuel: Annotated[
+        int,
+        Field(description="Plafond du mois en FCFA pour toute l’organisation. 0 : aucun plafond."),
+    ]
+    seuilAlertePct: Annotated[
+        int,
+        Field(description="Part du plafond, en pour cent, qui déclenche l’alerte.", ge=1, le=100),
+    ]
+    bloquerAuPlafond: Annotated[
+        bool, Field(description="Refuse les appels payants (402) une fois le plafond atteint.")
+    ]
+    consomme: Annotated[int, Field(description="Dépense du mois en cours, en FCFA.")]
+    periode: Annotated[
+        str,
+        Field(
+            description="Mois compté, `AAAA-MM` (UTC). La dépense repart de zéro au changement de mois."
+        ),
+    ]
+
+
+class BudgetIAModification(BaseModel):
+    plafondMensuel: Annotated[int | None, Field(description="0 retire le plafond.", ge=0)] = None
+    seuilAlertePct: Annotated[int | None, Field(ge=1, le=100)] = None
+    bloquerAuPlafond: bool | None = None
+
+
 class CampagneMaj(BaseModel):
     id: str
     nom: str
