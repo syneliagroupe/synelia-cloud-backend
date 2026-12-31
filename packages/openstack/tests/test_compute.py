@@ -92,7 +92,8 @@ def test_serveur_marque_a_la_creation_et_retrouve_par_sa_marque(monkeypatch):
         servers=lister,
     )
     compute = ComputeOpenStack()
-    monkeypatch.setattr(compute, "_c", lambda: SimpleNamespace(compute=nova))
+    connexion = SimpleNamespace(compute=nova, current_project_id="plateforme")
+    monkeypatch.setattr(compute, "_c", lambda: connexion)
     monkeypatch.setattr(compute, "supprimer_serveur", supprimes.append)
     with marquer("t1/1"):
         compute.creer_serveur(nom="x", image_id="i", gabarit_id="g")
@@ -100,7 +101,34 @@ def test_serveur_marque_a_la_creation_et_retrouve_par_sa_marque(monkeypatch):
     assert crees[0]["metadata"]["synelia_travail"] == "t1/1"
     assert "synelia_travail" not in crees[1]["metadata"]
     compute.supprimer_marques("t1", "projet")
-    assert supprimes == ["a"] and filtres == [{"all_projects": True, "project_id": "projet"}]
+    assert set(supprimes) == {"a"}
+    assert [f["project_id"] for f in filtres] == ["projet", "plateforme"]
+
+
+def test_essayer_image_sans_reseau_puis_supprimee(monkeypatch):
+    crees, supprimes = [], []
+    nova = SimpleNamespace(
+        get_server=lambda _id: SimpleNamespace(flavor=SimpleNamespace(original_name="g1", id=None)),
+        find_flavor=lambda nom, ignore_missing: SimpleNamespace(id=f"id-{nom}"),
+        create_server=lambda **kw: crees.append(kw) or SimpleNamespace(id="essai"),
+        wait_for_server=lambda s, wait: s,
+    )
+    compute = ComputeOpenStack()
+    monkeypatch.setattr(compute, "_c", lambda: SimpleNamespace(compute=nova))
+    monkeypatch.setattr(compute, "supprimer_serveur", supprimes.append)
+    monkeypatch.setattr(compute, "journaux", lambda _id, _n: ["Debian GNU/Linux 13", "vm login: "])
+    with marquer("t1/2"):
+        assert compute.essayer_image("srv-1", "img-1") is True
+    assert crees[0]["networks"] == "none" and crees[0]["flavor_id"] == "id-g1"
+    assert crees[0]["metadata"] == {"synelia_travail": "t1/2"}
+
+    def _erreur(_s, wait):
+        raise RuntimeError("NoValidHost")
+
+    nova.wait_for_server = _erreur
+    with pytest.raises(Exception, match="NoValidHost"):
+        compute.essayer_image("srv-1", "img-1")
+    assert supprimes == ["essai", "essai"]
 
 
 def test_lab_nova_glance_reels():

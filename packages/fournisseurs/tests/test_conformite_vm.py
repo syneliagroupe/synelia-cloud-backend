@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import itertools
 import re
+from dataclasses import replace
 from urllib.parse import parse_qs, unquote
 
 import httpx
@@ -45,6 +46,9 @@ class FauxPve:
         self.fichiers: dict[str, bytes] = {}  # écrits par `agent/file-write`
         self.tronquee = 0
         self.clones_en_cours = 0  # nombre de relevés pendant lesquels un clone tourne encore
+        self.copie = {"net0": "virtio,bridge=vmbr0", "net1": "virtio,bridge=x", "agent": "1"}
+        self.pings_muets = 0  # l'agent invité se tait pendant ce nombre d'appels
+        self.demarrees_avec_reseau: list[int] = []
         self.refus = ""  # un script qui contient ce texte échoue dans l'invité
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -127,13 +131,21 @@ class FauxPve:
             return ok([a for a in self.archives if a["vmid"] == vmid])
         if p[0] == "nodes" and p[2:] == ["qemu"] and req.method == "POST":
             self.restaurations.append(corps["archive"])
+            self.vms[int(corps["vmid"])] = {  # la configuration archivée, puis ce qu'on y change
+                "name": corps.get("name", "restaurée"),
+                "status": "stopped",
+                "snaps": set(),
+                "config": {**self.copie, "description": corps.get("description", "")},
+            }
             return tache()
         if p == ["cluster", "nextid"]:
             return ok(str(next(self.ids)))
         if p[0] == "nodes" and p[2:] == ["tasks"]:
             assert req.url.params["source"] == "active"
             self.clones_en_cours -= 1
-            return ok([{"upid": "UPID:clone"}] if self.clones_en_cours >= 0 else [])
+            return ok(
+                [{"upid": "UPID:clone", "type": "qmclone"}] if self.clones_en_cours >= 0 else []
+            )
         if p[0] == "nodes" and p[2] == "tasks":
             return ok({"status": "stopped", "exitstatus": "OK"})
         if p[2:] == ["qemu"]:
@@ -164,6 +176,9 @@ class FauxPve:
                 if "description" in corps
                 else {},
             }
+            if "snapname" in corps:
+                assert corps["snapname"] in vm["snaps"]
+                self.vms[int(corps["newid"])]["config"] |= self.copie
             return tache()
         if reste[:2] == ["firewall", "rules"] and req.method in ("GET", "DELETE"):
             regles = vm.setdefault("regles", [])
@@ -194,6 +209,13 @@ class FauxPve:
                     conf.pop(u)
                 conf[k] = val
             return ok()
+        if (
+            reste == ["config"]
+            and vm.get("status") == "stopped"
+            and str(corps.get("delete", "")).startswith("net")
+        ):
+            for k in corps.pop("delete").split(","):
+                vm["config"].pop(k, None)
         if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
             vm.setdefault("config", {}).update(corps)
             if str(corps.get("delete", "")).startswith("net"):  # gardé pour le redémarrage
@@ -207,9 +229,16 @@ class FauxPve:
             extra = {"uptime": vm["uptime"]} if "uptime" in vm else {}
             return ok({"status": etat, "cpu": 0.25, "mem": 1, "maxmem": 4, **extra})
         if reste[:1] == ["status"]:
+            if reste[1] == "start" and any(k.startswith("net") for k in vm.get("config", {})):
+                self.demarrees_avec_reseau.append(vmid)
             vm["status"] = "running" if reste[1] == "start" else "stopped"
             vm["rallumage"] = reste[1] == "reboot"
             return tache()
+        if reste == ["agent", "ping"]:
+            self.pings_muets -= 1
+            if self.pings_muets >= 0:
+                return httpx.Response(500, json={"message": "QEMU guest agent is not running"})
+            return ok({"result": {}})
         if reste == ["agent", "exec"]:
             assert multi["command"][:2] == ["/bin/sh", "-c"]
             script = multi["command"][2]
@@ -314,6 +343,38 @@ def test_cycle_de_vie(pil: v.PiloteVm) -> None:
     pil.supprimer(vm.id)
     assert pil.statut(vm.id) == v.StatutVm.absente
     pil.supprimer(vm.id)  # idempotent
+
+
+def test_essayer_copie_ne_laisse_rien(pil: v.PiloteVm) -> None:
+    vm = pil.creer(v.SpecVm("web", pil.images()[0].id, GABARIT))
+    ref = pil.sauvegarder(vm.id, "nuit")
+    assert pil.essayer_copie(vm.id, ref) is True
+    assert pil.statut(vm.id) == v.StatutVm.en_marche
+
+
+@pytest.mark.parametrize("stockage", [None, "pbs"])
+def test_proxmox_essaie_une_copie_sans_reseau(monkeypatch, stockage) -> None:
+    monkeypatch.setattr("synelia_fournisseurs.proxmox.time.sleep", lambda _s: None)
+    pve, faux = _proxmox()
+    pve.cfg = replace(pve.cfg, stockage_sauvegarde=stockage)
+    vm = pve.creer(v.SpecVm("web", "9000", GABARIT))
+    ref = pve.sauvegarder(vm.id, "nuit")
+    avant, faux.demarrees_avec_reseau = set(faux.vms), []
+
+    faux.pings_muets = 2  # le système met du temps à répondre
+    with marquer("t1/1"):
+        assert pve.essayer_copie(vm.id, ref) is True
+    creation = next(c for m, u, c in reversed(faux.appels) if m == "POST" and "description" in c)
+    assert creation["description"] == "synelia:travail:t1/1"
+    assert faux.demarrees_avec_reseau == [] and set(faux.vms) == avant
+
+    faux.copie = {"net0": "virtio"}  # pas d'agent invité : on ne peut rien affirmer
+    assert pve.essayer_copie(vm.id, ref) is False
+    faux.copie, faux.pings_muets = {"agent": "enabled=1"}, 10**9
+    monkeypatch.setattr("synelia_fournisseurs.proxmox._ATTENTE_SYSTEME_S", 0)
+    with pytest.raises(erreurs.AppError, match="ne répond pas"):
+        pve.essayer_copie(vm.id, ref)
+    assert set(faux.vms) == avant
 
 
 def test_supprimer_marquees(pil: v.PiloteVm) -> None:
