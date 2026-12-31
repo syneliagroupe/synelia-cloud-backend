@@ -290,13 +290,20 @@ async def test_apercu_n_ecrit_rien(auto, courriels):
 
 
 # ── relances ─────────────────────────────────────────────────────────────────
-async def test_relances_par_palier_une_seule_fois(client, auto, courriels):
+@pytest.fixture
+def smtp(monkeypatch):
+    monkeypatch.setenv(courriel.ENV_HOTE, "smtp.invalid")
+    monkeypatch.setenv(courriel.ENV_UTILISATEUR, "test@invalid")
+
+
+async def test_relances_par_palier_une_seule_fois(client, auto, smtp, courriels):
     jour = date(2027, 1, 20)
     for id_, retard, statut in [
         ("f-0", 0, "emise"),
         ("f-1", 1, "emise"),
         ("f-5", 5, "emise"),
         ("f-8", 8, "impayee"),
+        ("f-16", 16, "impayee"),
         ("f-payee", 1, "payee"),
         ("f-vieille", 100, "emise"),
     ]:
@@ -307,6 +314,7 @@ async def test_relances_par_palier_une_seule_fois(client, auto, courriels):
     [t] = [t for t in await _passer(_le(2027, 1, 20, 6)) if t.type == "facturation.relances"]
     assert t.statut == "done", t.erreur
     assert sorted(s for _, s in courriels) == [
+        "Mise en demeure : facture TEST-f-16 — Synelia Cloud",
         "Rappel : facture TEST-f-1 — Synelia Cloud",
         "Rappel : facture TEST-f-8 — Synelia Cloud",
     ]
@@ -314,6 +322,58 @@ async def test_relances_par_palier_une_seule_fois(client, auto, courriels):
     # Lendemain : mêmes paliers déjà envoyés ; f-0 vient d'atteindre J+1.
     await _passer(_le(2027, 1, 21, 6))
     assert [s for _, s in courriels] == ["Rappel : facture TEST-f-0 — Synelia Cloud"]
+    statuts = {f["id"]: f["statut"] for f in await _factures("2026-01")}
+    assert statuts["f-5"] == statuts["f-0"] == "impayee"
+    assert statuts["f-payee"] == "payee" and statuts["f-nulle"] == "emise"
+
+
+async def test_relance_non_partie_n_est_pas_comptee(client, auto, courriels, monkeypatch):
+    """Sans SMTP, le travail échoue et rien n'est compté ; le lendemain rattrape."""
+
+    async def _compte() -> int:
+        async with fabrique()() as s:
+            q = select(Ressource).where(Ressource.type == "relance_facture")
+            return len((await s.execute(q)).scalars().all())
+
+    await _facture("f-1", client.org_id, date(2027, 1, 19))
+    await _passer(_le(2027, 1, 19, 12))
+    [t] = [t for t in await _passer(_le(2027, 1, 20, 6)) if t.type == "facturation.relances"]
+    assert t.statut == "failed" and "SMTP" in str(t.erreur)
+    assert courriels == [] and await _compte() == 0
+
+    monkeypatch.setenv(courriel.ENV_HOTE, "smtp.invalid")
+    monkeypatch.setenv(courriel.ENV_UTILISATEUR, "test@invalid")
+    [t] = [t for t in await _passer(_le(2027, 1, 21, 6)) if t.type == "facturation.relances"]
+    assert t.statut == "done" and len(courriels) == 1 and await _compte() == 1
+
+
+async def test_relance_respecte_le_recouvrement(client, auto, smtp, courriels):
+    """Ni doublon d'une relance faite à la main, ni relance avant la date promise."""
+    for i in ("f-manuelle", "f-ancienne", "f-promise", "f-expiree"):
+        await _facture(i, client.org_id, date(2027, 1, 13))  # J+7 le 20 janvier
+    async with fabrique()() as s:
+        for parent, type_, donnees in [
+            ("f-manuelle", "relance_facture", {"niveau": "rappel", "date": "2027-01-20"}),
+            ("f-ancienne", "relance_facture", {"niveau": "rappel", "date": "2027-01-15"}),
+            ("f-promise", "action_recouvrement", {"prochaineRelance": "2027-01-25"}),
+            ("f-expiree", "action_recouvrement", {"prochaineRelance": "2027-01-20"}),
+        ]:
+            s.add(
+                Ressource(
+                    id=nouvel_id(),
+                    org_id=client.org_id,
+                    type=type_,
+                    parent_id=parent,
+                    donnees=donnees,
+                )
+            )
+        await s.commit()
+    await _passer(_le(2027, 1, 19, 12))
+    await _passer(_le(2027, 1, 20, 7))
+    assert sorted(s for _, s in courriels) == [
+        "Rappel : facture TEST-f-ancienne — Synelia Cloud",
+        "Rappel : facture TEST-f-expiree — Synelia Cloud",
+    ]
 
 
 # ── métrologie ───────────────────────────────────────────────────────────────
@@ -451,6 +511,19 @@ async def test_releve_trafic_et_bases_sans_les_facturer(client, monkeypatch):
     r = await client.get("/v1/facturation/consommation", params={"periode": "2026-09"})
     par_jour = {j["date"]: j for j in r.json()["jours"]}
     assert par_jour["2026-09-10"]["egressGo"] == 3 and "egressGo" not in par_jour["2026-09-12"]
+    # Avec un prix, les jours déjà relevés se facturent : 2 instances sur 2 jours de 30.
+    monkeypatch.setattr(reglages(), "prix_bases", {"xl1": 90_000})
+    chiffre = await _conso()
+    assert not [b for b in chiffre["nonFacture"]["bases"] if b["palier"] == "xl1"]
+    [p] = [p for p in chiffre["postes"] if p["application"] == "Bases managées"]
+    # Après le dernier relevé, il vaut pour la suite du mois : du 10 au 30, plus les jours
+    # d'avant au parc présent.
+    assert p["Calcul"] == 180_000 * 30 and p["Stockage"] == 1080 * 30
+    assert chiffre["total"] == montant + 180_000 + 1080
+    monkeypatch.setattr(reglages(), "prix_bases", {})
+    octobre = await client.get("/v1/facturation/consommation?periode=2026-10")
+    assert octobre.json()["totalMoisPrecedent"] == montant
+    assert "totalMoisPrecedent" not in r.json()
     apercu = await planification.apercu(_le(2026, 9, 20))
     assert any("bases xl1" in x and "trafic sortant des VM 3.5 Go" in x for x in apercu)
 

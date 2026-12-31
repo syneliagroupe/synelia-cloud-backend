@@ -135,7 +135,7 @@ async def revenu_mensuel(ctx: Contexte, org_id: str) -> tuple[int, int]:
     """(CA mensuel récurrent HT en FCFA, vCPU alloués) d'une organisation : abonnement + run-rate des ressources."""
     from synelia.modules.organisations.service import contexte_pour
 
-    lignes = await metrologie.postes(contexte_pour(ctx, org_id))
+    lignes = await metrologie.postes_factures(contexte_pour(ctx, org_id))
     offre = await offre_souscrite(ctx, org_id)
     ca = sum(p["Calcul"] + p["Stockage"] + p["Réseau"] for p in lignes) + (
         offre.prix if offre else 0
@@ -163,10 +163,11 @@ async def pdf_facture(ctx: Contexte, facture_id: str) -> tuple[str, bytes]:
         raise erreurs.introuvable("Facture", facture_id)
     f = m.Facture.model_validate(r.donnees)
     org = await ctx.session.get(Organisation, f.orgId)
-    # ponytail: ni adresse, ni RCCM, ni compte contribuable de l'émetteur : ils ne sont nulle part
-    # dans la plateforme. Les ajouter ici quand ils y seront.
     lignes = [
-        "Émetteur : Synelia Cloud",
+        *(
+            f"{'Émetteur :' if i == 0 else '':<11}{x}"
+            for i, x in enumerate(ctx.reglages.facture_emetteur)
+        ),
         f"Client   : {org.nom} ({org.pays})" if org else "Client   : inconnu",
         *([f"N° de TVA du client : {org.tva}"] if org and org.tva else []),
         "",

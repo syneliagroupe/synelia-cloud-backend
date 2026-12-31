@@ -108,7 +108,7 @@ async def _synthese(ctx: Contexte) -> dict[str, Any]:
         "slaContractuel": sla_contractuel,
         "depenseMois": int(cons["total"]),
         "previsionMois": int(cons["prevision"]),
-        "depenseMoisPrecedent": int(cons["totalMoisPrecedent"]),
+        "depenseMoisPrecedent": cons["totalMoisPrecedent"] or 0,
         "facturesEnAttente": None,
         "ticketsOuverts": len(tickets),
         "prochainRdv": None,

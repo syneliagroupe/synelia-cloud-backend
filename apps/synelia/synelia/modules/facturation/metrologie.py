@@ -6,8 +6,9 @@ disque racine des VM, jamais compté ailleurs), les Load Balancers Octavia (`loa
 tarif plat, pas d'usage horaire mesurable), et les VM d'hébergement Web Cloud (VPS/Drive :
 `web_hebergement`/`web_drive`) qui ont leur propre VM Nova hors du dépôt `vm`.
 
-Relevés mais pas facturés, faute d'un prix arrêté (`nonFacture`) : le trafic sortant et les bases
-managées. Les quantités sont gardées pour pouvoir les chiffrer le jour où le prix existe."""
+Bases managées : facturées dès que leur palier a un prix (`SYNELIA_PRIX_BASES`), au tarif du mois
+entier puisque les quantités sont relevées sans prix. Relevés mais pas facturés (`nonFacture`) :
+les paliers sans prix, et le trafic sortant, dont aucun socle ne sépare la part privée, gratuite."""
 
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db import rls
 from synelia_db.modeles import Organisation, Ressource, Travail
+from synelia_kernel.config import reglages
 from synelia_kernel.dates import depuis_iso
 from synelia_kernel.journal import journal
 
@@ -232,6 +234,23 @@ async def _bases(ctx: Contexte) -> list[dict[str, Any]]:
     ]
 
 
+def _postes_bases(bases: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Les bases dont le palier a un prix : ce prix par instance, plus le disque au tarif bloc."""
+    prix = reglages().prix_bases
+    return [
+        _poste(b["espace"], None, "Bases managées", go=b["go"])
+        | {"Calcul": b["instances"] * prix[b["palier"]]}
+        for b in bases
+        if b["palier"] in prix
+    ]
+
+
+async def postes_factures(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, Any]]:
+    """`postes`, plus les bases managées qui ont un prix."""
+    bases = [b for b in await _bases(ctx) if espace_id is None or b["espace"] == espace_id]
+    return [*await postes(ctx, espace_id), *_postes_bases(bases)]
+
+
 async def _ligne(ctx: Contexte, org_id: str, type_: str, nom: str) -> Ressource:
     """La ligne de relevé `nom` de l'organisation, verrouillée ; créée vide au besoin."""
     id_ = str(uuid5(NAMESPACE_URL, f"synelia:{type_}:{org_id}:{nom}"))
@@ -340,8 +359,27 @@ async def _releves(ctx: Contexte, type_: str, debut: date, fin: date) -> dict[st
     return {r.nom or "": r.donnees for r in (await ctx.session.execute(q)).scalars()}
 
 
+async def _mois_precedent(
+    ctx: Contexte, debut: date, espace_id: str | None, depuis: date | None
+) -> int | None:
+    """Montant du mois d'avant `debut`, ou `None` s'il n'a pas été relevé : le parc présent n'en
+    dit rien."""
+    avant = (debut - timedelta(days=1)).replace(day=1)
+    if not await _releves(ctx, TYPE_RELEVE, avant, debut):
+        return None
+    cons = await consommation(
+        ctx, avant.strftime("%Y-%m"), espace_id, depuis=depuis, avec_precedent=False
+    )
+    return int(cons["total"])
+
+
 async def consommation(
-    ctx: Contexte, periode: str, espace_id: str | None = None, *, depuis: date | None = None
+    ctx: Contexte,
+    periode: str,
+    espace_id: str | None = None,
+    *,
+    depuis: date | None = None,
+    avec_precedent: bool = True,
 ) -> dict[str, Any]:
     """Usage jour par jour. Chaque jour vaut la moyenne de ses relevés ; à défaut le dernier jour
     relevé du mois, et sans aucun relevé antérieur le parc présent. `depuis` : rien avant."""
@@ -357,7 +395,7 @@ async def consommation(
     def du_perimetre(lignes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [x for x in lignes if espace_id is None or x["espace"] == espace_id]
 
-    usage = _cumul(await postes(ctx, espace_id), AXES, _MESURES)
+    usage = _cumul(await postes_factures(ctx, espace_id), AXES, _MESURES)
     releves = await _releves(ctx, TYPE_RELEVE, debut, fin)
     trafic = await _releves(ctx, TYPE_TRAFIC, debut, fin)
     cumul: list[dict[str, Any]] = []
@@ -368,10 +406,16 @@ async def consommation(
     while j < fin and j <= aujourdhui:
         if r := releves.get(j.isoformat()):
             n = len(r["heures"])
-            usage = [{**p, **{k: p[k] / n for k in _MESURES}} for p in du_perimetre(r["postes"])]
+            du_releve = [*r["postes"], *_postes_bases(r.get("bases", []))]
+            usage = _cumul(
+                [{**p, **{k: p[k] / n for k in _MESURES}} for p in du_perimetre(du_releve)],
+                AXES,
+                _MESURES,
+            )
             bases += [
                 {"palier": b["palier"], "instances": b["instances"] / n, "go": b["go"] / n}
-                for b in du_perimetre(r["bases"])
+                for b in du_perimetre(r.get("bases", []))
+                if b["palier"] not in reglages().prix_bases
             ]
         # Pas encore créé ce jour-là : pas de fabrication d'usage.
         du_jour = [] if depuis is not None and j < depuis else usage
@@ -416,7 +460,9 @@ async def consommation(
         },
         "total": total,
         "prevision": prevision,
-        "totalMoisPrecedent": 0,
+        "totalMoisPrecedent": await _mois_precedent(ctx, debut, espace_id, depuis)
+        if avec_precedent
+        else None,
     }
 
 

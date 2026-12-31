@@ -97,6 +97,13 @@ class Reglages(BaseSettings):
     # Cycle mensuel et relances lancés par l'horloge du worker (`synelia.planification`) : écrit
     # aux clients, donc activé explicitement. `synelia planification` montre d'abord l'aperçu.
     facturation_auto: bool = False
+    # Prix mensuel HT (FCFA) d'une instance de base managée, disque en sus, par palier :
+    # `{"s1": 9000, "m1": 24000}`. Un palier absent est relevé sans être facturé. Une valeur posée
+    # vaut pour tout mois pas encore facturé, jours déjà écoulés compris.
+    prix_bases: dict[str, int] = Field(default_factory=dict)
+    # Bloc émetteur du PDF de facture, une entrée par ligne : raison sociale, adresse, RCCM,
+    # compte contribuable. Une facture remise à un client doit porter ces mentions.
+    facture_emetteur: list[str] = Field(default_factory=lambda: ["Synelia Cloud"])
 
     # Passerelle OpenVPN créée avec chaque Espace (`espaces.openvpn`, étape `espace.create`).
     openvpn_actif: bool = True

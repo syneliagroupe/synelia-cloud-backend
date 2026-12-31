@@ -144,7 +144,7 @@ async def synthese(ctx: Contexte, org_id: str) -> dict[str, Any]:
         "usage": {**usage, "stockageTo": round(usage["stockageTo"], 2)},
         "depenseMois": int(conso.get("total", 0)),
         "previsionMois": int(conso.get("prevision", 0)),
-        "depenseMoisPrecedent": int(conso.get("totalMoisPrecedent", 0)),
+        "depenseMoisPrecedent": conso["totalMoisPrecedent"] or 0,
         "facturesEnAttente": len(await impayes(ctx, org_id)),
         "ticketsOuverts": sum(
             1 for t in await tickets_organisation(ctx, org_id) if t.statut in TICKETS_OUVERTS

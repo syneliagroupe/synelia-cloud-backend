@@ -1559,7 +1559,7 @@ async def ventilation_revenu_plateforme(
     )
     familles = {"Abonnements": 0, "Calcul": 0, "Stockage": 0, "Réseau": 0}
     for i in ids:
-        for p in await metrologie.postes(contexte_pour(ctx, i)):
+        for p in await metrologie.postes_factures(contexte_pour(ctx, i)):
             for f in ("Calcul", "Stockage", "Réseau"):
                 familles[f] += p[f]
         offre = await offre_souscrite(ctx, i)

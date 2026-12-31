@@ -8,17 +8,17 @@ from typing import Any
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import func, select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Organisation, Ressource
+from synelia_db.modeles import Organisation
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
-from synelia import push
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Page, exige_admin
 from synelia.deps.contexte import Contexte
 from synelia.deps.pagination import filtrer_trier_paginer
+from synelia.modules.facturation import cycle
 from synelia.modules.facturation.service import CycleFacturation
 from synelia.travaux import demarrer_travail
 
@@ -49,16 +49,6 @@ depot_cycle = Depot(
     champ_nom="periode",
     libelle="Cycle de facturation",
 )
-
-# Objet du courriel et ce qu'il ajoute, par niveau. Aucun niveau ne suspend quoi que ce soit.
-RELANCES: dict[str, tuple[str, list[str]]] = {
-    "rappel": ("Rappel", []),
-    "mise_en_demeure": ("Mise en demeure", ["Merci de la régler sans délai."]),
-    "suspension": (
-        "Avis avant suspension",
-        ["Sans règlement, vos services peuvent être suspendus."],
-    ),
-}
 
 
 async def _souscriptions(ctx: Contexte) -> dict[str, int]:
@@ -405,9 +395,6 @@ async def lancer_relances(
     corps: m.AdminFacturationImpayesRelancesPostRequest,
     ctx: Contexte = Depends(exige_admin("invoice.view")),
 ) -> Any:
-    from synelia.modules.admin import service as admin_service
-
-    objet, suite = RELANCES[corps.niveau]
     factures = await Depot("facture", m.Facture, plateforme=True).tous(ctx)
     envoyees = 0
     injoignables = 0
@@ -418,39 +405,16 @@ async def lancer_relances(
         if len(trouvees) != 1 or trouvees[0].statut not in ("emise", "impayee"):
             continue
         facture = trouvees[0]
-        sujet = f"{objet} : facture {facture.numero}"
-        texte = (
-            f"Votre facture {facture.numero} de {facture.total} {facture.devise}, "
-            f"à échéance le {facture.echeance}, reste à régler."
-        )
-        membres = await admin_service.membres_a_prevenir(
-            ctx, facture.orgId, ["org_admin", "billing_manager"]
-        )
-        joints = await admin_service.envoyer_courriels(
-            membres,
-            f"{sujet} — Synelia Cloud",
-            [texte, *suite],
-            bouton_texte="Voir la facture",
-            bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{facture.id}",
-        )
-        appareils = await push.jetons(ctx.session, org_id=facture.orgId, action="invoice.view")
-        push.envoyer(appareils, sujet, texte, {"factureId": facture.id, "lien": "/app/facturation"})
-        if not joints and not appareils:
+        membres, joint = await cycle.envoyer_relance(ctx, facture, corps.niveau)
+        if not joint:
             injoignables += bool(membres)
             continue
         envoyees += 1
         ctx.session.add(
-            Ressource(
-                id=nouvel_id(),
-                org_id=facture.orgId,
-                type="relance_facture",
-                nom=facture.numero,
-                parent_id=facture.id,
-                donnees={
-                    "factureId": facture.id,
-                    "niveau": corps.niveau,
-                    "date": maintenant().date().isoformat(),
-                },
+            cycle.ligne_relance(
+                nouvel_id(),
+                facture,
+                {"niveau": corps.niveau, "date": maintenant().date().isoformat()},
             )
         )
     if injoignables and not envoyees:

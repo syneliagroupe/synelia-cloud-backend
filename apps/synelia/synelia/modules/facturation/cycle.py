@@ -13,6 +13,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import func, select, text
+from synelia_contract import modeles as m
 from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, Ressource, Travail, Utilisateur
 from synelia_db.session import CLE_VERROU_FACTURATION
@@ -35,7 +36,19 @@ from synelia.travaux import Executeur, executeur
 log = journal("facturation")
 
 DELAI_PAIEMENT = timedelta(days=10)
-PALIERS_RELANCE = (1, 7, 15)  # jours de retard
+# Par jours de retard. Aucun niveau ne suspend quoi que ce soit, et l'avis avant suspension ne part
+# que de la main d'un humain.
+NIVEAUX_RELANCE = {1: "rappel", 7: "rappel", 15: "mise_en_demeure"}
+PALIERS_RELANCE = tuple(NIVEAUX_RELANCE)
+# Objet du courriel et ce qu'il ajoute, par niveau.
+RELANCES: dict[str, tuple[str, list[str]]] = {
+    "rappel": ("Rappel", []),
+    "mise_en_demeure": ("Mise en demeure", ["Merci de la régler sans délai."]),
+    "suspension": (
+        "Avis avant suspension",
+        ["Sans règlement, vos services peuvent être suspendus."],
+    ),
+}
 # Un palier manqué se rattrape pendant trois jours, pas au-delà : une vieille facture ne reçoit
 # pas de relance automatique le jour où l'horloge démarre.
 FENETRE_RELANCE = 3
@@ -151,7 +164,7 @@ async def a_emettre(ctx: Contexte, periode: str) -> list[tuple[Organisation, dic
 
 
 async def non_facture(ctx: Contexte, periode: str) -> list[tuple[Organisation, dict[str, Any]]]:
-    """Ce que le cycle `periode` laisse de côté, relevé mais sans prix : trafic et bases."""
+    """Ce que le cycle `periode` laisse de côté, relevé sans prix : trafic, paliers de bases."""
     from synelia.modules.organisations.service import contexte_pour
 
     res = []
@@ -290,18 +303,81 @@ class ExecuteurCycleFacturation(Executeur):
             raise RuntimeError(f"{len(echecs)} organisation(s) non facturée(s) sur {len(orgs)}")
 
 
-async def relances_dues(ctx: Contexte, jour: date) -> list[tuple[dict[str, Any], int]]:
-    """Factures échues à relancer ce jour-là, avec leur palier, moins celles déjà relancées."""
+async def envoyer_relance(ctx: Contexte, f: m.Facture, niveau: str) -> tuple[int, bool]:
+    """`(membres à joindre, quelqu'un a été joint)`, par courriel ou sur un appareil."""
+    from synelia.modules.admin import service as admin_service
+
+    objet, suite = RELANCES[niveau]
+    sujet = f"{objet} : facture {f.numero}"
+    texte = (
+        f"Votre facture {f.numero} de {f.total} {f.devise}, "
+        f"à échéance le {f.echeance}, reste à régler."
+    )
+    membres = await admin_service.membres_a_prevenir(ctx, f.orgId, ["org_admin", "billing_manager"])
+    joints = await admin_service.envoyer_courriels(
+        membres,
+        f"{sujet} — Synelia Cloud",
+        [texte, *suite],
+        bouton_texte="Voir la facture",
+        bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{f.id}",
+    )
+    appareils = await push.jetons(ctx.session, org_id=f.orgId, action="invoice.view")
+    push.envoyer(appareils, sujet, texte, {"factureId": f.id, "lien": "/app/facturation"})
+    return len(membres), bool(joints or appareils)
+
+
+def ligne_relance(id_: str, f: m.Facture, donnees: dict[str, Any]) -> Ressource:
+    """Ce qui fait compter une relance (`organisations.service.impayes`)."""
+    return Ressource(
+        id=id_,
+        org_id=f.orgId,
+        type="relance_facture",
+        nom=f.numero,
+        parent_id=f.id,
+        donnees={"factureId": f.id, **donnees},
+    )
+
+
+async def _echues(ctx: Contexte, jour: date) -> list[tuple[Ressource, int]]:
+    """Les factures à régler dont l'échéance est passée, et leur retard en jours."""
     q = select(Ressource).where(Ressource.type == "facture", Ressource.supprime_le.is_(None))
-    dues = []
+    res = []
     for r in (await ctx.session.execute(q)).scalars().all():
         f = r.donnees
         if f.get("statut") not in ("emise", "impayee") or not f.get("echeance") or f["total"] <= 0:
             continue
         retard = (jour - date.fromisoformat(f["echeance"][:10])).days
+        if retard > 0:
+            res.append((r, retard))
+    return res
+
+
+async def relances_dues(ctx: Contexte, jour: date) -> list[tuple[dict[str, Any], int]]:
+    """Factures échues à relancer ce jour-là, avec leur palier. Pas celles relancées depuis ce
+    palier, à la main compris, ni celles dont le recouvrement a fixé la suite à plus tard."""
+    q = (
+        select(Ressource)
+        .where(
+            Ressource.type.in_(("relance_facture", "action_recouvrement")),
+            Ressource.supprime_le.is_(None),
+        )
+        .order_by(Ressource.cree_le)
+    )
+    relancee: dict[str, str] = {}
+    reportee: dict[str, str] = {}
+    for x in (await ctx.session.execute(q)).scalars().all():
+        cle = x.parent_id or ""
+        if x.type == "relance_facture":
+            relancee[cle] = max(relancee.get(cle, ""), x.donnees["date"])
+        else:  # la dernière action l'emporte, même sans date
+            reportee[cle] = x.donnees.get("prochaineRelance") or ""
+    dues = []
+    for r, retard in await _echues(ctx, jour):
         palier = next((p for p in PALIERS_RELANCE if p <= retard < p + FENETRE_RELANCE), None)
-        if palier and await ctx.session.get(Ressource, _uuid(f"relance:{r.id}:{palier}")) is None:
-            dues.append((f, palier))
+        if palier is None or reportee.get(r.id, "") > jour.isoformat():
+            continue
+        if relancee.get(r.id, "") < (jour - timedelta(days=retard - palier)).isoformat():
+            dues.append((r.donnees, palier))
     return dues
 
 
@@ -311,33 +387,44 @@ class ExecuteurRelances(Executeur):
         jour = depuis_iso(travail.contexte["echeance"]).date()
         async with rls.sans_org(ctx.session):
             await _verrouiller(ctx)
-            dues = await relances_dues(ctx, jour)
+            for r, _ in await _echues(ctx, jour):
+                if r.donnees["statut"] == "emise":
+                    r.statut, r.donnees = "impayee", {**r.donnees, "statut": "impayee"}
+            dues = [
+                (m.Facture.model_validate(f), palier)
+                for f, palier in await relances_dues(ctx, jour)
+            ]
+            lignes = []
             for f, palier in dues:
-                ctx.session.add(
-                    Ressource(
-                        id=_uuid(f"relance:{f['id']}:{palier}"),
-                        org_id=f["orgId"],
-                        type="relance_facture",
-                        nom=f["numero"],
-                        parent_id=f["id"],
-                        donnees={"factureId": f["id"], "palier": palier, "date": jour.isoformat()},
-                    )
+                donnees = {
+                    "palier": palier,
+                    "niveau": NIVEAUX_RELANCE[palier],
+                    "date": jour.isoformat(),
+                }
+                lignes.append(
+                    ligne_relance(_uuid(f"relance:{f.id}:{f.echeance}:{palier}"), f, donnees)
                 )
-            if dues:
+            ctx.session.add_all(lignes)
+            await ctx.session.commit()
+            # Écrite avant l'envoi pour ne jamais partir deux fois, retirée s'il n'a joint
+            # personne : elle ne compte pas, et le passage du lendemain la retente.
+            parties, injoignables = [], 0
+            for (f, palier), ligne in zip(dues, lignes, strict=True):
+                membres, joint = await envoyer_relance(ctx, f, NIVEAUX_RELANCE[palier])
+                if joint:
+                    parties.append(f.id)
+                else:
+                    injoignables += bool(membres)
+                    await ctx.session.delete(ligne)
+                    await ctx.session.commit()
+            if parties:
                 await journaliser(
                     ctx,
                     action="facturation.relances",
                     cible_type="facturation",
                     cible_id="impayes",
-                    details={"factures": [f["id"] for f, _ in dues], "origine": "planification"},
+                    details={"factures": parties, "origine": "planification"},
                 )
-            await ctx.session.commit()
-            for f, _palier in dues:
-                await _prevenir(
-                    ctx,
-                    f["orgId"],
-                    f,
-                    f"Rappel : facture {f['numero']}",
-                    f"Votre facture {f['numero']} de {f['total']} {f['devise']} est arrivée à "
-                    f"échéance le {f['echeance'][:10]} et reste à régler.",
-                )
+                await ctx.session.commit()
+        if injoignables:
+            raise RuntimeError(f"{injoignables} relance(s) non parties : vérifiez le compte SMTP")
