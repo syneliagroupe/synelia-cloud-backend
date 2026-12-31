@@ -46,8 +46,9 @@ async def test_l_acces_est_borne_au_client_au_temps_et_a_la_lecture(client):
     r = await client.post("/v1/securite/cles-api", json=cle, headers=h)
     assert _code(r) == "acces_temporaire_lecture"
     await ouvrir_acces(client, oid)
-    r = await client.post("/v1/securite/cles-api", json=cle, headers=h)
-    assert r.status_code == 201, r.text
+    projet = {"nom": "Intervention"}
+    r = await client.post("/v1/projets", json=projet, headers=h)
+    assert r.status_code == 422, r.text  # l'écriture passe, le corps est incomplet
 
     async with fabrique()() as s:
         await s.execute(
@@ -145,3 +146,40 @@ async def test_le_reglage_rend_l_entree_directe(client, monkeypatch):
 
 async def test_un_client_n_est_pas_concerne(client_org):
     assert (await client_org.get("/v1/vms")).status_code == 200
+
+
+async def test_un_acces_en_lecture_ne_revele_pas_les_secrets(client):
+    oid, h = await _cliente(client)
+    chemins = (
+        "/projets/x/variables",
+        "/projets/x/services/x/identifiants",
+        "/bases/x/identifiants",
+        "/kubernetes/x/kubeconfig",
+        "/web/sites/x/identifiants-admin",
+        "/web/drive/x/identifiants-admin",
+    )
+    await ouvrir_acces(client, oid, ecriture=False)
+    for c in chemins:
+        assert _code(await client.get(f"/v1{c}", headers=h)) == "acces_temporaire_lecture", c
+    await ouvrir_acces(client, oid)
+    for c in chemins:
+        assert (await client.get(f"/v1{c}", headers=h)).status_code == 404, c
+
+
+async def test_un_acces_temporaire_ne_laisse_pas_d_acces_permanent(client):
+    oid, h = await _cliente(client)
+    await ouvrir_acces(client, oid)
+    moi = (await client.get("/v1/moi")).json()
+    moi = moi.get("utilisateur", moi)
+    for chemin, corps in (
+        ("/securite/cles-api", {"nom": "ci", "portee": ["org.dashboard.view"]}),
+        ("/securite/cles-api/x/rotation", {}),
+        ("/membres", {"userId": moi["id"], "role": "org_admin", "scopeType": "org"}),
+        ("/invitations", {"email": moi["email"], "role": "org_admin", "scopeType": "org"}),
+    ):
+        assert _code(await client.post(f"/v1{chemin}", json=corps, headers=h)) == (
+            "reserve_aux_membres"
+        ), chemin
+    # Chez soi, rien ne change.
+    corps = {"nom": "ci", "portee": ["org.dashboard.view"]}
+    assert (await client.post("/v1/securite/cles-api", json=corps)).status_code == 201

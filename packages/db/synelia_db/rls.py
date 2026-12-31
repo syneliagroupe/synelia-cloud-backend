@@ -3,9 +3,10 @@
 Le filtre applicatif par `org_id` existe aussi ; la RLS est la ceinture en plus des bretelles —
 mais seulement si le rôle Postgres qui exécute les requêtes n'est ni superutilisateur ni
 BYPASSRLS, et que `FORCE ROW LEVEL SECURITY` est posé (sinon le propriétaire de la table
-contourne aussi sa propre politique). Voir `docker-compose.dev01.yml` : le conteneur `api` se
-connecte avec un rôle applicatif dédié (`synelia_app`, NOSUPERUSER NOBYPASSRLS), jamais avec le
-superutilisateur `synelia` réservé à l'accès hors-ligne.
+contourne aussi sa propre politique). Les piles Docker se
+connectent avec un rôle applicatif dédié (`synelia_app`, créé par `tools/postgres/role-applicatif.sh`),
+jamais avec le superutilisateur `synelia` réservé à l'accès hors-ligne ; `verifier_role` le contrôle
+au démarrage de chaque processus.
 Sur SQLite (dev, Vercel sans Postgres) seule la couche applicative s'applique."""
 
 from __future__ import annotations
@@ -16,6 +17,10 @@ from contextvars import ContextVar
 
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
+from synelia_kernel.config import reglages
+from synelia_kernel.journal import journal
+
+log = journal("db")
 
 org_id_transaction: ContextVar[str | None] = ContextVar("org_id_transaction", default=None)
 
@@ -37,6 +42,22 @@ def brancher(engine: AsyncEngine) -> None:
         conn.execute(text("SELECT set_config('app.org_id', :org, true)"), {"org": org or ""})
 
 
+async def verifier_role(conn: AsyncConnection) -> None:
+    """En production, refuse de démarrer avec un rôle Postgres non restreint ; ailleurs, et sur
+    la démo publique dont toutes les données sont inventées, le signale."""
+    r = reglages()
+    requete = "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user"
+    if r.rls_active and not (await conn.execute(text(requete))).scalar_one():
+        return
+    message = (
+        "Rôle Postgres non restreint, ou SYNELIA_RLS_ACTIVE=false : connectez-vous avec "
+        "synelia_app (docs/runbooks/mise-en-service.md, « Rôle Postgres »)."
+    )
+    if r.env == "production" and not r.graine_demo:
+        raise RuntimeError(message)
+    log.warning("postgres.role_non_restreint", message=message)
+
+
 async def poser(session: AsyncSession, org_id: str | None) -> None:
     """Pose `app.org_id` directement sur la transaction déjà ouverte de `session`, sans
     attendre l'écouteur `begin` (`_poser_org` ci-dessus), qui ne s'exécute qu'une seule fois,
@@ -56,8 +77,6 @@ async def poser(session: AsyncSession, org_id: str | None) -> None:
 
     No-op hors Postgres (SQLite n'a pas `set_config`, et `TABLES_TENANT` n'y est de toute
     façon filtré que par la couche applicative)."""
-    from synelia_kernel.config import reglages
-
     if not reglages().est_postgres:
         return
     await session.execute(

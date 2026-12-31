@@ -34,7 +34,9 @@ class FauxCluster(K8sWorkloadReel):
         sortie, geste = "", commande[-1]
         if copies_base._COPIER in geste:
             self.fichiers.add(env["F"])
-            sortie = f"2026 TAILLE 5368709120\n2026 SHA {'a' * 64}\n"
+            sortie = (
+                f"2026 table TAILLE 99999999999999\n2026 TAILLE 5368709120\n2026 SHA {'a' * 64}\n"
+            )
         elif copies_base._ENVOYER in geste:
             assert image == copies_base.IMAGE_TRANSFERT and "MDP" not in env
             self.envois.append(env)

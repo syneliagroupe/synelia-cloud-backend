@@ -101,7 +101,19 @@ premier mois TTC pour créer un Espace (`402 avance_requise`). L'équipe Synelia
    SELECT id, type, statut, started_at FROM travaux WHERE statut IN ('queued', 'running');
    ```
 7. **Rôle Postgres.** `api`, `worker` et `relais-smtp` se connectent avec le rôle applicatif
-   restreint (`synelia_app`), pas avec le propriétaire de la base.
+   restreint, `synelia_app`. En production ils refusent de démarrer avec un autre ; ailleurs, le
+   journal de démarrage porte `postgres.role_non_restreint`. Une base neuve reçoit ce rôle toute
+   seule. Sur une base existante, choisir `SYNELIA_APP_DB_PASSWORD` (lettres et chiffres, il entre
+   dans une URL), le poser dans le fichier d'environnement, puis jouer le script une fois `api`,
+   `worker` et `relais-smtp` arrêtés, juste après la copie de la base :
+
+   ```bash
+   $C up -d postgres                                  # reprend la variable et le script
+   $C exec -T postgres sh /docker-entrypoint-initdb.d/role-applicatif.sh
+   ```
+
+   Il se rejoue sans risque, y compris pour changer le mot de passe. Sur une base neuve, le rejouer
+   après le premier démarrage : il confie le journal d'audit au propriétaire de la base. L'essayer d'abord sur le labo.
 
 Ces requêtes se lancent avec le propriétaire de la base, sinon l'isolation par ligne en cache
 une partie.
@@ -123,6 +135,7 @@ $C exec -T postgres pg_dump -U synelia -Fc synelia > avant-mise-en-service.dump
 pg_restore --list avant-mise-en-service.dump | head  # la copie se lit
 
 git checkout master && git pull
+$C up -d postgres                                    # puis le script du rôle Postgres, point 7
 $C up -d --build api worker
 docker compose -f docker-compose.relais-smtp.dev01.yml --env-file <fichier d'environnement> up -d --build
 ```

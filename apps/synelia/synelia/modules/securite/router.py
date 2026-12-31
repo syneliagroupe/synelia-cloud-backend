@@ -17,6 +17,7 @@ from synelia_kernel.ids import jeton_opaque, nouvel_id, prefixe_lisible
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.deps.contexte import exiger_membre
 from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.securite import hacher_jeton, ip_autorisee, politiques_securite
 
@@ -134,6 +135,7 @@ async def lister_cles_api(
 async def creer_cle_api(
     corps: m.CleApiCreation, ctx: Contexte = Depends(exige("sso.configure"))
 ) -> Any:
+    await exiger_membre(ctx, "Créer une clé d'API")
     _valider_portee(ctx, corps.portee)
     prefixe = prefixe_lisible("syn")
     secret = _nouveau_secret(prefixe)
@@ -208,6 +210,7 @@ async def rotationner_cle_api(
     corps: m.SecuriteClesApiCleIdRotationPostRequest,
     ctx: Contexte = Depends(exige("sso.configure")),
 ) -> Any:  # noqa: N803
+    await exiger_membre(ctx, "Renouveler le secret d'une clé d'API")
     c = await _obtenir_cle(ctx, cleId)
     if c.revoquee_le is not None:
         raise erreurs.conflit("Une clé révoquée ne peut pas être tournée.", code="cle_revoquee")
