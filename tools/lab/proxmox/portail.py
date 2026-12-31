@@ -135,11 +135,13 @@ async def essai_volume(c: Any, esp: dict, vm_id: str) -> None:
     volumes = (await c.get(f"/volumes?parPage=200&espaceId={esp['id']}")).json()["donnees"]
     v = next(x for x in volumes if x["nom"] == "donnees")
     assert v["attachedTo"] == vm_id, v
-    await travail(c, await c.delete(f"/volumes/{v['id']}/attachement"))
+    # Agrandi en service, détaché, agrandi encore, supprimé : sans attente entre les actions.
     await travail(c, await c.post(f"/volumes/{v['id']}/extension", json={"tailleGo": 2}))
+    await travail(c, await c.delete(f"/volumes/{v['id']}/attachement"))
+    await travail(c, await c.post(f"/volumes/{v['id']}/extension", json={"tailleGo": 3}))
     v = (await c.get(f"/volumes/{v['id']}")).json()
     print("Volume :", v)
-    assert not v.get("attachedTo") and v["tailleGo"] == 2
+    assert not v.get("attachedTo") and v["tailleGo"] == 3
     r = await c.delete(f"/volumes/{v['id']}", params={"confirmation": "donnees"})
     assert r.status_code == 204, r.text
 
