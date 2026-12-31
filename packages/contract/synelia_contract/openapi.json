@@ -3932,6 +3932,91 @@
         }
       }
     },
+    "/admin/migration/campagnes/{campagneId}": {
+      "patch": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "modifierCampagneMigration",
+        "summary": "Replanifier une campagne de migration",
+        "description": "Refusé pour une campagne en cours ou terminée. `statut: planifiee` remet au planning une campagne suspendue ou en échec.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "campagneId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de la campagne.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nom": {
+                    "type": "string"
+                  },
+                  "fenetre": {
+                    "type": "string"
+                  },
+                  "statut": {
+                    "type": "string",
+                    "enum": [
+                      "planifiee"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CampagneMigration"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/admin/migration/campagnes/{campagneId}/lancement": {
       "post": {
         "tags": [
@@ -5027,6 +5112,62 @@
           },
           "403": {
             "$ref": "#/components/responses/Interdit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "ouvrirTicketPlateforme",
+        "summary": "Ouvrir un ticket au nom de Synelia",
+        "description": "Avec `orgId`, le ticket est ouvert pour ce client, qui le voit dans son support. Sans `orgId`, il est interne : rattaché à l’organisation Synelia, aucun client ne le voit.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketOuverture"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ticket"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
@@ -54959,6 +55100,44 @@
               "type": "string"
             },
             "description": "Identifiants de pièces déjà téléversées."
+          }
+        },
+        "required": [
+          "sujet",
+          "gravite",
+          "contenu"
+        ]
+      },
+      "TicketOuverture": {
+        "type": "object",
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "description": "Client pour lequel le ticket est ouvert ; absent pour un ticket interne."
+          },
+          "sujet": {
+            "type": "string"
+          },
+          "gravite": {
+            "type": "string",
+            "enum": [
+              "critique",
+              "majeure",
+              "mineure",
+              "question"
+            ]
+          },
+          "contenu": {
+            "type": "string"
+          },
+          "ressourcesLiees": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "service": {
+            "type": "string"
           }
         },
         "required": [
