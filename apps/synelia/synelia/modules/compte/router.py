@@ -22,7 +22,6 @@ from synelia.modules.compte import cles_ssh
 from synelia.securite import (
     hacher_mot_de_passe,
     politiques_securite,
-    verifier_mot_de_passe,
     verifier_totp,
 )
 
@@ -131,7 +130,7 @@ async def modifier_mes_preferences(ctx: Ctx, corps: m.Preferences) -> Any:
 @router.put("/mot-de-passe", response_model=m.MoiMotDePassePutResponse)
 async def changer_mon_mot_de_passe(ctx: Ctx, corps: m.MoiMotDePassePutRequest) -> Any:
     u = await _moi(ctx)
-    if not verifier_mot_de_passe(corps.actuel.get_secret_value(), u.mot_de_passe_hash):
+    if not await auth.verifier_mdp_limite(ctx, u, u.email, corps.actuel.get_secret_value()):
         raise erreurs.validation("Mot de passe actuel incorrect.", {"actuel": "incorrect"})
     if len(corps.nouveau.get_secret_value()) < 8:
         raise erreurs.validation("Mot de passe trop court.", {"nouveau": "8 caractères minimum"})

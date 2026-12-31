@@ -554,6 +554,64 @@ async def test_paiement_verifie_aupres_de_paystack(client, monkeypatch):
     assert len(await _ecritures(client.org_id)) == 3
 
 
+async def test_avance_exigee_avant_un_espace(client, monkeypatch):
+    from types import SimpleNamespace
+
+    from synelia.modules.facturation import service
+    from synelia_db.session import fabrique
+    from synelia_testing import inscrire_et_verifier
+
+    s = await inscrire_et_verifier(
+        client,
+        "awa@avance.ci",
+        "Awa",
+        "Awa!2026-secret",
+        organisation={"nom": "Avance", "pays": "CI"},
+    )
+    entetes = {"Authorization": f"Bearer {s['accessToken']}"}
+    org = s["organisationActive"]
+
+    async def creer(n: int, offre: str = "offre-espace-pro", **k):
+        corps = {
+            "code": f"EC-ABJ-0{n}",
+            "offerId": offre,
+            "site": "ABJ",
+            "cidr": f"10.{n}.0.0/22",
+            "quota": {"vcpu": 4, "ramGo": 16, "stockageTo": 0.5},
+        }
+        return await client.post("/v1/espaces", json=corps, **{"headers": entetes, **k})
+
+    async def crediter(montant: int) -> None:
+        async with fabrique()() as session:
+            await service.crediter(SimpleNamespace(session=session), org, "Avance", montant)
+            await session.commit()
+
+    async def codes() -> list[str]:
+        r = await client.get("/v1/espaces", headers=entetes)
+        return [e["code"] for e in r.json()["donnees"]]
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test")
+    r = await creer(1)
+    assert (r.status_code, r.json()["erreur"]["code"]) == (402, "avance_requise"), r.text
+    assert r.json()["erreur"]["details"]["montant"] == 53_100 and await codes() == []
+    await crediter(53_099)
+    assert (await creer(1)).status_code == 402
+    await crediter(1)
+    assert (await creer(1)).status_code == 202
+
+    # La même avance n'en ouvre pas un second, jusqu'à la suppression du premier.
+    assert (await creer(2)).status_code == 402
+    [e] = (await client.get("/v1/espaces", headers=entetes)).json()["donnees"]
+    r = await client.delete(
+        f"/v1/espaces/{e['id']}", params={"confirmation": e["code"]}, headers=entetes
+    )
+    assert r.status_code == 202 and await codes() == []
+    assert (await creer(2)).status_code == 202
+
+    assert (await creer(3, "offre-inconnue")).status_code == 422
+    assert (await creer(3, headers={})).status_code == 202  # l'équipe Synelia
+
+
 async def test_ancien_paiement_reverifie_ne_compte_pas_deux_fois(client, monkeypatch):
     """Les paiements d'avant n'ont que leur ligne d'audit pour porter la référence."""
     from synelia.audit import journaliser

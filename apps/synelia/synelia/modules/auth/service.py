@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from functools import cache
 from typing import Any
 
 from sqlalchemy import select, update
 from synelia_contract import rbac
 from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, SessionAuth, Utilisateur
+from synelia_kernel import erreurs
 from synelia_kernel.chiffrement import chiffrer
 from synelia_kernel.config import reglages
 from synelia_kernel.dates import dans, depuis_iso, maintenant
@@ -24,11 +26,17 @@ from synelia.securite import (
     role_effectif_equipe,
     roles_par_org,
     uri_totp,
+    verifier_mot_de_passe,
 )
 
 DEFI_MFA_DUREE_S = 300
 MFA_ECHECS_MAX = 5
 MFA_ECHECS_FENETRE_S = 900
+# Mots de passe refusés, par compte et par fenêtre : tant par adresse, et tant pour l'ensemble des
+# adresses qui n'ont jamais ouvert de session sur ce compte.
+MDP_ECHECS_PAR_ADRESSE = 10
+MDP_ECHECS_INCONNUES = 30
+MDP_ECHECS_FENETRE_S = 900
 # Une réponse de `/auth/rafraichir` peut se perdre en route : le client rejoue alors le jeton
 # qu'il a encore. Pendant ce délai c'est une reprise, au-delà c'est une réutilisation.
 GRACE_RAFRAICHISSEMENT_S = 30
@@ -233,6 +241,76 @@ def mfa_echecs(u: Utilisateur) -> dict[str, Any]:
     if e and depuis_iso(e["depuis"]) > maintenant() - timedelta(seconds=MFA_ECHECS_FENETRE_S):
         return e
     return {"nombre": 0, "depuis": maintenant().isoformat()}
+
+
+# Essais sur des adresses de courriel sans compte : comptés pareil, pour que la réponse ne dise
+# pas quels comptes existent. En mémoire et borné, puisque n'importe qui peut en inventer.
+_echecs_sans_compte: dict[str, dict[str, Any]] = {}
+
+
+def _echecs_mdp(e: dict[str, Any] | None) -> dict[str, Any]:
+    if e and depuis_iso(e["depuis"]) > maintenant() - timedelta(seconds=MDP_ECHECS_FENETRE_S):
+        return e
+    return {"depuis": maintenant().isoformat(), "adresses": {}, "inconnues": 0}
+
+
+async def verifier_mdp_limite(ctx, u: Utilisateur | None, email: str, mot_de_passe: str) -> bool:
+    """Compare le mot de passe en comptant les refus par compte. Un tiers qui les accumule ne
+    ferme la porte qu'aux adresses nouvelles : celles d'où une session a déjà été ouverte gardent
+    leur propre compte d'essais. Un mot de passe réinitialisé par courriel remet tout à zéro."""
+    ip = ctx.ip or "?"
+    connue = False
+    if u is None:
+        brut = _echecs_sans_compte.get(email)
+    else:
+        # Verrou : des essais simultanés se comptent un par un.
+        await ctx.session.refresh(u, with_for_update=True)
+        brut = (u.preferences or {}).get("mdp_echecs")
+        q = select(SessionAuth.id).where(
+            SessionAuth.utilisateur_id == u.id,
+            SessionAuth.ip == ip,
+            SessionAuth.mfa_validee.is_(True),
+            SessionAuth.emprunt.is_(False),
+        )
+        async with rls.sans_org(ctx.session):
+            connue = (await ctx.session.execute(q.limit(1))).first() is not None
+    echecs = _echecs_mdp(brut)
+    ici = echecs["adresses"].get(ip, 0)
+    if ici >= MDP_ECHECS_PAR_ADRESSE or (
+        not connue and echecs["inconnues"] >= MDP_ECHECS_INCONNUES
+    ):
+        raise erreurs.AppError(
+            "connexion_limitee",
+            429,
+            "Trop d'essais refusés : réessayez dans quelques minutes, ou choisissez un nouveau mot "
+            "de passe avec « Mot de passe oublié ».",
+        )
+    if u is not None and verifier_mot_de_passe(mot_de_passe, u.mot_de_passe_hash):
+        if ici:
+            restants = {k: v for k, v in echecs["adresses"].items() if k != ip}
+            u.preferences = {**u.preferences, "mdp_echecs": {**echecs, "adresses": restants}}
+        return True
+    if u is None or not u.mot_de_passe_hash:
+        verifier_mot_de_passe(mot_de_passe, _hachage_leurre())  # même durée de réponse
+    echecs = {
+        **echecs,
+        "adresses": {**echecs["adresses"], ip: ici + 1},
+        "inconnues": echecs["inconnues"] + (0 if connue else 1),
+    }
+    if u is None:
+        _echecs_sans_compte.pop(email, None)
+        _echecs_sans_compte[email] = echecs
+        if len(_echecs_sans_compte) > 10_000:
+            _echecs_sans_compte.pop(next(iter(_echecs_sans_compte)))
+    else:
+        u.preferences = {**(u.preferences or {}), "mdp_echecs": echecs}
+        await ctx.session.commit()  # l'exception que lève l'appelant annulerait le compteur
+    return False
+
+
+@cache
+def _hachage_leurre() -> str:
+    return hacher_mot_de_passe(jeton_opaque())
 
 
 def preparer_mfa(u: Utilisateur) -> dict[str, Any]:

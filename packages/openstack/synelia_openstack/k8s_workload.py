@@ -95,6 +95,12 @@ def _attendre_disparition(lire: Callable[[], Any], *, attente_s: float = 60.0) -
     )
 
 
+# Étiquettes des pods d'où le collecteur de journaux tire les champs `org` et `ressource` que lit
+# `victoria.extrait_logs` (docs/runbooks/journaux.md).
+ETIQUETTE_ORG = "synelia.cloud/org"
+ETIQUETTE_RESSOURCE = "synelia.cloud/ressource"
+
+
 class K8sWorkloadSimule:
     """Aucun cluster réel : simule namespaces et déploiements, instantanément."""
 
@@ -122,6 +128,7 @@ class K8sWorkloadSimule:
         lancement: list[str] | None = None,
         gid: int | None = None,
         planification: str | None = None,
+        etiquettes: dict[str, str] | None = None,
     ) -> None:
         return None
 
@@ -363,6 +370,7 @@ class K8sWorkloadReel(K8sWorkloadSimule):
         lancement: list[str] | None = None,
         gid: int | None = None,
         planification: str | None = None,
+        etiquettes: dict[str, str] | None = None,
     ) -> None:
         from kubernetes import client as k8s_client
 
@@ -408,7 +416,7 @@ class K8sWorkloadReel(K8sWorkloadSimule):
             else None,
         )
         gabarit = k8s_client.V1PodTemplateSpec(
-            metadata=k8s_client.V1ObjectMeta(labels={"app": nom}),
+            metadata=k8s_client.V1ObjectMeta(labels={**(etiquettes or {}), "app": nom}),
             spec=k8s_client.V1PodSpec(
                 containers=[conteneur],
                 restart_policy="Never" if planification else None,
