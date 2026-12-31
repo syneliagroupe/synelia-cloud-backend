@@ -27840,6 +27840,87 @@
         }
       }
     },
+    "/services/{serviceManageId}/identifiants-admin": {
+      "get": {
+        "tags": [
+          "Services managés"
+        ],
+        "operationId": "obtenirIdentifiantsAdminService",
+        "summary": "Identifiants administrateur de l’application installée",
+        "description": "Compte créé à l’installation (PrestaShop, Drive). `404` quand l’application demande de créer ce compte à la première visite (WordPress, analyse web) ; `409` tant que rien n’est installé.",
+        "x-rbac": "service.admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "serviceManageId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du service managé.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "utilisateur": {
+                      "type": "string",
+                      "example": "admin"
+                    },
+                    "motDePasse": {
+                      "type": "string",
+                      "description": "Mot de passe initial généré à l’installation."
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "Page de connexion de l’application.",
+                      "format": "uri"
+                    }
+                  },
+                  "required": [
+                    "utilisateur",
+                    "motDePasse",
+                    "url"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/services/{serviceManageId}/metriques": {
       "get": {
         "tags": [
@@ -47170,6 +47251,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "commandeOuverte": {
+            "type": "boolean",
+            "description": "Faux : la fiche se consulte, mais `souscrireService` refuse la commande (`422`, `non_porte`). Absent : inconnu."
           }
         },
         "required": [
@@ -54267,7 +54352,8 @@
             "type": "string"
           },
           "domaine": {
-            "type": "string"
+            "type": "string",
+            "description": "Domaine du client. Obligatoire pour WordPress, PrestaShop, l’analyse web et Drive, qui s’installent sur l’hébergement web de ce domaine ; `409` (`hebergement_requis`) s’il n’en a pas."
           },
           "sieges": {
             "type": "integer",

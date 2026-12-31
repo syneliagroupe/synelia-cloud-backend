@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from typing import Any
 
 from sqlalchemy import select
@@ -955,6 +956,34 @@ async def derouter_hote(
         await vps_pve.hote_pve.retirer_route(ctx, f"{hebergement_id}_{cle}")
 
 
+async def publier_hote(ctx: Contexte, hebergement_id: str, hote: str) -> None:
+    """Ouvre `hote` sur l'entrée publique, au-delà du load balancer partagé."""
+    from synelia.modules.projets import entree_dev01
+
+    ip = None
+    if vps_pve.ici(await _secrets(ctx, hebergement_id)):
+        ip = (await zone_vps_secrets(ctx)).get("paas_vip")
+    await asyncio.to_thread(entree_dev01.publier_site_web, hote, ip)
+
+
+async def attendre_reponse(ctx: Contexte, hebergement_id: str, hote: str) -> None:
+    """Attend que l'application réponde vraiment sur son VPS, à travers sa route Traefik. Dix
+    minutes : PrestaShop et Nextcloud s'installent au premier démarrage. Une page 4xx/5xx est
+    un échec : `docker compose up` réussit aussi quand l'application, elle, ne marche pas."""
+    vps = await acces_vps(ctx, hebergement_id)
+    commande = f"curl -fsS -o /dev/null -m 20 -H {shlex.quote(f'Host: {hote}')} http://127.0.0.1/"
+    for _ in range(60):
+        try:
+            await vps.executer(commande)
+            return
+        except Exception as exc:  # noqa: BLE001 — SSH, agent invité ou curl : on réessaie
+            dernier = str(exc)
+        await asyncio.sleep(10)
+    raise erreurs.amont_indisponible(
+        "hébergement", f"« {hote} » ne répond pas après son installation : {dernier[:200]}"
+    )
+
+
 def _ssh_encore_indisponible(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
@@ -1874,7 +1903,7 @@ _APPLICATIONS_PHP = {
     "grav",
 }
 _APPS_HTTPS_ENTREE = frozenset(
-    {"wordpress", "matomo", "bookstack", "moodle", "opencart", "grav", "dolibarr"}
+    {"wordpress", "prestashop", "matomo", "bookstack", "moodle", "opencart", "grav", "dolibarr"}
 )
 
 
@@ -1893,6 +1922,12 @@ def _slug_site(site_id: str) -> str:
     corrigé ici en premier, réutilisé depuis par `projets.service` pour le même besoin sur
     une VM de projet en cible `vm`)."""
     return slug_court(site_id)
+
+
+def dossier_admin_prestashop(site_id: str) -> str:
+    """PrestaShop refuse de servir son administration sous `/admin` et renomme alors le dossier
+    au hasard : sans nom posé d'avance, personne ne saurait où se connecter."""
+    return f"admin-{_slug_site(site_id)}"
 
 
 def _bookstack_app_key(secret: str) -> str:
@@ -2031,6 +2066,10 @@ def construire_site_stack(
       - DB_PASSWD={mot_de_passe}
       - PS_INSTALL_AUTO=1
       - PS_DOMAIN={hote}
+      - PS_ENABLE_SSL=1
+      - PS_LANGUAGE=fr
+      - PS_COUNTRY=ci
+      - PS_FOLDER_ADMIN={dossier_admin_prestashop(site_id)}
       - ADMIN_MAIL=admin@{hote}
       - ADMIN_PASSWD={mot_de_passe}
     volumes:
@@ -2709,9 +2748,13 @@ class ExecuteurSiteInstaller(Executeur):
             vps = await installer_stack(
                 ctx, hebergement, "site", site.id, compose, routage, fichiers
             )
-            await vps.executer(
-                f"chown -R 1000:1000 {_RACINE_SITES}/{site.id}/www 2>/dev/null || true"
-            )
+            if fichiers:
+                # Seulement ce que nous écrivons (statique, PHP nu). WordPress, PrestaShop et les
+                # autres remplissent leur `www` au démarrage, en www-data : le leur reprendre
+                # pendant la copie leur ôterait le droit d'écrire.
+                await vps.executer(
+                    f"chown -R 1000:1000 {_RACINE_SITES}/{site.id}/www 2>/dev/null || true"
+                )
             await depot_sites.definir_secrets(
                 ctx, site.id, {"application": application, "mot_de_passe": mdp}
             )
@@ -2727,13 +2770,8 @@ class ExecuteurSiteInstaller(Executeur):
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        from synelia.modules.projets import entree_dev01
-
         site = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        ip = None
-        if vps_pve.ici(await _secrets(ctx, site.hebergementId)):
-            ip = (await zone_vps_secrets(ctx)).get("paas_vip")
-        await asyncio.to_thread(entree_dev01.publier_site_web, site.hote, ip)
+        await publier_hote(ctx, site.hebergementId, site.hote)
         await depot_sites.definir_statut(ctx, site.id, "en_ligne")
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
