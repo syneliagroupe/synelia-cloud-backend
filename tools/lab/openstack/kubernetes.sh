@@ -9,6 +9,8 @@ set +u; . /opt/stack/devstack/openrc admin admin >/dev/null; set -u
 
 command -v k3s >/dev/null || curl -sfL https://get.k3s.io |
   INSTALL_K3S_VERSION=v1.31.5+k3s1 sh -s - --disable traefik,servicelb,metrics-server --write-kubeconfig-mode 600
+command -v helm >/dev/null || curl -fsSL https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz |
+  tar -xz -C /usr/local/bin --strip-components 1 linux-amd64/helm
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 until kubectl get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done
 kubectl label node --all openstack-control-plane=enabled --overwrite
@@ -23,6 +25,7 @@ install -m 600 -o stack -g stack $KUBECONFIG /opt/stack/.kube/config
 sudo -u stack /opt/stack/data/venv/bin/pip install -q "magnum-cluster-api==$pilote"
 crudini --set /etc/magnum/magnum.conf cluster_template kubernetes_allowed_network_drivers calico,cilium
 crudini --set /etc/magnum/magnum.conf cluster_template kubernetes_default_network_driver calico
+crudini --set /etc/magnum/magnum.conf nova_client api_version 2.15
 crudini --set /etc/magnum/magnum.conf certificates cert_manager_type x509keypair
 crudini --set /etc/magnum/magnum.conf trust cluster_user_trust True
 systemctl restart devstack@magnum-api devstack@magnum-cond
