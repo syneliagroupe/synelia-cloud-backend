@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Labo à trois nœuds, après `installer.sh` sur chacun. À jouer en root sur le premier.
 #   ./grappe.sh monter pve2 pve3    grappe, zone EVPN, partage, rôle, jeton, gabarit
-#   ./grappe.sh essai | panne       les pilotes contre cette grappe (grappe.py)
+#   ./grappe.sh essai | relance | panne   les pilotes contre cette grappe (grappe.py)
 # Pour une vraie grappe : docs/runbooks/proxmox-grappe.md.
 set -euo pipefail
 ICI=$(cd "$(dirname "$0")" && pwd)

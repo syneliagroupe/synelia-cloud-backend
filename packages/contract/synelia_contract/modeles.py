@@ -2814,6 +2814,10 @@ class PlageIp(BaseModel):
     attribuees: int
 
 
+class PlageLibre(BaseModel):
+    cidr: Annotated[str, Field(description="Un `/22` de `10.0.0.0/8`.")]
+
+
 class Groupe(BaseModel):
     ordre: int
     nom: str

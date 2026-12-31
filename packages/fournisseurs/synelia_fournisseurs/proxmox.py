@@ -299,6 +299,20 @@ class _Pve:
                 )
             time.sleep(1)
 
+    def _au_retour_du_noeud(self, vm_id: str, allumer: bool) -> None:
+        """Rallumer cette VM quand son nœud redémarre, ou la laisser éteinte : le dernier choix fait
+        au portail. Proxmox ignore ce réglage tant que la haute disponibilité surveille la VM : elle
+        a son propre état voulu, que l'allumage et l'extinction règlent aussi.
+
+        ponytail: une VM éteinte depuis son propre système se rallume au retour du nœud, faute de
+        pouvoir distinguer ce geste de l'arrêt du nœud ; l'éteindre au portail la laisse éteinte."""
+        self._api("PUT", self._qemu(vm_id) + "/config", onboot=int(allumer))
+
+    def _allumer(self, vm_id: str) -> None:
+        self._tache("POST", self._qemu(vm_id) + "/status/start")
+        self._attendre_etat(vm_id, "running")
+        self._au_retour_du_noeud(vm_id, True)
+
     def _proteger(self, vm_id: str) -> None:
         """Fait redémarrer la VM ailleurs si son nœud tombe. Il faut que son disque y soit : partagé
         (Ceph), ou répliqué (ZFS). Sur un disque local, la surveillance déplacerait une VM vers un
@@ -754,6 +768,7 @@ class VmProxmox(_Pve):
                 self._qemu(vm_id) + "/config",
                 cores=spec.gabarit.vcpu,
                 memory=spec.gabarit.ram_go * 1024,
+                onboot=1,  # cf. `_au_retour_du_noeud`
                 net0=_carte(pont, sous_reseau),
                 ipconfig0=None if sous_reseau else "ip=dhcp",
                 # Proxmox attend `sshkeys` encodé URL *dans* la valeur du formulaire.
@@ -836,12 +851,12 @@ class VmProxmox(_Pve):
     def action(self, vm_id: str, action: v.Action) -> None:
         if action == "redemarrage":
             return self._redemarrer(vm_id)
-        if action == "arret":
-            self._laisser_demarrer(vm_id)
-        cible = {"demarrage": "start", "arret": "shutdown"}[action]
-        params = {"forceStop": 1, "timeout": 120} if cible == "shutdown" else {}
-        self._tache("POST", self._qemu(vm_id) + f"/status/{cible}", **params)
-        self._attendre_etat(vm_id, "running" if cible == "start" else "stopped")
+        if action == "demarrage":
+            return self._allumer(vm_id)
+        self._laisser_demarrer(vm_id)
+        self._tache("POST", self._qemu(vm_id) + "/status/shutdown", forceStop=1, timeout=120)
+        self._attendre_etat(vm_id, "stopped")
+        self._au_retour_du_noeud(vm_id, False)
 
     def supprimer(self, vm_id: str) -> None:
         statut = self.statut(vm_id)
@@ -997,8 +1012,9 @@ class VmProxmox(_Pve):
             # Sans mémoire figée, la VM revient éteinte. `rollback?start=1` ne sert pas : il
             # lance l'allumage à part, sans qu'on puisse l'attendre.
             if self.statut(vm_id) == v.StatutVm.arretee:
-                self._tache("POST", self._qemu(vm_id) + "/status/start")
-                self._attendre_etat(vm_id, "running")
+                self._allumer(vm_id)
+            else:  # l'instantané a ramené le réglage du jour où il fut pris
+                self._au_retour_du_noeud(vm_id, True)
             return
         noeud, vmid = self._noeud_de(vm_id), vm_id.partition("/")[2]
         if self.statut(vm_id) != v.StatutVm.arretee:
@@ -1014,8 +1030,7 @@ class VmProxmox(_Pve):
             storage=self.cfg.stockage,
             pool=self.cfg.pool,
         )
-        self._tache("POST", self._qemu(vm_id) + "/status/start")
-        self._attendre_etat(vm_id, "running")
+        self._allumer(vm_id)
 
     def essayer_copie(self, vm_id: str, instantane_id: str) -> bool:
         n = self._noeud_de(vm_id)

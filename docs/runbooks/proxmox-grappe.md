@@ -145,6 +145,13 @@ capacité devient celle des trois nœuds.
 3. Les créations continuent sur les deux nœuds restants.
 4. Au retour du nœud, les VM ne reviennent pas seules. Répartir par la migration du portail.
 
+Quand un nœud redémarre, une VM allumée ou créée par le portail se rallume ; éteinte au portail, elle
+reste éteinte. C'est vrai aussi d'un nœud seul. Deux limites :
+
+- Une VM éteinte depuis son propre système se rallume avec son nœud. L'éteindre au portail.
+- Une VM créée avant cette version n'a pas le réglage. L'arrêter puis la démarrer au portail, ou, sur
+  son nœud : `qm set <vmid> --onboot 1`.
+
 Vider un nœud pour une maintenance : `ha-manager crm-command node-maintenance enable <nœud>`. Ses VM
 partent, et le portail n'y pose plus rien.
 
