@@ -9,6 +9,11 @@ encore `running`, colonne que l'exécutant n'écrit qu'à la fin) qu'il relève 
 Une compensation qui échoue laisse le travail `failed` avec `compensation_due` dans son
 `contexte` : relance et annulation la rejouent avant toute autre chose.
 
+Un exécutant qui meurt au milieu d'une étape n'a pas enregistré les serveurs qu'elle a créés. Ils
+portent la marque `<travail>/<étape>` (`synelia_kernel.marque`) : ils sont retrouvés par elle et
+supprimés avant que l'étape soit rejouée, ou d'office par le worker (`etape_interrompue` dans le
+`contexte`).
+
 Deux moteurs derrière la même façade :
 - `MoteurLocal` (par défaut, Vercel/dev) : exécute les étapes dans le processus, en ligne
   avant de répondre `202` quand `travaux_en_ligne` est vrai (fonctions serverless), sinon
@@ -44,6 +49,7 @@ from synelia_kernel.config import reglages
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 from synelia_kernel.journal import journal
+from synelia_kernel.marque import marquer
 
 from synelia import otel
 from synelia.deps.contexte import Contexte
@@ -104,6 +110,10 @@ class Executeur:
     """Par défaut : simulation — chaque étape réussit après `simulation_duree_etape_ms`."""
 
     compensable: bool = False
+    # Une étape crée des serveurs dont elle n'enregistre l'identifiant qu'à sa fin. Une étape qui
+    # valide elle-même cet identifiant en route ne doit pas le poser : on supprimerait un serveur
+    # connu (`projets.hote_pve.assurer_hote` nettoie derrière lui).
+    cree_serveurs: bool = False
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         ms = reglages().simulation_duree_etape_ms
@@ -362,6 +372,16 @@ async def _consigner_erreur_inattendue(
             delai = min(delai * 2, 60)
 
 
+async def purger_etape_interrompue(ctx: Contexte, travail: Travail) -> None:
+    from synelia.cibles import purger_travail
+
+    index = travail.contexte.get("etape_interrompue")
+    if index is None:
+        return
+    await purger_travail(ctx, travail, f"{travail.id}/{index}")
+    travail.contexte = {k: v for k, v in travail.contexte.items() if k != "etape_interrompue"}
+
+
 async def _compenser(ctx: Contexte, travail: Travail, index: int) -> bool:
     """Défait ce que le travail a créé. Faux si l'amont a refusé : la dette reste inscrite dans
     `contexte`, pour que la prochaine relance ou annulation la solde."""
@@ -369,12 +389,18 @@ async def _compenser(ctx: Contexte, travail: Travail, index: int) -> bool:
     if not ex.compensable:
         return True
     try:
+        if ex.cree_serveurs:
+            # D'abord : un réseau ou un pool ne se supprime pas tant qu'un serveur y reste.
+            from synelia.cibles import purger_travail
+
+            await purger_travail(ctx, travail, travail.id)
         await ex.compenser(ctx, travail, index)
     except Exception as exc:  # noqa: BLE001
         log.error("travail.compensation_echouee", travail=travail.id, erreur=str(exc))
         travail.contexte = {**travail.contexte, "compensation_due": True}
         return False
-    travail.contexte = {k: v for k, v in travail.contexte.items() if k != "compensation_due"}
+    soldees = {"compensation_due", "etape_interrompue"}
+    travail.contexte = {k: v for k, v in travail.contexte.items() if k not in soldees}
     return True
 
 
@@ -486,6 +512,10 @@ async def _executer(ctx: Contexte, travail: Travail) -> None:
     travail.statut = "running"
     travail.essai = (travail.essai or 0) + 1
     debut = maintenant()
+    if ex.cree_serveurs and depuis < len(taches) and taches[depuis]["statut"] == "running":
+        # Exécutant mort en pleine étape et travail repris sans passer par `relancer` (Temporal).
+        travail.contexte = {**travail.contexte, "etape_interrompue": depuis}
+        await purger_etape_interrompue(ctx, travail)
     await ctx.session.flush()
     for i in range(depuis, len(taches)):
         if await _doit_s_arreter(ctx, travail):
@@ -503,7 +533,8 @@ async def _executer(ctx: Contexte, travail: Travail) -> None:
         # chargés sur `travail`/`ctx` restent lisibles ensuite sans requête implicite.
         await ctx.session.commit()
         try:
-            message = await ex.etape(ctx, travail, i, taches[i]["nom"])
+            with marquer(f"{travail.id}/{i}"):
+                message = await ex.etape(ctx, travail, i, taches[i]["nom"])
         except PauseHumaine as pause:
             # Ni un succès ni un échec : le travail reste `running`, la tâche courante affiche
             # le message d'attente, et `attente` (interne, absent du contrat `TravailProvisioning`)
@@ -556,7 +587,8 @@ async def _executer(ctx: Contexte, travail: Travail) -> None:
             async with ctx.session.begin_nested():
                 await ex.terminer(ctx, travail)
         else:
-            await ex.terminer(ctx, travail)
+            with marquer(f"{travail.id}/{len(taches)}"):
+                await ex.terminer(ctx, travail)
     except Exception as exc:  # noqa: BLE001
         # Toutes les étapes affichées (progression UI à durée fixe) ont réussi, mais
         # `terminer()` est l'endroit où l'effet réel a lieu (ex. appliquer un déploiement K8s,
@@ -606,6 +638,15 @@ async def relancer(ctx: Contexte, travail: Travail) -> Travail:
             depuis = 0
         elif travail.statut == "rolled_back":
             depuis = 0
+    try:
+        await purger_etape_interrompue(ctx, travail)
+    except Exception as exc:
+        log.error("travail.purge_echouee", travail=travail.id, erreur=str(exc))
+        raise erreurs.amont_indisponible(
+            "nettoyage",
+            "Un serveur créé avant l'interruption n'a pas pu être supprimé : relancer maintenant "
+            "le créerait en double. Réessayez plus tard.",
+        ) from None
     for t in taches[depuis:]:
         t["statut"] = "pending"
         t.pop("message", None)

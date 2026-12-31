@@ -509,6 +509,7 @@ async def _cibles_initiales(ctx: Contexte, travail: Travail) -> None:
 @executeur("lb.create")
 class ExecuteurLbCreate(Executeur):
     compensable = True
+    cree_serveurs = True
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 1:

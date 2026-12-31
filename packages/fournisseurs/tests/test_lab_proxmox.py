@@ -29,6 +29,7 @@ from synelia_fournisseurs.proxmox import (
 )
 from synelia_fournisseurs.reseau import RegleFlux, SpecLb
 from synelia_kernel import erreurs
+from synelia_kernel.marque import marquer
 
 pytestmark = pytest.mark.skipif(not os.getenv("PVE_URL"), reason="PVE_URL absent : pas de labo")
 
@@ -94,6 +95,28 @@ def test_images_et_statut(cfg: ConfigProxmox, vm: str) -> None:
     assert cfg.modele_linux in {i.id for i in pil.images()}
     assert pil.statut(vm) == v.StatutVm.en_marche
     assert pil.statut(f"{cfg.noeud}/99999") == v.StatutVm.absente
+
+
+def test_marque_retrouve_un_clone_abandonne(cfg: ConfigProxmox, vm: str) -> None:
+    """Worker mort pendant le clone : la VM finit de naître sans lui, la marque la retrouve."""
+    pil = VmProxmox(cfg)
+    with marquer("essai-lab/1"):
+        posee = pil.creer(v.SpecVm("marquee", cfg.modele_linux or "", PETIT, reseau_id=cfg.pont))
+    vmid = int(pil._api("GET", "/cluster/nextid"))
+    pil._api(  # lancé, jamais attendu
+        "POST",
+        f"/nodes/{cfg.noeud}/qemu/{cfg.modele_linux}/clone",
+        newid=vmid,
+        name="abandonnee",
+        full=1,
+        storage=cfg.stockage,
+        pool=cfg.pool,
+        description="synelia:travail:essai-lab/2",
+    )
+    pil.supprimer_marquees("essai-lab")
+    assert pil.statut(posee.id) == v.StatutVm.absente
+    assert pil.statut(f"{cfg.noeud}/{vmid}") == v.StatutVm.absente
+    assert pil.statut(vm) == v.StatutVm.en_marche
 
 
 def test_invite_taille_et_internet(cfg: ConfigProxmox, vm: str) -> None:

@@ -346,6 +346,7 @@ async def kubeconfig_reel(ctx: Contexte, cluster: m.ClusterK8s) -> str | None:
 @executeur("k8s.create")
 class ExecuteurK8sCreate(Executeur):
     compensable = True
+    cree_serveurs = True
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
