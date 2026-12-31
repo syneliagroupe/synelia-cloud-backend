@@ -23134,8 +23134,8 @@
         ],
         "operationId": "basculerPra",
         "summary": "Déclencher une bascule",
-        "description": "Une bascule de test s’exécute en isolation sur le site de repli ; une bascule réelle coupe le site source et exige la saisie du nom exact du plan.",
-        "x-rbac": "dr.failover.real",
+        "description": "Une bascule de test redémarre la dernière copie de chaque machine du plan dans une machine temporaire sans réseau, sur la plateforme d’origine, puis la supprime : la production n’est pas touchée. Elle ne demande que `dr.failover.test`. Une bascule réelle coupe le site source, exige la saisie du nom exact du plan et le droit `dr.failover.real`.",
+        "x-rbac": "dr.failover.test",
         "parameters": [
           {
             "$ref": "#/components/parameters/Organisation"
