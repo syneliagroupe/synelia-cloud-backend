@@ -193,6 +193,15 @@ async def _ips_sinceres(ctx: Contexte, vm: m.Vm, p, sid: str) -> m.Vm:
     return await depot.modifier(ctx, vm.id, {"ips": [i.model_dump() for i in ips]})
 
 
+async def exiger_plan(ctx: Contexte, plan_id: str | None) -> None:
+    """Un `backupPlanId` inconnu afficherait une machine protégée que rien ne sauvegarde.
+    Dépôt déclaré ici : `sauvegarde.service` importe déjà ce module."""
+    if plan_id and await Depot("plan_sauvegarde", m.PlanSauvegarde).trouver(ctx, plan_id) is None:
+        raise erreurs.validation(
+            "Plan de sauvegarde inconnu.", champs={"backupPlanId": "Identifiant inexistant."}
+        )
+
+
 async def serveur_id(ctx: Contexte, vm_id: str, travail: Travail | None = None) -> str:
     """Identifiant Nova du serveur : dans les secrets de la VM (posé à la création), sinon le contexte du travail."""
     if travail and travail.contexte.get("serveur_id"):
@@ -553,7 +562,7 @@ class ExecuteurVmCompose(Executeur):
                             "diskGo": mac["diskGo"],
                             "nics": mac.get("nics") or 1,
                             "ip_privee": srv.ip_privee,
-                            "backupPlanId": mac.get("backupPlanId"),
+                            "backupPlanId": mac.get("backupPlanId") or None,
                         }
                     )
                     # À chaque serveur : si le suivant échoue, `compenser` détruit celui-ci.

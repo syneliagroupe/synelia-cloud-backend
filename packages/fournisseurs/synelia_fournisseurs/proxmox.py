@@ -174,6 +174,11 @@ class _Pve:
     def executer(self, vm_id: str, script: str, delai_s: float = _ATTENTE_TACHE_S) -> str:
         """Lance `script` en root et rend sa sortie. Attend que l'agent réponde (invité qui
         démarre) ; un code de sortie non nul est une erreur."""
+        if not script.isascii():
+            # Proxmox compte mal les octets d'une commande accentuée : au-delà de quelques
+            # caractères, l'agent attend la suite et ne répond plus. Constaté sur la 9.3.
+            b64 = base64.b64encode(script.encode()).decode()
+            script = f'exec /bin/sh -c "$(echo {b64} | base64 -d)"'
         fin = time.monotonic() + delai_s
         while True:
             try:
@@ -561,6 +566,14 @@ class VmProxmox(_Pve):
                 return False
             raise
         return any(s.get("name") == instantane_id for s in snaps)
+
+    def taille_instantane(self, vm_id: str, instantane_id: str) -> float | None:
+        """Celle de l'archive ; Proxmox ne mesure pas un instantané, qui vit dans le disque."""
+        if ":" not in instantane_id:
+            return None
+        archives = self._archives(vm_id.partition("/")[2])
+        octets = next((a.get("size") for a in archives if a.get("volid") == instantane_id), None)
+        return round(octets / 1e9, 1) if octets else None
 
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         if ":" in instantane_id:
@@ -1414,13 +1427,19 @@ class HoteProxmox(_Pve):
     capacites: frozenset[str] = frozenset()
 
     def creer(
-        self, nom: str, gabarit: Any, reseau_id: str | None, etiquettes: dict[str, str]
+        self,
+        nom: str,
+        gabarit: Any,
+        reseau_id: str | None,
+        etiquettes: dict[str, str],
+        source: str | None = None,
     ) -> dict[str, str]:
+        """`source` : une VM en marche à copier, disque compris, au lieu du gabarit Linux."""
         vms = VmProxmox(self.cfg, self._http)
         vm = vms.creer(
             v.SpecVm(
                 nom=nom,
-                image_id=self._modele_linux(),
+                image_id=source.partition("/")[2] if source else self._modele_linux(),
                 gabarit=gabarit,
                 reseau_id=reseau_id,
                 etiquettes=etiquettes,
@@ -1444,6 +1463,13 @@ class HoteProxmox(_Pve):
             enable=1,
             comment="synelia:hote",
         )
+
+    def redimensionner(self, hote_id: str, gabarit: Any) -> None:
+        """Processeurs et mémoire ne changent qu'au redémarrage ; le système agrandit alors
+        aussi sa partition au nouveau disque (cloud-init)."""
+        vms = VmProxmox(self.cfg, self._http)
+        vms.redimensionner(hote_id, gabarit)
+        vms.action(hote_id, "redemarrage")
 
     def mesurer(self, hote_id: str) -> dict[str, float] | None:
         s = self._api("GET", self._qemu(hote_id) + "/status/current") or {}
