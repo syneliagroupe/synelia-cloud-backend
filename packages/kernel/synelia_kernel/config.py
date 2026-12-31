@@ -91,6 +91,10 @@ class Reglages(BaseSettings):
     # Coût infra indicatif (FCFA / vCPU-mois) pour la marge par socle.
     cout_infra_vcpu_mois: int = 12000
 
+    # Cycle mensuel et relances lancés par l'horloge du worker (`synelia.planification`) : écrit
+    # aux clients, donc activé explicitement. `synelia planification` montre d'abord l'aperçu.
+    facturation_auto: bool = False
+
     # Passerelle OpenVPN créée avec chaque Espace (`espaces.openvpn`, étape `espace.create`).
     openvpn_actif: bool = True
     openvpn_image_id: str | None = None
