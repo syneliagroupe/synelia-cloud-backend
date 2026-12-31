@@ -26,7 +26,8 @@ async def travail(c: Any, r: Any) -> dict:
     return corps
 
 
-async def essai(app: Any) -> None:
+async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
+    """Client connecté et Espace sur ce Proxmox."""
     c = await client(app, "admin@synelia.cloud", "Synelia!2026")
     e = os.environ
     socle = await travail(
@@ -77,6 +78,15 @@ async def essai(app: Any) -> None:
     espaces = (await c.get("/espaces?parPage=200")).json()["donnees"]
     esp = next(x for x in espaces if x["code"] == "lab-pve")
     print("Espace :", esp["backendType"], esp["capacites"])
+    return c, esp
+
+
+async def fermer_espace(c: Any, esp: dict) -> None:
+    await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": "lab-pve"}))
+
+
+async def essai(app: Any) -> None:
+    c, esp = await ouvrir_espace(app)
     images = await c.get(f"/catalogue/images?espaceId={esp['id']}")
     print("Images :", images.status_code, images.text[:300])
     r = await c.post(
@@ -84,10 +94,12 @@ async def essai(app: Any) -> None:
         json={
             "espaceId": esp["id"],
             "nom": "web-01",
-            "imageId": e["PVE_MODELE_LINUX"],
+            "imageId": os.environ["PVE_MODELE_LINUX"],
             "vcpu": 1,
             "ramGo": 1,
             "diskGo": 10,
+            "ipPubliqueDemandee": True,
+            "hardware": {"scsiControllers": 1, "nics": 2, "usb": False, "secureBoot": False},
         },
     )
     await travail(c, r)
@@ -102,17 +114,35 @@ async def essai(app: Any) -> None:
         if x["ips"]:
             break
         await asyncio.sleep(3)
-    print("VM :", {k: x.get(k) for k in ("statut", "ips", "vcpu", "ramGo", "diskGo")})
+    print("VM :", {k: x.get(k) for k in ("statut", "ips", "hardware", "vcpu", "ramGo", "diskGo")})
     assert x["statut"] == "running" and x["ips"][0]["adresse"].startswith("10.79.0.")
+
+    async def ips() -> list[dict]:
+        return (await c.get("/ips?parPage=200")).json()["donnees"]
+
+    publique = next(i["adresse"] for i in x["ips"] if i["type"] == "publique")
+    ligne = next(i for i in await ips() if i["adresse"] == publique)
+    assert ligne["attachedTo"] == x["id"] and x["hardware"]["nics"] == 2
+    await travail(c, await c.put(f"/vms/{x['id']}/materiel", json={**x["hardware"], "nics": 1}))
+    corps = {"nom": "chaud", "avecMemoire": True}
+    await travail(c, await c.post(f"/vms/{x['id']}/instantanes", json=corps))
+    (snap,) = (await c.get(f"/vms/{x['id']}/instantanes")).json()
+    print("Instantané :", snap)
+    assert snap["avecMemoire"] and snap["tailleGo"] > 0
+    x = (await c.get(f"/vms/{x['id']}")).json()
+    print("VM :", x["statut"], x["ips"], x["hardware"])
+    assert x["hardware"]["nics"] == 1 and len(x["ips"]) == 2
     await travail(c, await c.delete(f"/vms/{x['id']}", params={"confirmation": "web-01"}))
-    await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": "lab-pve"}))
+    assert publique not in {i["adresse"] for i in await ips()}  # rendue avec la machine
+    await fermer_espace(c, esp)
     print("OK : Espace et VM créés puis supprimés par le portail.")
 
 
-async def principal() -> None:
+async def principal(essai: Any) -> None:
     app = creer_app()
     async with app.router.lifespan_context(app):
         await essai(app)
 
 
-asyncio.run(principal())
+if __name__ == "__main__":
+    asyncio.run(principal(essai))

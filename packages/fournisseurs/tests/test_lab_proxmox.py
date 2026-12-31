@@ -166,6 +166,46 @@ def test_instantane_restaure(cfg: ConfigProxmox, vm: str) -> None:
     assert not pil.instantane_utilisable(vm, ref)
 
 
+def test_instantane_avec_memoire(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    pil.executer(vm, "echo vive >/run/t")  # tmpfs : ne survit que si la mémoire est figée
+    ref = pil.instantane(vm, "chaud", memoire=True)
+    taille, memoire = pil.details_instantane(vm, ref)
+    assert memoire and taille > 0
+    pil.executer(vm, "rm /run/t")
+    pil.restaurer(vm, ref)
+    assert pil.statut(vm) == v.StatutVm.en_marche
+    assert pil.executer(vm, "cat /run/t").strip() == "vive"
+    pil.supprimer_instantane(vm, ref)
+    froid = pil.instantane(vm, "froid")
+    assert pil.details_instantane(vm, froid) == (0.0, False)
+    pil.restaurer(vm, froid)
+    assert pil.statut(vm) == v.StatutVm.en_marche  # rallumée après la restauration
+    pil._attendre_ip(vm)
+    pil.supprimer_instantane(vm, froid)
+
+
+def test_cartes_reseau(cfg: ConfigProxmox, vm: str) -> None:
+    pil, res = VmProxmox(cfg), ReseauProxmox(cfg)
+    pil._attendre_ip(vm)
+    compte = "cloud-init status --wait >/dev/null; ip -4 -o addr | grep -c 'inet 10.77.0.'"
+    ip = res.reserver_ip({}, "203.0.113.21/24@203.0.113.1")
+    pil.cartes_reseau(vm, 2)
+    privee = pil._attendre_ip(vm)
+    assert pil.executer(vm, compte).strip() == "2"
+    res.associer_ip(ip["id"] or "", vm)
+    pil._attendre_ip(vm)
+    assert pil.executer(vm, compte).strip() == "2"
+    assert "203.0.113.21" in pil.executer(vm, "ip -4 -o addr")
+    assert pil.ip_privee(vm) == privee
+    pil.cartes_reseau(vm, 1)
+    pil._attendre_ip(vm)
+    assert pil.executer(vm, compte).strip() == "1"
+    assert "203.0.113.21" in pil.executer(vm, "ip -4 -o addr")  # l'IP publique est restée
+    res.dissocier_ip(ip["id"] or "", vm)
+    pil._attendre_ip(vm)
+
+
 def test_sauvegarde_vzdump(cfg: ConfigProxmox, vm: str) -> None:
     pil = VmProxmox(cfg)
     pil.executer(vm, "echo archive >/root/t; sync")

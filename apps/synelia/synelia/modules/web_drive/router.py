@@ -20,26 +20,6 @@ from synelia.travaux import demarrer_travail
 router = APIRouter(prefix="/web/drive", tags=["Web Cloud — drive"])
 
 
-def _nouveau(domaine: str, palier: str, sieges: int | None) -> m.Drive:
-    p = service.palier(palier)
-    return m.Drive(
-        id=nouvel_id(),
-        domaine=domaine,
-        actif=False,
-        palier=palier,
-        solutionOSS="nextcloud",
-        hote=f"drive.{domaine}",
-        sieges=m.Sieges(attribues=0, souscrits=sieges or p["sieges"]),
-        quota=m.Quota1(utiliseGo=0.0, totalGo=100.0),
-        partage=m.Partage(
-            externeAutorise=True, motDePasseObligatoire=False, expirationJours=30, liensActifs=0
-        ),
-        versionsFichiers=m.VersionsFichiers(actif=True, retentionJours=30),
-        corbeille=m.Corbeille(retentionJours=30, tailleGo=50.0),
-        prixSiege=p["prixSiege"],
-    )
-
-
 def _sieges_souscrits(drive: m.Drive, souscrits: int) -> dict[str, int]:
     """Un siège occupé ne se désouscrit pas : il se retire d'abord. Le plafond du palier ne
     joue qu'à la hausse, pour qu'un drive déjà au-dessus puisse toujours redescendre."""
@@ -84,7 +64,7 @@ async def activer_drive(
     corps: m.WebDrivePostRequest, ctx: Contexte = Depends(exige("marketplace.subscribe"))
 ) -> Any:
     await depot.exiger_nom_libre(ctx, corps.domaine)
-    drive = _nouveau(corps.domaine, corps.palier, corps.sieges)
+    drive = service.construire_drive(corps.domaine, corps.palier, corps.sieges)
     await depot.creer(ctx, drive)
     await journaliser(
         ctx,
