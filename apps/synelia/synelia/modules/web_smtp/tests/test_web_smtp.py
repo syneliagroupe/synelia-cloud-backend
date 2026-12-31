@@ -172,6 +172,12 @@ async def test_authentification_relue_dans_le_dns(client_org, monkeypatch):
     r = await client_org.patch("/v1/web/smtp", json=corps)
     assert r.json()["authentification"]["spf"] == "invalide"
     assert await etat() == dns["moyen.ci"]
-    # DNS en panne : le dernier état enregistré, pas un état inventé.
+    # DNS en panne : le dernier état lu, y compris après un redémarrage ; jamais celui
+    # d'autres domaines.
+    lu = dict(dns["moyen.ci"])
     dns.clear()
-    assert await etat() == {"spf": "valide", "dkim": "valide", "dmarc": "p=reject"}
+    assert await etat() == lu
+    service._relus.clear()
+    assert await etat() == lu
+    await client_org.patch("/v1/web/smtp", json={"domainesAutorises": ["neuf.ci"]})
+    assert await etat() == {"spf": "absent", "dkim": "absent", "dmarc": ""}
