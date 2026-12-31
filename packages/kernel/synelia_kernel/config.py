@@ -119,6 +119,10 @@ class Reglages(BaseSettings):
     seed_admin_mot_de_passe: str | None = "Synelia!2026"
     seed_organisation: str = "Synelia (démo)"
     seed_demo: bool = True
+    # Services managés (`/services`) ouverts à la commande, par slug du catalogue. Vide : tous
+    # fermés, parce que souscrire n'installe rien. N'ouvrir un slug que si son installation est
+    # réellement assurée. Sans objet dans la démo simulée, où tout est ouvert.
+    services_ouverts: list[str] = Field(default_factory=list)
     # Démo multi-socle (`synelia.graine`) posée au démarrage d'une base neuve.
     graine_demo: bool = False
 

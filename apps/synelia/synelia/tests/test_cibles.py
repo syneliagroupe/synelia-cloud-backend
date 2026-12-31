@@ -116,6 +116,24 @@ async def test_socle_declare_affecte_et_plages(client_org):
     s = socles[b["id"]]
     assert s["ipPubliquesLibres"] == 13 and "vm.instantane" not in s["capacites"]
 
+    # Le site d'un Espace est celui de son socle : un écart est refusé et n'enregistre rien.
+    for choix in ({"backendId": b["id"]}, {}):
+        r = await c.post(
+            "/v1/espaces",
+            qui="org",
+            json={
+                "code": "mauvais-site",
+                "offerId": "x",
+                "site": "GBM",
+                "cidr": "10.41.0.0/24",
+                "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},
+                **choix,
+            },
+        )
+        assert r.status_code == 422 and "site" in r.json()["champs"], r.text
+    espaces = (await c.get("/v1/espaces", qui="org")).json()["donnees"]
+    assert all(x["code"] != "mauvais-site" for x in espaces)
+
     # Un Espace créé sur ce socle porte son type et son isolation.
     r = await c.post(
         "/v1/espaces",

@@ -67,7 +67,8 @@ Tout l'univers Infrastructure provisionne de vraies ressources OpenStack (`SYNEL
 VM/Espaces/Kubernetes/LB/Réseau/Volumes/Bases/Buckets, Web Cloud (DNS Designate, SSL, hébergements réels avec
 Docker+Traefik, messagerie Zimbra, relais SMTP réel) et le PaaS (`projets` cible `k8s` sur Magnum, cible `vm`
 sur une VM dédiée). La facturation produit de vraies factures et les notifie par email. Restent simulés par
-décision : `services_manages` (phase 7 non construite), le registrar de domaines (pas de partenaire TLD), et
+décision : `services_manages` (phase 7 non construite ; commande refusée hors démo simulée, sauf slugs de
+`SYNELIA_SERVICES_OUVERTS`), le registrar de domaines (pas de partenaire TLD), et
 le pipeline `/applications`+`/deploiements`. Sauvegardes/PRA échouent honnêtement (Karbor absent du lab).
 Détails et historique : [`docs/runbooks/lab-openstack.md`](docs/runbooks/lab-openstack.md).
 
