@@ -102,15 +102,16 @@ def copies(pil: VmProxmox, i: str) -> list[dict]:
 
 def copier(pil: VmProxmox, i: str) -> None:
     """Demande la réplication maintenant et l'attend, sur les deux autres nœuds."""
-    avant = int(time.time())
-    for j in copies(pil, i):
-        subprocess.run(  # noqa: S603, S607 — au portail, seule l'horloge de Proxmox la lance
-            ["ssh", f"root@{pil._noeud_de(i)}", f"pvesr schedule-now {j['id']}"], check=True
-        )
-    fin = time.monotonic() + 300
-    while not all(int(j.get("last_sync") or 0) >= avant - 1 for j in copies(pil, i)):
+    avant, fin = int(time.time()), time.monotonic() + 420
+    while tard := [j for j in copies(pil, i) if int(j.get("last_sync") or 0) < avant - 1]:
         if time.monotonic() > fin:
-            raise SystemExit(f"ÉCHEC : copies de {i} : {copies(pil, i)}")
+            raise SystemExit(f"ÉCHEC : copies de {i} : {tard}")
+        for j in tard:  # refusé tant qu'une copie de cette VM tourne
+            subprocess.run(  # noqa: S603, S607 — au portail, seule l'horloge de Proxmox la lance
+                ["ssh", f"root@{pil._noeud_de(i)}", f"pvesr schedule-now {j['id']}"],
+                check=False,
+                capture_output=True,
+            )
         time.sleep(3)
     exiger(len(copies(pil, i)) == 2, f"{i} copiée sur les deux autres nœuds")
 
