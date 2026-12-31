@@ -1,0 +1,92 @@
+"""`PiloteMetriques` : ce que chaque socle rend, dans les mêmes unités."""
+
+from __future__ import annotations
+
+import time
+
+import httpx
+import pytest
+from synelia_fournisseurs import PiloteMetriques, SpecMesure, metriques
+from synelia_fournisseurs.metriques import MetriquesOpenStack, MetriquesProxmox, MetriquesSimulees
+from synelia_fournisseurs.proxmox import ConfigProxmox
+from synelia_openstack.compute import ComputeOpenStack
+
+
+def _proxmox(repondre) -> MetriquesProxmox:
+    cfg = ConfigProxmox("https://pve:8006/api2/json", "root@pam!t", "s", "pve")
+    client = httpx.Client(base_url=cfg.url, transport=httpx.MockTransport(repondre))
+    return MetriquesProxmox(cfg, client)
+
+
+def test_proxmox_historique_et_releve() -> None:
+    t = time.time() // 3600 * 3600
+
+    def pve(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/rrddata"):
+            assert "/qemu/104/" in req.url.path
+            point = {"cpu": 0.5, "mem": 1e9, "maxmem": 4e9, "netin": 2e6}
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"time": t},  # pas encore rempli
+                        {"time": t - 3600, **point},
+                        {"time": t - 3000, **point, "cpu": 0.7},
+                        {"time": t - 3 * 86400, **point},  # hors de la fenêtre
+                    ]
+                },
+            )
+        assert req.url.path.endswith("/agent/get-fsinfo")
+        fs = [
+            {"type": "ext4", "used-bytes": 30, "total-bytes": 100},
+            {"type": "squashfs", "used-bytes": 9, "total-bytes": 9},
+        ]
+        return httpx.Response(200, json={"data": {"result": fs}})
+
+    p = _proxmox(pve)
+    assert isinstance(p, PiloteMetriques)
+    spec = SpecMesure("vm", "pve/104", vcpu=2)
+    h = p.historique(spec, "24h")
+    assert h["cpu"] == [(t - 3600, pytest.approx(60))]  # deux points de la même heure
+    assert h["ram"] == [(t - 3600, 25)] and h["reseau_entrant"] == [(t - 3600, 2)]
+    r = p.releve(spec)
+    assert r["disque"] == 30 and r["cpu"] == pytest.approx(70)
+    assert set(p.releve(SpecMesure("lb", "pve/104"))) == {"reseau_entrant"}
+    assert p.releve(SpecMesure("vm", "pve/104", actif=False)) == {}
+
+
+def test_proxmox_vm_disparue_ou_agent_muet() -> None:
+    p = _proxmox(lambda _r: httpx.Response(500, json={"message": "VM 104 does not exist"}))
+    assert p.releve(SpecMesure("vm", "pve/104")) == {}
+    assert not any(p.historique(SpecMesure("vm", "pve/104"), "24h").values())
+
+
+def test_openstack_deux_diagnostics(monkeypatch) -> None:
+    ns = metriques.DELTA_S * 1e9
+    releves = iter(
+        [
+            {"cpu0_time": 0, "tap_rx": 0, "memory-actual": 100, "memory-unused": 75},
+            {"cpu0_time": ns, "tap_rx": 6e5, "memory-actual": 100, "memory-unused": 75},
+        ]
+    )
+    monkeypatch.setattr(ComputeOpenStack, "__init__", lambda self: None)
+    monkeypatch.setattr(ComputeOpenStack, "diagnostics", lambda self, _id: next(releves))
+    monkeypatch.setattr(metriques.time, "sleep", lambda _s: None)
+    r = MetriquesOpenStack().releve(SpecMesure("vm", "srv", vcpu=2))
+    assert r == {"cpu": pytest.approx(50), "ram": 25, "reseau_entrant": pytest.approx(1)}
+
+
+@pytest.mark.parametrize("genre", ["vm", "lb", "service"])
+def test_simulateur_plausible_et_stable(genre) -> None:
+    p, spec = MetriquesSimulees(), SpecMesure(genre, "a")
+    assert isinstance(p, PiloteMetriques)
+    for fenetre, n in (("24h", 24), ("7j", 7), ("30j", 30)):
+        h = p.historique(spec, fenetre)
+        assert set(h) == p.portees[genre] and all(len(x) == n for x in h.values())
+        assert all(v >= 0 for x in h.values() for _, v in x)
+        assert [v for _, v in p.historique(SpecMesure(genre, "b"), fenetre)["reseau_entrant"]] != [
+            v for _, v in h["reseau_entrant"]
+        ]
+        assert len({v for _, v in h["reseau_entrant"]}) > 1
+    assert p._valeur(spec, "cpu", 1e9) == MetriquesSimulees()._valeur(spec, "cpu", 1e9)
+    assert p.releve(SpecMesure(genre, "a", actif=False)) == {}

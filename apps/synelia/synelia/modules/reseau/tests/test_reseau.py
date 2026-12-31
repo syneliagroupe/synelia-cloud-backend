@@ -470,7 +470,10 @@ async def test_cycle_load_balancer(client):
     assert r.status_code == 200 and len(r.json()["reglesL7"]) == 1
 
     r = await client.get(f"/v1/load-balancers/{lbid}/metriques")
-    assert r.status_code == 200 and r.json()["series"] == []
+    assert r.status_code == 200, r.text
+    series = {s["metrique"]: s for s in r.json()["series"]}
+    assert set(series) == {"rps", "latence_p95", "erreurs_5xx", "connexions", "reseau_entrant"}
+    assert all(len(s["points"]) == 24 for s in series.values())
 
     r = await client.delete(f"/v1/load-balancers/{lbid}", params={"confirmation": "lb-api-2"})
     assert r.status_code == 204
