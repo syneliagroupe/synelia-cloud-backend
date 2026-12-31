@@ -278,6 +278,38 @@ def drive() -> None:
     visite(d["hote"], '"installed":true', "/status.php", 420)
 
 
+def services() -> None:
+    """Les services managés qui s'installent vraiment, commandés un par un puis résiliés. Demande
+    SYNELIA_SERVICES_OUVERTS (posé par `web.sh`)."""
+    for slug, chemin, attendu in (
+        ("wordpress", "/wp-admin/install.php", "wordpress"),
+        ("analytics-web", "/", "matomo"),
+        ("prestashop", "/", "prestashop"),
+        ("drive-pro", "/status.php", '"installed":true'),
+    ):
+        fiche = api("GET", f"/catalogue/services/{slug}")
+        corps = {"catalogSlug": slug, "nom": slug, "mode": fiche["mode"], "site": "GBM"}
+        corps |= {"palier": fiche["paliers"][0]["code"], "domaine": DOMAINE}
+        api("POST", "/services", json=corps)
+        sv = next(x for x in liste("/services") if x["nom"] == slug)
+        assert sv["statut"] == "operationnel", sv
+        visite(sv["domaine"], attendu, chemin)
+        api("DELETE", f"/services/{sv['id']}", params={"confirmation": slug})
+        absent_ou_accueil(sv["domaine"], attendu, chemin)
+
+
+def absent_ou_accueil(hote: str, attendu: str, chemin: str) -> None:
+    """Résilié, le nom retombe sur rien, ou sur le site d'accueil de l'hébergement."""
+    fin = time.time() + 40
+    while time.time() < fin:
+        r = httpx.get(f"http://{etat['vip']}{chemin}", headers={"Host": hote}, timeout=30)
+        if attendu.lower() not in r.text.lower():
+            print(f"  http://{hote} : résilié ({r.status_code})", flush=True)
+            return
+        time.sleep(3)
+    raise AssertionError(f"{hote} sert encore l'application")
+
+
 def sauvegarde() -> None:
     plan = next(p for p in liste(f"/web/backup?hebergementId={etat['heb']}"))
     p = f"/web/backup/{plan['id']}"
