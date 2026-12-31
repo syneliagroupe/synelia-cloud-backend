@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import date, timedelta
 from typing import Any
 
@@ -8,12 +9,12 @@ from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db.modeles import Ressource, Travail
 from synelia_kernel import erreurs
-from synelia_kernel.dates import maintenant
-from synelia_openstack.registrar import RegistrarSimule
+from synelia_kernel.dates import depuis_iso, iso, maintenant
+from synelia_openstack.registrar import CommandeIncertaine, RegistrarSimule
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
-from synelia.travaux import Executeur, executeur
+from synelia.travaux import Executeur, PauseHumaine, executeur, reprendre_apres_pause
 
 depot = Depot("web_domaine", m.Domaine, libelle="Domaine", champ_nom="nom")
 
@@ -37,6 +38,20 @@ def amont() -> RegistrarSimule:
     from synelia_openstack.registrar import choisir_registrar
 
     return choisir_registrar()
+
+
+_NOM_DOMAINE = re.compile(
+    r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}", re.IGNORECASE
+)
+
+
+def exiger_nom_valide(nom: str) -> None:
+    """Le nom part tel quel dans les adresses appelées chez le registrar."""
+    if not _NOM_DOMAINE.fullmatch(nom):
+        raise erreurs.validation(
+            "Nom de domaine invalide.",
+            {"nom": "Lettres sans accent, chiffres et tirets, avec une extension."},
+        )
 
 
 async def exiger_nom_libre_global(ctx: Contexte, nom: str) -> None:
@@ -96,47 +111,180 @@ async def appliquer_dns_entree_domaine(ctx: Contexte, nom: str) -> None:
     if not ip or not cname:
         return
     reg = amont()
-    if not reg.domaine_sous_gestion(nom):
+    if not await asyncio.to_thread(reg.domaine_sous_gestion, nom):
         return
     await asyncio.to_thread(reg.configurer_enregistrements_entree, nom, ip, cname)
 
 
-@executeur("domaine.commander")
-class ExecuteurDomaineCommander(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        d = await depot.obtenir(ctx, travail.cible_id or "")
-        annees = _duree_annees(travail)
-        reg = amont()
-        if reg.domaine_sous_gestion(d.nom):
-            resultat: dict[str, Any] = {}
-        else:
-            resultat = reg.commander(d.nom, annees)
-        if resultat.get("code_auth"):
-            await depot.definir_secrets(ctx, d.id, {"code_auth": resultat["code_auth"]})
-        await appliquer_dns_entree_domaine(ctx, d.nom)
-        await depot.remplacer(
-            ctx,
-            d.id,
-            d.model_copy(
-                update={"expiration": expiration_dans(annees), "provisionnement": "automatique"}
-            ),
+TYPES_ENREGISTREMENT = ("domaine.commander", "domaine.transferer")
+ETAPES_COMMANDE = [
+    {"nom": "Vérifier la demande", "dureeS": 3},
+    {"nom": "Passer la commande au registrar", "dureeS": 20},
+    {"nom": "Attendre la confirmation du registre", "dureeS": 600},
+]
+ETAPES_TRANSFERT = [*ETAPES_COMMANDE[:2], {**ETAPES_COMMANDE[2], "dureeS": 5 * 86400}]
+DELAI_SUIVI = timedelta(minutes=5)
+
+
+async def exiger_enregistrement_termine(ctx: Contexte, domaine_id: str) -> None:
+    r = await ctx.session.execute(
+        select(Travail.id).where(
+            Travail.cible_id == domaine_id,
+            Travail.type.in_(TYPES_ENREGISTREMENT),
+            Travail.statut.in_(("queued", "running")),
+        )
+    )
+    if r.first() is not None:
+        raise erreurs.conflit(
+            "La commande ou le transfert de ce domaine est encore en cours chez le registre.",
+            code="enregistrement_en_cours",
         )
 
 
-@executeur("domaine.transferer")
-class ExecuteurDomaineTransferer(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+async def reprendre_suivis(ctx: Contexte) -> None:
+    """Relance le suivi des commandes en attente du registre, au plus une fois par
+    `DELAI_SUIVI` — à la lecture, comme `kubernetes.reconcilier_statut`.
+
+    ponytail: sans lecture, un transfert abouti reste affiché « en cours » ; l'appeler depuis
+    une tâche planifiée si cela gêne."""
+    ids = (
+        await ctx.session.execute(
+            select(Travail.id).where(
+                Travail.org_id == ctx.org_id,
+                Travail.type.in_(TYPES_ENREGISTREMENT),
+                Travail.statut == "running",
+            )
+        )
+    ).scalars()
+    for id_ in ids.all():
+        # Verrou de ligne : deux lectures simultanées ne reprennent pas deux fois le même suivi.
+        travail = await ctx.session.get(
+            Travail, id_, with_for_update={"skip_locked": True}, populate_existing=True
+        )
+        attente = (travail.contexte or {}).get("attente") if travail else None
+        if not attente or depuis_iso(attente["verifieLe"]) + DELAI_SUIVI > maintenant():
+            continue
+        travail.contexte = {k: v for k, v in travail.contexte.items() if k != "attente"}
+        await reprendre_apres_pause(ctx, travail, attente["etapeIndex"])
+
+
+class ExecuteurEnregistrement(Executeur):
+    """Commande et transfert : même parcours, seul l'appel de commande change.
+
+    `travail.contexte["commande"]` rend la relance sûre : absent, rien n'a été commandé ;
+    `"envoi"`, l'issue de l'envoi est inconnue ; sinon l'identifiant de la commande, ou
+    `"compte"` pour un nom déjà détenu par le compte registrar (rien à acheter)."""
+
+    transfert = False
+
+    async def commander(self, ctx: Contexte, travail: Travail, d: m.Domaine) -> dict[str, Any]:
+        return await asyncio.to_thread(amont().commander, d.nom, _duree_annees(travail))
+
+    async def _noter(self, ctx: Contexte, travail: Travail, **champs: Any) -> None:
+        """Validé tout de suite : une commande payée doit survivre à un arrêt du processus."""
+        contexte = {**travail.contexte, **champs}
+        travail.contexte = {k: v for k, v in contexte.items() if v is not None}
+        await ctx.session.commit()
+
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        await super().etape(ctx, travail, index, nom)
+        if travail.contexte.get("retire"):
+            await self._remettre(ctx, travail)
         d = await depot.obtenir(ctx, travail.cible_id or "")
-        code_auth = (travail.entree or {}).get("codeAuth", "")
-        reg = amont()
-        if reg.domaine_sous_gestion(d.nom):
-            resultat: dict[str, Any] = {}
-        else:
-            resultat = reg.transferer(d.nom, code_auth)
+        if index == 1:
+            return await self._passer_commande(ctx, travail, d)
+        if index == 2:
+            await self._attendre_registre(ctx, travail, d)
+        return None
+
+    async def _remettre(self, ctx: Contexte, travail: Travail) -> None:
+        """Relance d'une commande refusée : le domaine retiré revient, si son nom est libre."""
+        ligne = await depot.ligne(ctx, travail.cible_id or "", inclure_supprimes=True)
+        if ligne is None:
+            raise erreurs.introuvable("Domaine", travail.cible_id)
+        await exiger_nom_libre_global(ctx, ligne.nom or "")
+        ligne.supprime_le = None
+        await self._noter(ctx, travail, retire=None)
+
+    async def _retirer(self, ctx: Contexte, travail: Travail) -> None:
+        """Un nom que le registrar n'a pas vendu ne reste pas au portefeuille du client."""
+        await depot.supprimer(ctx, travail.cible_id or "", logique=True)
+        await self._noter(ctx, travail, commande=None, retire=True)
+
+    async def _passer_commande(self, ctx: Contexte, travail: Travail, d: m.Domaine) -> str | None:
+        commande = travail.contexte.get("commande")
+        if commande and commande != "envoi":
+            return None  # relance : déjà commandé, ne pas payer deux fois
+        try:
+            if commande == "envoi" and self.transfert:
+                raise CommandeIncertaine  # un transfert en cours se voit déjà dans le compte
+            if await asyncio.to_thread(amont().domaine_sous_gestion, d.nom):
+                await self._noter(ctx, travail, commande="compte")
+                return "Domaine déjà détenu : aucune commande passée."
+            if commande == "envoi":
+                raise CommandeIncertaine
+            await self._noter(ctx, travail, commande="envoi")
+            resultat = await self.commander(ctx, travail, d)
+        except CommandeIncertaine:
+            raise
+        except Exception:
+            if commande != "envoi":
+                await self._retirer(ctx, travail)
+            raise
+        await self._noter(ctx, travail, commande=resultat["id"])
         if resultat.get("code_auth"):
             await depot.definir_secrets(ctx, d.id, {"code_auth": resultat["code_auth"]})
-        await appliquer_dns_entree_domaine(ctx, d.nom)
-        await depot.remplacer(ctx, d.id, d.model_copy(update={"provisionnement": "automatique"}))
+        return f"Commande {resultat['id']}"
+
+    async def _attendre_registre(self, ctx: Contexte, travail: Travail, d: m.Domaine) -> None:
+        commande = travail.contexte.get("commande")
+        if commande == "compte":
+            return
+        try:
+            suivi = await asyncio.to_thread(
+                amont().suivre, d.nom, commande, transfert=self.transfert
+            )
+        except erreurs.AppError:
+            # Un registrar muet ne dit rien de la commande : on redemandera.
+            message, etat = "Le registrar ne répond pas, nouvelle vérification à venir.", "en_cours"
+        else:
+            message, etat = suivi.message, suivi.etat
+        if etat == "echec":
+            await self._retirer(ctx, travail)
+            raise erreurs.conflit(message, code="enregistrement_refuse")
+        if etat == "en_cours":
+            raise PauseHumaine(message, {"verifieLe": iso(), "sansPush": True})
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        d = await depot.obtenir(ctx, travail.cible_id or "")
+        # Un domaine transféré garde ses serveurs de noms : ne pas toucher à son site.
+        if not self.transfert or travail.contexte.get("commande") == "compte":
+            await appliquer_dns_entree_domaine(ctx, d.nom)
+        expiration = await asyncio.to_thread(amont().expiration, d.nom)
+        await depot.modifier(
+            ctx,
+            d.id,
+            {
+                "expiration": (expiration or expiration_dans(_duree_annees(travail))).isoformat(),
+                "provisionnement": "automatique",
+            },
+        )
+
+
+@executeur("domaine.commander")
+class ExecuteurDomaineCommander(ExecuteurEnregistrement):
+    pass
+
+
+@executeur("domaine.transferer")
+class ExecuteurDomaineTransferer(ExecuteurEnregistrement):
+    transfert = True
+
+    async def commander(self, ctx: Contexte, travail: Travail, d: m.Domaine) -> dict[str, Any]:
+        secrets = await depot.secrets(ctx, d.id)
+        # Repli : transferts ouverts avant que le code ne soit chiffré avec la ressource.
+        code = secrets.get("code_auth_entrant") or (travail.entree or {}).get("codeAuth", "")
+        return await asyncio.to_thread(amont().transferer, d.nom, code)
 
 
 @executeur("domaine.renouveler")

@@ -271,6 +271,8 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
             travail.taches = copy.deepcopy(taches)
             travail.contexte = {**travail.contexte, "attente": {"etapeIndex": i, **pause.donnees}}
             await ctx.session.flush()
+            if pause.donnees.get("sansPush"):  # attente d'un tiers : personne n'a à agir
+                return
             if travail.type == "ia.flux.executer":
                 approbateurs = {"org_id": travail.org_id, "action": "ia.flow.write"}
             else:

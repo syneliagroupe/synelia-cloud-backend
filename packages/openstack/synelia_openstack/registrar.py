@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from typing import Any
+from datetime import date
+from typing import Any, Literal, NamedTuple
 
 import httpx
 from synelia_kernel import erreurs
@@ -17,6 +18,28 @@ ENV_APPSECRET = "SYNELIA_OVH_APPSECRET"
 ENV_CONSUMERKEY = "SYNELIA_OVH_CONSUMERKEY"
 
 OCCUPES = {"google.com", "synelia.ci"}
+
+
+class Suivi(NamedTuple):
+    """Où en est une commande passée : le registre répond en minutes (création) ou en jours
+    (transfert), jamais dans la réponse à la commande."""
+
+    etat: Literal["en_cours", "termine", "echec"]
+    message: str = ""
+
+
+class CommandeIncertaine(erreurs.AppError):
+    """La validation du panier n'a pas eu de réponse exploitable : la commande existe peut-être.
+    Ne jamais recommander sans vérification, elle serait payée deux fois."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "commande_incertaine",
+            424,
+            "Le registrar n'a pas confirmé la commande. Le support doit vérifier si elle existe "
+            "avant toute nouvelle tentative.",
+            integration="registrar",
+        )
 
 
 class RegistrarSimule:
@@ -32,6 +55,13 @@ class RegistrarSimule:
 
     def transferer(self, nom: str, code_auth: str) -> dict[str, Any]:
         return {"id": f"dom-{nouvel_id()[:8]}", "code_auth": jeton_opaque(12)}
+
+    def suivre(self, nom: str, commande_id: str, *, transfert: bool) -> Suivi:
+        return Suivi("termine")
+
+    def expiration(self, nom: str) -> date | None:
+        """Échéance connue du registre, ou `None` si l'amont ne la donne pas."""
+        return None
 
     def renouveler(self, nom: str, duree_annees: int) -> None:
         return None
@@ -80,6 +110,7 @@ class RegistrarOvh(RegistrarSimule):
         *,
         accepter_400: bool = False,
         accepter_404: bool = False,
+        commande: bool = False,
     ) -> Any:
         import json as _json
 
@@ -111,79 +142,149 @@ class RegistrarOvh(RegistrarSimule):
                 timeout=30,
             )
         except httpx.HTTPError as exc:
+            if commande:
+                raise CommandeIncertaine from exc
             raise erreurs.amont_indisponible("registrar", str(exc)) from exc
         if r.status_code >= 400:
             if accepter_400 and r.status_code == 400:
                 return None
             if accepter_404 and r.status_code == 404:
                 return None
+            if commande and r.status_code >= 500:
+                raise CommandeIncertaine
             raise erreurs.amont_indisponible("registrar", f"HTTP {r.status_code}: {r.text[:300]}")
         return r.json() if r.content else None
 
-    def verifier(self, nom: str) -> bool:
-        panier = self._requete("POST", "/order/cart", {"ovhSubsidiary": "FR"})
-        panier_id = panier["cartId"]
+    def _ouvrir_panier(self) -> str:
+        panier_id = self._requete("POST", "/order/cart", {"ovhSubsidiary": "FR"})["cartId"]
         self._requete("POST", f"/order/cart/{panier_id}/assign")
+        return panier_id
+
+    def _offre(self, panier_id: str, nom: str, action: str) -> dict[str, Any] | None:
+        """L'offre au tarif courant pour `action` (`create` ou `transfer`), sinon `None`.
+
+        OVH répond `orderable: true` aussi pour un domaine déjà enregistré ailleurs — `action`
+        vaut alors "transfer". Sans ce filtre, un domaine pris (ex. google.com) ressortait
+        "disponible". Les tarifs premium ou de revente sont écartés : le prix affiché au client
+        est celui de l'extension, pas celui du nom."""
+        offres = self._requete(
+            "GET",
+            f"/order/cart/{panier_id}/domain?domain={nom}&exclusiveOption=false",
+            # OVH renvoie 400 pour certains TLD/noms (ex. `.ci` via panier FR) : pas d'offre,
+            # pas une panne registrar (évite un 424 trompeur sur `/disponibilite`).
+            accepter_400=True,
+        )
+        for offre in offres or []:
+            tarif = offre.get("pricingMode") or f"{action}-default"
+            if (
+                offre.get("orderable")
+                and offre.get("action") == action
+                and tarif == f"{action}-default"
+            ):
+                return offre
+        return None
+
+    def verifier(self, nom: str) -> bool:
+        panier_id = self._ouvrir_panier()
         try:
-            resultat = self._requete(
-                "GET",
-                f"/order/cart/{panier_id}/domain?domain={nom}&exclusiveOption=false",
-                accepter_400=True,
-            )
-            if resultat is None:
-                # OVH renvoie 400 pour certains TLD/noms (ex. `.ci` via panier FR) : indisponible
-                # à la création, pas une panne registrar (évite un 424 trompeur sur `/disponibilite`).
-                return False
-            # OVH répond `orderable: true` aussi pour un domaine déjà enregistré ailleurs —
-            # dans ce cas `action` vaut "transfer" (achetable comme transfert, pas comme
-            # création). Sans ce filtre, un domaine pris (ex. google.com) ressortait
-            # "disponible" : constaté en direct pendant cette session.
-            return bool(
-                resultat and resultat[0].get("orderable") and resultat[0].get("action") == "create"
-            )
+            return self._offre(panier_id, nom, "create") is not None
         finally:
             self._requete("DELETE", f"/order/cart/{panier_id}")
 
-    def commander(self, nom: str, duree_annees: int) -> dict[str, Any]:
-        # Flux panier→checkout OVH réel (paiement débité sur le compte). Aucun appel
-        # n'est déclenché sans confirmation explicite en amont dans le module métier.
-        panier = self._requete("POST", "/order/cart", {"ovhSubsidiary": "FR"})
-        panier_id = panier["cartId"]
-        self._requete("POST", f"/order/cart/{panier_id}/assign")
+    def _passer_commande(
+        self, nom: str, action: str, duree_annees: int, configuration: dict[str, Any]
+    ) -> str:
+        """Flux panier→checkout OVH réel (paiement débité sur le compte). Aucun appel n'est
+        déclenché sans demande explicite en amont dans le module métier."""
+        panier_id = self._ouvrir_panier()
+        if self._offre(panier_id, nom, action) is None:
+            raise erreurs.conflit(
+                f"« {nom} » n'est pas transférable au tarif courant : vérifiez qu'il est "
+                "déverrouillé chez votre bureau d'enregistrement actuel."
+                if action == "transfer"
+                else f"« {nom} » n'est plus disponible à l'enregistrement au tarif courant.",
+                code="domaine_non_commandable",
+            )
         item = self._requete(
             "POST",
             f"/order/cart/{panier_id}/domain",
             {"domain": nom, "duration": f"P{duree_annees}Y"},
         )
+        chemin_item = f"/order/cart/{panier_id}/item/{item['itemId']}"
+        demandees = {
+            c["label"] for c in self._requete("GET", f"{chemin_item}/requiredConfiguration") or []
+        }
+        for label, valeur in configuration.items():
+            if label in demandees or label == "AUTH_INFO":
+                self._requete(
+                    "POST", f"{chemin_item}/configuration", {"label": label, "value": valeur}
+                )
         commande = self._requete(
-            "POST", f"/order/cart/{panier_id}/checkout", {"autoPayWithPreferredPaymentMethod": True}
+            "POST",
+            f"/order/cart/{panier_id}/checkout",
+            {"autoPayWithPreferredPaymentMethod": True, "waiveRetractationPeriod": True},
+            commande=True,
         )
+        if not (commande or {}).get("orderId"):
+            raise CommandeIncertaine
+        return str(commande["orderId"])
+
+    def commander(self, nom: str, duree_annees: int) -> dict[str, Any]:
         return {
-            "id": str(commande.get("orderId", item.get("itemId", ""))),
+            "id": self._passer_commande(nom, "create", duree_annees, {"OWNER_LEGAL_AGE": True}),
             "code_auth": None,
             "expiration": duree_annees,
         }
 
     def transferer(self, nom: str, code_auth: str) -> dict[str, Any]:
-        panier = self._requete("POST", "/order/cart", {"ovhSubsidiary": "FR"})
-        panier_id = panier["cartId"]
-        self._requete("POST", f"/order/cart/{panier_id}/assign")
-        item = self._requete(
-            "POST",
-            f"/order/cart/{panier_id}/domain",
-            {"domain": nom, "authInfo": code_auth},
-        )
-        commande = self._requete(
-            "POST", f"/order/cart/{panier_id}/checkout", {"autoPayWithPreferredPaymentMethod": True}
-        )
-        return {"id": str(commande.get("orderId", item.get("itemId", ""))), "code_auth": None}
+        # `KEEP_DNS` : le site du client reste servi par ses serveurs de noms actuels.
+        configuration = {"AUTH_INFO": code_auth, "KEEP_DNS": True, "OWNER_LEGAL_AGE": True}
+        return {"id": self._passer_commande(nom, "transfer", 1, configuration), "code_auth": None}
+
+    def suivre(self, nom: str, commande_id: str, *, transfert: bool) -> Suivi:
+        """Commande livrée ≠ domaine acquis : la livraison ouvre une tâche `DomainCreate` ou
+        `DomainIncomingTransfer`, et c'est elle qui dit quand le registre a tranché."""
+        statut = self._requete("GET", f"/me/order/{commande_id}/status")
+        if statut in ("cancelled", "cancelling"):
+            return Suivi("echec", "La commande a été annulée par le registrar.")
+        if statut != "delivered":
+            return Suivi("en_cours", "Commande en cours de traitement par le registrar.")
+        fonction = "DomainIncomingTransfer" if transfert else "DomainCreate"
+        ids = self._requete("GET", f"/me/task/domain?domain={nom}&function={fonction}")
+        if not ids:
+            if not transfert and self.domaine_sous_gestion(nom):
+                return Suivi("termine")
+            return Suivi("en_cours", "Commande livrée, demande au registre en préparation.")
+        tache = self._requete("GET", f"/me/task/domain/{max(ids)}")
+        if tache["status"] == "done":
+            return Suivi("termine")
+        if tache["status"] == "cancelled":
+            return Suivi("echec", tache.get("comment") or "Demande annulée par le registre.")
+        if tache["status"] == "error":
+            # Pas un échec : OVH relance la tâche, ou le support la corrige. Recommander
+            # paierait une seconde fois.
+            return Suivi("en_cours", f"Bloqué chez le registre : {tache.get('comment') or '—'}")
+        return Suivi("en_cours", "Demande transmise, en attente du registre.")
+
+    def expiration(self, nom: str) -> date | None:
+        infos = self._requete("GET", f"/domain/{nom}/serviceInfos", accepter_404=True) or {}
+        brute = infos.get("expiration")
+        return date.fromisoformat(brute[:10]) if brute else None
 
     def renouveler(self, nom: str, duree_annees: int) -> None:
         self._requete("POST", f"/domain/{nom}/serviceInfos/renew", {"period": duree_annees * 12})
 
     def code_auth(self, nom: str) -> dict[str, Any]:
-        self._requete("POST", f"/domain/{nom}/authInfo")
-        return {"code": "envoye_par_email_ovh", "expire_heures": 24}
+        verrou = self._requete("GET", f"/domain/{nom}")["transferLockStatus"]
+        if verrou in ("locked", "locking"):
+            self._requete("PUT", f"/domain/{nom}", {"transferLockStatus": "unlocked"})
+        if verrou in ("locked", "locking", "unlocking"):
+            raise erreurs.conflit(
+                "Le verrou de transfert est en cours de levée chez le registrar. "
+                "Redemandez le code dans quelques minutes.",
+                code="verrou_en_cours",
+            )
+        return {"code": self._requete("GET", f"/domain/{nom}/authInfo")}
 
     def domaine_sous_gestion(self, nom: str) -> bool:
         zone = nom.strip().lower().rstrip(".")
