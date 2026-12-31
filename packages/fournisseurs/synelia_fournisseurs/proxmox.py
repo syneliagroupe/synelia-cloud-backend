@@ -45,6 +45,9 @@ from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
+# Sauvegarder ou restaurer lit tout le disque (40 Go : 3 min au labo). Abandonner une restauration
+# en cours laisserait la VM éteinte.
+_ATTENTE_ARCHIVE_S = 4 * 3600
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
@@ -117,10 +120,10 @@ class _Pve:
                 raise erreurs.introuvable("Machine virtuelle", chemin)
             raise erreurs.amont_indisponible("proxmox", f"Proxmox {r.status_code} : {message}")
 
-    def _attendre(self, upid: str | None) -> None:
+    def _attendre(self, upid: str | None, delai_s: float = _ATTENTE_TACHE_S) -> None:
         if not upid:
             return
-        fin = time.monotonic() + _ATTENTE_TACHE_S
+        fin = time.monotonic() + delai_s
         while time.monotonic() < fin:
             t = self._api("GET", f"/nodes/{self.cfg.noeud}/tasks/{quote(upid, safe='')}/status")
             if t.get("status") == "stopped":
@@ -134,13 +137,15 @@ class _Pve:
             time.sleep(1)
         raise erreurs.amont_indisponible("proxmox", "Tâche Proxmox non terminée à temps.")
 
-    def _tache(self, methode: str, chemin: str, **params: Any) -> None:
+    def _tache(
+        self, methode: str, chemin: str, delai_s: float = _ATTENTE_TACHE_S, **params: Any
+    ) -> None:
         """Lance une tâche et attend sa fin. Un verrou de VM pris ailleurs se retente : la
         tâche qui n'a pas eu le verrou n'a rien fait."""
         fin = time.monotonic() + _ATTENTE_VERROU_S
         while True:
             try:
-                return self._attendre(self._api(methode, chemin, **params))
+                return self._attendre(self._api(methode, chemin, **params), delai_s)
             except erreurs.AppError as exc:
                 if _VERROU not in str(exc) or time.monotonic() > fin:
                     raise
@@ -198,6 +203,7 @@ class _Pve:
         ligne de commande. `file-write` borne un envoi à 60 Ko : au-delà, par morceaux."""
         dossiers = sorted({c.rsplit("/", 1)[0] for c in fichiers})
         self.executer(vm_id, "mkdir -p " + " ".join(shq(d) for d in dossiers))
+        finir = []
         for chemin, contenu in fichiers.items():
             brut = contenu.encode()
             morceaux = [brut[i : i + _MORCEAU] for i in range(0, len(brut), _MORCEAU)] or [b""]
@@ -211,7 +217,10 @@ class _Pve:
                 )
             if len(morceaux) > 1:
                 q = shq(chemin)
-                self.executer(vm_id, f"cat {q}.part* >{q} && rm -f {q}.part*")
+                finir.append(f"cat {q}.part* >{q} && rm -f {q}.part*")
+        # L'agent crée ses fichiers en 0666 : n'importe quel compte de la VM les modifierait.
+        finir.append("chmod go-w " + " ".join(shq(c) for c in fichiers))
+        self.executer(vm_id, " && ".join(finir))
 
     def lire_fichier(self, vm_id: str, chemin: str) -> str:
         r = self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}
@@ -380,9 +389,11 @@ class VmProxmox(_Pve):
         self._tache(
             "POST",
             f"/nodes/{self.cfg.noeud}/vzdump",
+            _ATTENTE_ARCHIVE_S,
             vmid=vmid,
             storage=st,
             mode="snapshot",
+            compress="zstd",  # sans effet vers PBS ; ailleurs, l'archive brute pèse le disque écrit
             **{"notes-template": nom[:100]},
         )
         archives = self._archives(vmid)
@@ -409,6 +420,7 @@ class VmProxmox(_Pve):
         self._tache(
             "POST",
             f"/nodes/{noeud}/qemu",
+            _ATTENTE_ARCHIVE_S,
             vmid=vmid,
             archive=instantane_id,
             force=1,
@@ -1317,10 +1329,15 @@ class HoteProxmox(_Pve):
         s = self._api("GET", self._qemu(hote_id) + "/status/current") or {}
         if s.get("status") != "running" or not s.get("maxmem"):
             return None
-        return {
-            "cpu": float(s.get("cpu") or 0) * 100,
-            "ram": float(s.get("mem") or 0) / float(s["maxmem"]) * 100,
-        }
+        ram = float(s.get("mem") or 0) / float(s["maxmem"]) * 100
+        try:
+            # `mem` compte le cache disque de Linux comme occupé : ~90 % en permanence sur un hôte
+            # Docker. Seul le noyau de la VM sait ce qui reste disponible.
+            lu = dict(re.findall(r"(\w+):\s+(\d+)", self.lire_fichier(hote_id, "/proc/meminfo")))
+            ram = (1 - int(lu["MemAvailable"]) / int(lu["MemTotal"])) * 100
+        except (erreurs.AppError, KeyError):
+            pass  # agent muet : la mesure de l'hyperviseur vaut mieux que rien
+        return {"cpu": float(s.get("cpu") or 0) * 100, "ram": ram}
 
     def supprimer(self, hote_id: str) -> None:
         VmProxmox(self.cfg, self._http).supprimer(hote_id)

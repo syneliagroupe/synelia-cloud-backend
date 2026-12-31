@@ -384,10 +384,13 @@ networks:
   synelia:
     name: synelia
 """
-    routage = f"""http:
+    routage = """http:
   routers:
+    # Le site d'accueil répond à tout nom que l'entrée envoie ici sans application dédiée : le
+    # nom provisoire, mais aussi le domaine du client, qui sinon rendait 404.
     site:
-      rule: "Host(`{domaine}`)"
+      rule: "PathPrefix(`/`)"
+      priority: 1
       entryPoints:
         - web
       service: site
@@ -515,7 +518,7 @@ def _contenus_bases(mdp_bases: dict[str, str] | None) -> dict[str, str]:
     - `bases/mariadb-init/01-root.sql` : garantit `root`@`localhost` ET `root`@`%` avec le
       mot de passe initial — sans lui, la rotation ne peut pas présumer l'existence des
       deux comptes selon les versions d'image ;
-    - `bases/redis.conf` : fichier de conf mono-usage (`requirepass` + bind boucle locale)
+    - `bases/redis.conf` : fichier de conf mono-usage (`requirepass`)
       — `CONFIG REWRITE` y persiste la rotation, et sa réécriture reste déterministe.
     Rien sans mots de passe (VM antérieures)."""
     if not mdp_bases:
@@ -529,9 +532,9 @@ def _contenus_bases(mdp_bases: dict[str, str] | None) -> dict[str, str]:
         "FLUSH PRIVILEGES;\n"
     )
     redis_conf = (
-        "bind 127.0.0.1\nport 6379\n"
-        f"requirepass {mdp_bases.get('redis', '')}\n"
-        "save ''\nappendonly no\n"
+        # Pas de `bind 127.0.0.1` : dans un conteneur, il ferme redis aux sites eux-mêmes. Le port
+        # n'est pas publié, seul le réseau Docker de la VM le joint.
+        f"port 6379\nrequirepass {mdp_bases.get('redis', '')}\nsave ''\nappendonly no\n"
     )
     return {
         f"{_RACINE_DOCKER}/bases/mariadb-init/01-root.sql": init_sql,
@@ -659,7 +662,7 @@ def sql_rotation_root(moteur: str, nouveau: str) -> list[str]:
 def commande_redis_rotation(ancien: str, nouveau: str) -> str:
     """Rotation `requirepass` Redis : runtime (`CONFIG SET` + `REWRITE` vers le fichier
     mono-usage) + réécriture déterministe du fichier (source au prochain boot)."""
-    conf = f"bind 127.0.0.1\\nport 6379\\nrequirepass {nouveau}\\nsave ''\\nappendonly no\\n"
+    conf = f"port 6379\\nrequirepass {nouveau}\\nsave ''\\nappendonly no\\n"
     return (
         f"cd {_RACINE_DOCKER} && "
         f"docker compose exec -T bases-redis redis-cli -a {_coquille(ancien)} "
@@ -1057,7 +1060,8 @@ def commande_export_base(moteur: str, base: str, mdp_root: str) -> str:
         )
     service, _ = _client_moteur(moteur)
     if moteur == "postgresql":
-        dump = f"pg_dump -U postgres {_coquille(base)}"
+        # `--clean` : l'import remplace une base déjà peuplée, comme les `DROP TABLE` de mysqldump.
+        dump = f"pg_dump -U postgres --clean --if-exists {_coquille(base)}"
         env = 'PGPASSWORD="$MDB_MDP"'
     else:
         binaire = "mariadb-dump" if moteur == "mariadb" else "mysqldump"
@@ -1094,11 +1098,12 @@ def commande_import_base(moteur: str, base: str, mdp_root: str) -> str:
         restore = f"psql -U postgres -v ON_ERROR_STOP=1 -d {_coquille(base)}"
     else:
         env = 'MYSQL_PWD="$MDB_MDP"'
+        binaire = "mariadb" if moteur == "mariadb" else "mysql"  # l'image mariadb n'a plus `mysql`
         creer = (
-            f"docker compose exec -T -e {env} {service} sh -c "
-            f"'CREATE DATABASE IF NOT EXISTS `{base}`' >/dev/null && "
+            f"docker compose exec -T -e {env} {service} {binaire} -uroot "
+            f"-e 'CREATE DATABASE IF NOT EXISTS `{base}`' && "
         )
-        restore = f"mysql -uroot {_coquille(base)}"
+        restore = f"{binaire} -uroot {_coquille(base)}"
     return (
         f"cd {_RACINE_DOCKER} && export MDB_MDP={_coquille(mdp_root)} && "
         f"{creer}base64 -d < {fichier} | "
@@ -1316,6 +1321,8 @@ def _compose_fichiers(comptes: list[dict[str, Any]]) -> str:
         services += f"""  sftp:
     image: atmoz/sftp:latest
     restart: unless-stopped
+    ulimits:
+      nofile: 65536  # au-delà, ce sshd passe des minutes à fermer des descripteurs
     ports:
       - "2222:22"
     volumes:
@@ -1780,10 +1787,10 @@ def construire_hebergement(ctx: Contexte, corps: m.HebergementCreation) -> m.Heb
         id=hid,
         orgId=ctx.org_id,
         domaine=corps.domaine,
-        domaineProvisoire=f"h-{hid[:8]}.cloud.dev01.ovh.smile.ci",
+        domaineProvisoire=f"h-{slug_court(hid)}.cloud.dev01.ovh.smile.ci",
         palier=corps.palier,
         serveur=m.Serveur(
-            nom=f"srv-{hid[:8]}",
+            nom=f"srv-{slug_court(hid)}",
             vcpu=specs_serveur_pour_palier(corps.palier)[0],
             ramGo=specs_serveur_pour_palier(corps.palier)[1],
             diskGo=specs_serveur_pour_palier(corps.palier)[2],

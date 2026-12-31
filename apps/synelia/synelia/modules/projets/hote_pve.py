@@ -106,13 +106,31 @@ async def _ecrire_hote(ctx: Contexte, projet: m.Projet, maj: dict[str, str]) -> 
         await depot_projet.definir_secrets(ctx, projet.id, maj)
 
 
-def script_hote(compose_traefik: str) -> str:
-    return f"""set -eu
-if ! command -v docker >/dev/null; then
+# Compose v2 s'appelle `docker-compose-v2` chez Ubuntu, `docker-compose` chez Debian 13 (où le
+# client est un paquet à part). Le gabarit peut être l'un ou l'autre. Au premier démarrage,
+# cloud-init et les mises à jour automatiques tiennent le verrou d'apt : on attend.
+INSTALLER_DOCKER = """if ! docker compose version >/dev/null 2>&1; then
+  cloud-init status --wait >/dev/null 2>&1 || true
+  export DEBIAN_FRONTEND=noninteractive
   apt-get update -q
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io docker-compose-v2
+  compose="docker-cli docker-compose"
+  if apt-cache show docker-compose-v2 >/dev/null 2>&1; then compose=docker-compose-v2; fi
+  # Debian laisse les conteneurs ouvrir un milliard de descripteurs : sshd ou MySQL les parcourent
+  # un à un et ne répondent plus. Et sans borne, les journaux d'un conteneur remplissent le disque.
+  mkdir -p /etc/docker
+  [ -e /etc/docker/daemon.json ] || cat >/etc/docker/daemon.json <<'JSON'
+{"default-ulimits": {"nofile": {"Name": "nofile", "Soft": 65536, "Hard": 65536}},
+ "log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
+JSON
+  apt-get -o DPkg::Lock::Timeout=300 install -y -q docker.io $compose
 fi
 systemctl enable --now docker
+"""
+
+
+def script_hote(compose_traefik: str) -> str:
+    return f"""set -eu
+{INSTALLER_DOCKER}
 mkdir -p {RACINE}/traefik-dynamic {RACINE}/services
 cat >{RACINE}/docker-compose.yml <<'{_FIN}'
 {compose_traefik}

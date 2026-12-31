@@ -97,11 +97,7 @@ async def configurer(ctx: Contexte, hote_id: str, fichiers: dict[str, str]) -> N
         hote_id,
         f"""set -eu
 systemctl daemon-reload
-if ! command -v docker >/dev/null; then
-  apt-get update -q
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io docker-compose-v2
-fi
-systemctl enable --now docker
+{hote_pve.INSTALLER_DOCKER}
 cd {RACINE} && docker compose up -d
 """,
         1800,  # Docker, puis sept images à tirer
