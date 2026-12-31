@@ -204,7 +204,8 @@ def connexion_avec(application_credential_id: str, secret: str) -> Any:
 # Service Keystone -> capacités du portail qui en dépendent.
 _SERVICES = {
     "load-balancer": ("lb", "lb.algo_avance"),
-    "container-infra": ("k8s",),
+    # Nom officiel du type : `has_service` ne connaît pas l'alias `container-infra`.
+    "container-infrastructure-management": ("k8s",),
     "block-storage": ("volume_detache",),
 }
 _SANS_RESEAU_EXTERNE = ("ip_dediee", "ip_a_chaud", "vpn")
