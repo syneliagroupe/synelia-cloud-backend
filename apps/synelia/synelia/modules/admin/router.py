@@ -8,7 +8,6 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Depends, Response, status
 from sqlalchemy import func, or_, select
 from synelia_contract import modeles as m
-from synelia_db import rls
 from synelia_db.modeles import Audit, Membership, Organisation, Ressource, Travail, Utilisateur
 from synelia_kernel import erreurs
 from synelia_kernel.dates import depuis_iso, iso, maintenant
@@ -1661,9 +1660,7 @@ async def ouvrir_ticket_plateforme(
             )
         ],
     )
-    # L'organisation du ticket n'est pas forcément celle de la session : la RLS le masquerait.
-    async with rls.sans_org(ctx.session):
-        await detenteur_tickets.creer(ctx, t, org_id=org_id)
+    await support.enregistrer_ticket_plateforme(ctx, t)
     await journaliser(
         ctx,
         action="ticket.ouverture",
