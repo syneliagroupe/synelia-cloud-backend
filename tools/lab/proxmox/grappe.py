@@ -220,17 +220,25 @@ def panne(t: Essai) -> None:
     perdue, ip = next(x for x in vms if pil._noeud_de(x[0]) != BASE.noeud)
     temoin = next(i for i, _ in vms if pil._noeud_de(i) == BASE.noeud)
     noeud = pil._noeud_de(perdue)
-    copier(pil, perdue)
     # Un témoin par seconde, forcé sur le disque : ce qui manquera au réveil est la perte.
     pil.executer(
         perdue,
         "(setsid nohup sh -c 'while :; do date +%s >>/srv/temoin; sync; sleep 1; done' "
         ">/dev/null 2>&1 </dev/null &)",
     )
+    time.sleep(5)
+    copier(pil, perdue)
     time.sleep(90)
     mort = int(pil.executer(perdue, "tail -n1 /srv/temoin"))
     subprocess.run(  # noqa: S603, S607 — l'arrêt brutal, comme une coupure de courant
-        ["ssh", f"root@{noeud}", "echo o >/proc/sysrq-trigger"], timeout=15, check=False
+        # iximiuz rallume la machine aussitôt : sans ces services, elle reste morte pour la grappe.
+        [
+            "ssh",
+            f"root@{noeud}",
+            "systemctl disable -q corosync pve-cluster && sync && echo o >/proc/sysrq-trigger",
+        ],
+        timeout=15,
+        check=False,
     )
     dire(f"{noeud} éteint, il portait {perdue}")
     debut, fin = time.monotonic(), time.monotonic() + 600
@@ -246,8 +254,8 @@ def panne(t: Essai) -> None:
         time.sleep(5)
     exiger(pil._position(perdue.partition("/")[2]) != noeud, "la VM est repartie ailleurs")
     dire(f"coupure : {time.monotonic() - debut:.0f} s")
-    reste = pil.executer(perdue, "tail -n1 /srv/temoin 2>/dev/null || true").strip()
-    dire(f"perdu : {mort - int(reste) if reste else 'plus de 90'} s d'écritures")
+    reste = pil.executer(perdue, "tail -n1 /srv/temoin").strip()
+    dire(f"perdu : {mort - int(reste)} s d'écritures, copie faite 90 s avant")
     exiger(pil.ip_privee(perdue) == ip, "avec la même adresse")
     code = pil.executer(
         temoin, "curl -sS -m 20 -o /dev/null -w '%{http_code}' https://deb.debian.org/debian/"
@@ -257,7 +265,17 @@ def panne(t: Essai) -> None:
     exiger(f"noeud:{noeud}" in alertes, f"le portail prévient : {list(alertes.values())}")
     t.vm(a, "apres")
     dire("une VM se crée encore, à deux nœuds")
-    dire(f"Rallumer {noeud} avant de rejouer `essai`.")
+    subprocess.run(  # noqa: S603, S607 — le retour du nœud
+        ["ssh", f"root@{noeud}", "systemctl enable -q --now pve-cluster corosync"], check=True
+    )
+    fin = time.monotonic() + 180
+    while SocleProxmox(BASE).incidents():
+        if time.monotonic() > fin:
+            raise SystemExit(f"ÉCHEC : {SocleProxmox(BASE).incidents()}")
+        time.sleep(5)
+    dire(f"{noeud} est revenu, plus d'alerte")
+    copier(pil, perdue)
+    exiger(pil._position(perdue.partition("/")[2]) != noeud, "la VM reste où elle est repartie")
 
 
 if __name__ == "__main__":
