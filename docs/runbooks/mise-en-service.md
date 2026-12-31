@@ -27,6 +27,8 @@ au moins les lignes « pas essayé ».
   répond `424`.
 - Sur un calcul, de quoi loger le plus gros gabarit vendu : un redimensionnement sans hôte assez
   grand est refusé (`424`), la machine reste comme avant.
+- `shutdown_timeout` de Nova à 60 s au moins (sa valeur par défaut) : redimensionner arrête d'abord
+  la machine, et une base a besoin de ce temps pour se fermer.
 - `SYNELIA_ENV=production` et `SYNELIA_SEED_DEMO=false`, comme sur dev01. Jamais
   `SYNELIA_GRAINE_DEMO` ni `SYNELIA_SIMULER_SOCLES`.
 
@@ -38,13 +40,14 @@ au moins les lignes « pas essayé ».
 | VM avec IP publique et deux cartes réseau | l'adresse affichée est celle de Neutron et répond | oui |
 | Redimensionner, retirer une carte, faire un instantané, restaurer | Nova et la fiche disent la même chose | oui |
 | Volume : créer, attacher, détacher | visible dans la VM | oui |
-| Base managée, puis changement de palier | le gabarit Nova change, la base répond | PostgreSQL 16, avec réplica et retour à un instant donné |
+| Base managée, puis changement de palier | le gabarit Nova change, la base répond | PostgreSQL 16, MySQL 8.0, MariaDB 10.11, MongoDB 7.0 et Redis 7.2 : réplica, palier, disque agrandi ; retour à un instant donné pour les trois premiers |
 | Load balancer avec poids et contrôle de santé | le trafic suit les poids | oui |
 | Tunnel IPsec | l'état affiché est celui de la passerelle de l'Espace (strongSwan, pas Neutron) et le trafic passe | oui, entre deux Espaces |
 | Cluster Kubernetes | les nœuds sont `Ready`, le kubeconfig fonctionne | pas essayé (sans Magnum) |
 | Plan de sauvegarde échu, puis test de reprise | la copie apparaît seule en 5 minutes ; la machine temporaire démarre, puis disparaît | oui : copie, exercice, restauration |
 | Hébergement web, WordPress, Drive | le site répond, la copie se restaure | pas essayé |
-| Arrêter le worker pendant une création, le relancer | le travail finit en échec, aucun serveur ne reste | pas essayé |
+| Arrêter le worker pendant une création, le relancer | le travail finit en échec, aucun serveur ne reste, la relance aboutit | oui, sur une VM et une base |
+| Deux OpenStack déclarés ensemble | chaque Espace vit sur le sien, supprimer l'un ne touche pas l'autre | oui |
 | Supprimer l'Espace | plus aucune ressource dans le projet | oui |
 
 **Revenir en arrière** : supprimer les Espaces depuis le portail, puis vérifier le projet avec

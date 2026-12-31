@@ -90,7 +90,10 @@ lancer() {
     o=(-e "${p}_ROOT_PASSWORD=$MDP" -e "${p}_USER=$UTILISATEUR" -e "${p}_PASSWORD=$MDP"
       -e "${p}_DATABASE=$BASE" -e MARIADB_AUTO_UPGRADE=1 -v "$D/donnees:/var/lib/mysql"
       -v "$D/archive:/archive")
-    c=(--server-id="$SERVEUR_ID" --log-bin=binlog --relay-log=relais
+    # Une VM coupée net peut laisser un journal de relais abîmé : le réplica le jette et reprend
+    # auprès de la primaire, qui n'a rien confirmé sans l'écrire dans le sien.
+    c=(--server-id="$SERVEUR_ID" --log-bin=binlog --sync-binlog=1
+      --relay-log=relais --relay-log-recovery=ON
       --binlog-expire-logs-seconds=$(((PITR == 1 ? FENETRE_J + 8 : 2) * 86400)))
     [ "$MOTEUR" = mariadb ] || c+=(--gtid-mode=ON --enforce-gtid-consistency=ON)
     [ "$ROLE" = primaire ] || c+=(--read-only=1)
