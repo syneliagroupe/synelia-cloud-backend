@@ -22,6 +22,7 @@ router = APIRouter(
     tags=["Organisations"],
     dependencies=[Depends(traverser_organisations)],
 )
+ACCES_MAX_MIN = 8 * 60
 router_utilisateurs = APIRouter(prefix="/utilisateurs", tags=["Compte & organisation active"])
 
 
@@ -176,7 +177,11 @@ async def emprunter_identite_organisation(
         raise erreurs.interdit("Une clé d'API ne peut pas emprunter une identité.", code="cle_api")
     u = await ctx.session.get(Utilisateur, p.utilisateur_id)
     assert u is not None
-    duree = (corps.dureeMin or 30) * 60
+    if corps.dureeMin is not None and not 1 <= corps.dureeMin <= ACCES_MAX_MIN:
+        raise erreurs.validation(
+            "Un accès temporaire dure 8 heures au plus.", {"dureeMin": f"1 à {ACCES_MAX_MIN}"}
+        )
+    duree = corps.dureeMin * 60 if corps.dureeMin else ctx.reglages.emprunt_duree_s
     rep = await auth.ouvrir_session(
         ctx.session,
         u,
@@ -184,6 +189,7 @@ async def emprunter_identite_organisation(
         user_agent=ctx.entete("user-agent"),
         org_id=o.id,
         emprunt=True,
+        role=None if corps.ecriture else "read_only",
         duree_s=duree,
     )
     await journaliser(

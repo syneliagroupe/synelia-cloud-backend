@@ -12,6 +12,7 @@ from synelia_kernel.dates import dans
 
 from synelia.audit import journaliser, verifier_chaine
 from synelia.deps import Contexte, Page, exige
+from synelia.deps.contexte import exiger_acces_temporaire
 from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.modules.audit import service
 from synelia.travaux import demarrer_travail
@@ -128,6 +129,8 @@ async def telecharger_export_audit(
         and not (ctx.principal and ctx.principal.est_admin_plateforme)
     ):
         raise erreurs.introuvable("Travail", travailId)
+    assert ctx.principal is not None
+    await exiger_acces_temporaire(ctx.session, ctx.principal, travail.org_id)
     if travail.type != "audit.export":
         raise erreurs.introuvable("Export d'audit", travailId)
     if travail.statut != "done":

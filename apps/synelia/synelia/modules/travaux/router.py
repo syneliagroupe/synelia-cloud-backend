@@ -11,7 +11,7 @@ from synelia_kernel.dates import depuis_iso
 
 from synelia.audit import journaliser
 from synelia.deps import Ctx, Page, exige, exiger_confirmation
-from synelia.deps.contexte import Contexte
+from synelia.deps.contexte import Contexte, exiger_acces_temporaire
 from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.travaux import moteur, vers_contrat
 
@@ -69,6 +69,8 @@ async def telecharger_export_travail(ctx: Ctx, travailId: str) -> Response:  # n
     Sans ce chemin, `POST /consommation/export` renvoyait une URL qui ne menait jamais nulle
     part (404 franc, pas une réponse mensongère à une URL par ailleurs inexistante)."""
     t = await _travail(ctx, travailId)
+    assert ctx.principal is not None
+    await exiger_acces_temporaire(ctx.session, ctx.principal, t.org_id)
     bucket = t.contexte.get("export_bucket")
     cle = t.contexte.get("export_cle")
     if not bucket or not cle:
