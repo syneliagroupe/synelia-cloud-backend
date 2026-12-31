@@ -17,6 +17,8 @@ from synelia_kernel.ids import nouvel_id
 
 
 class SshSimule:
+    est_reel = False
+
     def generer_cle(self) -> dict[str, str]:
         return {"prive": f"cle-simulee-{nouvel_id()}", "publique": f"ssh-ed25519 AAAA{nouvel_id()}"}
 
@@ -30,6 +32,8 @@ class SshSimule:
 
 
 class SshReel(SshSimule):
+    est_reel = True
+
     def generer_cle(self) -> dict[str, str]:
         import paramiko
 

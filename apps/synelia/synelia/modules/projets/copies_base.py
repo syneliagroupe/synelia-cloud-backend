@@ -19,9 +19,7 @@ from synelia_fournisseurs import PiloteHote
 from synelia_kernel import erreurs
 from synelia_kernel.chiffrement import dechiffrer
 from synelia_kernel.ids import nouvel_id
-from synelia_openstack.k8s_workload import K8sWorkloadReel
 from synelia_openstack.k8s_workload import obtenir as k8s
-from synelia_openstack.ssh import SshReel
 
 from synelia.deps.contexte import Contexte
 from synelia.modules.projets import hote_pve
@@ -190,7 +188,7 @@ async def _lancer(
         sortie = await s.executer_sur_hote(
             ctx, projet, script_hote(service, reseau, image, env, geste)
         )
-        simule = not pve and not isinstance(s.amont_ssh(), SshReel)
+        simule = not pve and not s.amont_ssh().est_reel
     else:
         sortie = await asyncio.to_thread(
             k8s().executer_tache,
@@ -203,7 +201,7 @@ async def _lancer(
             disque_go=max(10, 2 * service.ressources.diskGo),
             attente_s=DUREE_MAX_S + 60,
         )
-        simule = not isinstance(k8s(), K8sWorkloadReel)
+        simule = not k8s().est_reel
     if _FAIT not in sortie and not simule:
         raise erreurs.amont_indisponible(
             "projet (sauvegarde)", "L'hôte du projet n'a pas exécuté l'opération."
