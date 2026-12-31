@@ -33,7 +33,7 @@ from synelia.tests.test_zone_vps_plateforme import ESPACE_ID_TEST, client_zone_v
 from synelia.tests.test_zone_web_proxmox import _creer, pve  # noqa: F401
 from synelia_db.session import fabrique
 from synelia_kernel.config import reglages
-from synelia_openstack import acme
+from synelia_openstack import acme, courriel_dns
 
 pytestmark = pytest.mark.skipif(
     not (shutil.which("pebble") and shutil.which("pebble-challtestsrv")),
@@ -144,7 +144,7 @@ def pebble(tmp_path, monkeypatch):
         monkeypatch.setenv(acme.ENV_URL_COMMERCIAL, f"https://127.0.0.1:{urls[1][0]}/dir")
         monkeypatch.setenv(acme.ENV_EAB_KID, EAB[0])
         monkeypatch.setenv(acme.ENV_EAB_HMAC, EAB[1])
-        monkeypatch.setenv(acme.ENV_RESOLVEUR, f"127.0.0.1:{dns}")
+        monkeypatch.setenv(courriel_dns.ENV_RESOLVEUR, f"127.0.0.1:{dns}")
         monkeypatch.setattr(service, "PROPAGATION_PAS_S", 0)
 
         def _admin(chemin: str, i: int = 0) -> httpx.Response:

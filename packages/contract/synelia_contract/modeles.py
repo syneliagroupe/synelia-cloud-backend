@@ -288,6 +288,16 @@ class BaseManagee(BaseModel):
     statut: Literal["running", "degraded", "maintenance"]
     pitr: bool
     host: str
+    adressesReplicas: Annotated[
+        list[str] | None,
+        Field(description="Adresses privées des réplicas de lecture, dans leur ordre de création."),
+    ] = None
+    restaurableDepuis: Annotated[
+        AwareDatetime | None,
+        Field(
+            description="Début de la fenêtre de restauration ; absent tant qu’aucune sauvegarde n’est prise."
+        ),
+    ] = None
 
 
 class BaseManageeCreation(BaseModel):
@@ -888,6 +898,9 @@ class ConnexionBackend(BaseModel):
         ),
     ] = None
     definiLe: Annotated[AwareDatetime | None, Field(description="Date de dépôt du secret.")] = None
+    region: Annotated[
+        str | None, Field(description="OpenStack : région visée. Absente, `RegionOne`.")
+    ] = None
     noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
     stockage: str | None = None
     stockageSauvegarde: Annotated[
@@ -911,7 +924,10 @@ class ConnexionBackendSaisie(BaseModel):
     url: str
     jetonId: str
     jetonSecret: Annotated[str, Field(description="Accepté en écriture, chiffré, jamais renvoyé.")]
-    noeud: str | None = None
+    region: Annotated[
+        str | None, Field(description="OpenStack : région visée. Absente, `RegionOne`.")
+    ] = None
+    noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
     stockage: str | None = None
     stockageSauvegarde: Annotated[
         str | None,
@@ -1701,6 +1717,12 @@ class Facture(BaseModel):
     sousTotal: Annotated[int, Field(description="Montant en FCFA.")]
     tvaPct: float
     total: Annotated[int, Field(description="Montant en FCFA.")]
+    avanceDeduite: Annotated[
+        int | None,
+        Field(
+            description="Part du total TTC déjà couverte par le prépayé à l’émission. Net à payer : `total` moins ce montant."
+        ),
+    ] = None
     devise: Literal["XOF", "EUR", "USD"]
     statut: Literal["brouillon", "emise", "payee", "impayee", "annulee"]
     moyen: Literal["carte", "virement", "orange_money", "mtn_momo", "wave", "prepaye"] | None = None
@@ -2087,6 +2109,12 @@ class Invitation(BaseModel):
     invitePar: str | None = None
     expire: AwareDatetime
     statut: Literal["en_attente", "acceptee", "expiree", "revoquee"]
+    courrielEnvoye: Annotated[
+        bool | None,
+        Field(
+            description="Rendu à la création et à la relance : faux quand le message n’a pas pu partir."
+        ),
+    ] = None
 
 
 class InvitationCreation(BaseModel):
@@ -2786,6 +2814,10 @@ class PlageIp(BaseModel):
     attribuees: int
 
 
+class PlageLibre(BaseModel):
+    cidr: Annotated[str, Field(description="Un `/22` de `10.0.0.0/8`.")]
+
+
 class Groupe(BaseModel):
     ordre: int
     nom: str
@@ -2845,7 +2877,7 @@ class Scope1(BaseModel):
 
 
 class Destination(BaseModel):
-    type: Literal["local", "autre_site", "immuable"]
+    type: Literal["local", "autre_site", "immuable", "objet"]
     bucketId: str | None = None
 
 
@@ -3039,6 +3071,12 @@ class Projet(BaseModel):
             description="Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut), `vm` (une VM Docker dédiée, ses services en conteneurs Docker Compose) ou `vm_partagee` : conteneurs Docker Compose sur l’hôte Docker partagé de la plateforme (réseau Docker propre au projet) ; moins cher, noyau partagé. Fixée à la création."
         ),
     ] = "k8s"
+    coutMachine: Annotated[
+        int | None,
+        Field(
+            description="Prix mensuel hors taxes de la machine dédiée (cible `vm`), services compris : leur `coutMensuel` vaut 0. Absent tant que la machine n’existe pas ; elle naît avec le premier service."
+        ),
+    ] = None
     variables: Annotated[
         list[Variable1],
         Field(
@@ -3721,6 +3759,16 @@ class Cron1(BaseModel):
 class File1(BaseModel):
     nom: str | None = None
     concurrence: int | None = None
+
+
+class EnrolementMfa(BaseModel):
+    """
+    Présent quand l’organisation impose un second facteur que le compte n’a pas : le premier code valide envoyé à `/auth/mfa` l’active.
+    """
+
+    secret: str
+    urlOtpauth: str
+    codesSecours: list[str]
 
 
 class SessionActive(BaseModel):
@@ -4678,6 +4726,49 @@ class AdminFacturationMargesGetResponse(RootModel[list[MargeBackend]]):
     root: list[MargeBackend]
 
 
+class AdminFacturationVentilationGetResponseItem(BaseModel):
+    famille: str
+    montant: Annotated[int, Field(description="FCFA hors taxes.")]
+    pct: float
+
+
+class AdminFacturationVentilationGetResponse(
+    RootModel[list[AdminFacturationVentilationGetResponseItem]]
+):
+    root: list[AdminFacturationVentilationGetResponseItem]
+
+
+class Organisation2(BaseModel):
+    org: Annotated[str, Field(description="Nom de l’organisation.")]
+    agents: int
+    publies: Annotated[int, Field(description="Agents publiés.")]
+    flux: int
+    cles: int
+    jetons: int
+
+
+class Modele(BaseModel):
+    slug: str
+    nom: str
+    hebergement: str
+    agents: int
+
+
+class AdminIaGetResponse(BaseModel):
+    jetons: int
+    organisations: list[Organisation2]
+    modeles: list[Modele]
+
+
+class AdminJetonsGetResponse(BaseModel):
+    donnees: list[CleApi]
+    pagination: Pagination
+
+
+class AdminJetonsJetonIdRotationPostRequest(BaseModel):
+    delaiGraceHeures: int | None = None
+
+
 class AdminLeadsGetResponse(BaseModel):
     donnees: list[Lead]
     pagination: Pagination
@@ -4742,6 +4833,10 @@ class AdminOrganisationsOrgIdNotificationPostRequest(BaseModel):
 
 class AdminOrganisationsOrgIdNotificationPostResponse(BaseModel):
     destinataires: int
+
+
+class AdminOrganisationsOrgIdTicketsGetResponse(RootModel[list[Ticket]]):
+    root: list[Ticket]
 
 
 class AdminPlacementsGetResponse(RootModel[list[Placement]]):
@@ -5137,6 +5232,15 @@ class FacturationPaystackPrepayerPostRequest(BaseModel):
 class FacturationPaystackVerifierReferenceGetResponse(BaseModel):
     reference: str
     statut: Literal["payee", "en_attente"]
+
+
+class FacturationPaystackWebhookPostRequest(BaseModel):
+    event: str | None = None
+    data: dict[str, Any] | None = None
+
+
+class FacturationPaystackWebhookPostResponse(BaseModel):
+    statut: Literal["recu", "signature_invalide"]
 
 
 class FacturationPrepayeRechargementPostResponse(BaseModel):
@@ -5548,6 +5652,24 @@ class ProjetsProjetIdVariablesPutResponse(BaseModel):
     servicesARedeployer: list[str] | None = None
 
 
+class ProjetsServicesGetResponse(RootModel[list[ServiceProjet]]):
+    root: list[ServiceProjet]
+
+
+class PublicCapaciteGetResponseItem(BaseModel):
+    site: str
+    vcpu: int
+    ramGo: int
+    stockageTo: float
+    chargePct: int
+    hotes: int
+    socles: list[str]
+
+
+class PublicCapaciteGetResponse(RootModel[list[PublicCapaciteGetResponseItem]]):
+    root: list[PublicCapaciteGetResponseItem]
+
+
 class PublicCatalogueServicesGetResponse(BaseModel):
     donnees: list[FicheCatalogue]
     pagination: Pagination
@@ -5903,6 +6025,12 @@ class VpnTunnelIdProfilsPostResponse(BaseModel):
     expire: AwareDatetime | None = None
 
 
+class VpnTunnelIdProfilsProfilNomGetResponse(BaseModel):
+    nom: str
+    configuration: str
+    expire: AwareDatetime | None = None
+
+
 class WebBackupGetResponse(BaseModel):
     donnees: list[SauvegardeWeb]
     pagination: Pagination
@@ -5950,6 +6078,10 @@ class WebBasesServeurIdBasesBaseNomExportPostRequest(BaseModel):
 
 class WebBasesServeurIdBasesBaseNomImportPostRequest(BaseModel):
     archiveId: Annotated[str, Field(description="Identifiant de l’archive téléversée.")]
+
+
+class WebBasesServeurIdRotationMotDePassePostResponse(BaseModel):
+    motDePasse: str
 
 
 class WebBasesServeurIdUtilisateursPostRequest(BaseModel):
@@ -6023,6 +6155,13 @@ class WebDomainesDomaineIdCodeAuthPostResponse(BaseModel):
 
 class WebDomainesDomaineIdRenouvellementPostRequest(BaseModel):
     dureeAnnees: int
+
+
+class WebDomainesParametresEntreeGetResponse(BaseModel):
+    dnsEntreeA: Annotated[str | None, Field(description="Adresse IPv4 pour l’apex `@`.")] = None
+    dnsEntreeWildcardCname: Annotated[
+        str | None, Field(description="Nom que vise l’enregistrement générique `*`.")
+    ] = None
 
 
 class WebDriveGetResponse(BaseModel):
@@ -6185,6 +6324,12 @@ class WebSitesSiteIdPatchRequest(BaseModel):
     racine: str | None = None
     securite: Securite1 | None = None
     statut: Literal["en_ligne", "maintenance"] | None = None
+
+
+class WebSitesSiteIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
 
 
 class WebSitesSiteIdMiseAJourPostRequest(BaseModel):
@@ -6716,6 +6861,12 @@ class Session(BaseModel):
     defiMfa: Annotated[
         str | None, Field(description="Identifiant du défi à renvoyer à `/auth/mfa`.")
     ] = None
+    enrolementMfa: Annotated[
+        EnrolementMfa | None,
+        Field(
+            description="Présent quand l’organisation impose un second facteur que le compte n’a pas : le premier code valide envoyé à `/auth/mfa` l’active."
+        ),
+    ] = None
 
 
 class Siege(BaseModel):
@@ -6757,6 +6908,18 @@ class SyntheseClient(BaseModel):
 class AdminBackendsGetResponse(BaseModel):
     donnees: list[Backend]
     pagination: Pagination
+
+
+class AdminEspacesGetResponse(RootModel[list[EspaceCloud]]):
+    root: list[EspaceCloud]
+
+
+class AdminOrganisationsOrgIdEspacesGetResponse(RootModel[list[EspaceCloud]]):
+    root: list[EspaceCloud]
+
+
+class AdminOrganisationsOrgIdMembresGetResponse(RootModel[list[Membre]]):
+    root: list[Membre]
 
 
 class EspacesGetResponse(BaseModel):

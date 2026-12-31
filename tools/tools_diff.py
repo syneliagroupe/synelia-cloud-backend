@@ -36,6 +36,11 @@ def executer(strict: bool = False) -> int:
         print("\nManquantes :")
         for o in manquantes:
             print(f"  {o.methode:6s} {o.chemin}  ({o.operation_id})")
+    # Informatif : le backend peut devancer le contrat, le temps que le frontend le décrive.
+    if non_decrites := sorted(servies - {(o.methode, o.chemin) for o in OPERATIONS}):
+        print("\nServies mais absentes du contrat (à décrire dans outils/openapi/) :")
+        for methode, chemin in non_decrites:
+            print(f"  {methode:6s} {chemin}")
     return 1 if (strict and manquantes) else 0
 
 

@@ -11,10 +11,11 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 from synelia_openstack.compute import ComputeOpenStack
 
+from synelia import cron
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.web_domaines.service import appliquer_dns_entree_domaine
-from synelia.modules.web_hebergement import service
+from synelia.modules.web_hebergement import service, taches
 from synelia.modules.web_hebergement.service import (
     ETAPES_REDIMENSIONNEMENT_PALIER,
     SERVICES_PARTAGES,
@@ -559,7 +560,22 @@ async def lister_services_partages(hebergementId: str, ctx: Contexte = Depends(e
 )
 async def lister_taches_web(hebergementId: str, ctx: Contexte = Depends(exige(None))) -> Any:  # noqa: N803
     await depot.obtenir(ctx, hebergementId)
-    return await depot_taches.tous(ctx, parent_id=hebergementId)
+    return await taches.lister(
+        ctx, hebergementId, await depot_taches.tous(ctx, parent_id=hebergementId)
+    )
+
+
+async def _expression_et_site(
+    ctx: Contexte, hebergement_id: str, corps: m.TachePlanifieeWebCreation
+) -> str:
+    """L'expression vérifiée. Le site nomme un dossier du serveur : il doit être de celui-ci."""
+    if corps.siteId:
+        site = await service.depot_sites.obtenir(ctx, corps.siteId)
+        if site.hebergementId != hebergement_id:
+            raise erreurs.validation(
+                "Ce site n'est pas sur cet hébergement.", champs={"siteId": "invalide"}
+            )
+    return cron.normaliser(corps.expression)
 
 
 @router.post(
@@ -574,18 +590,21 @@ async def creer_tache_web(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     await depot.obtenir(ctx, hebergementId)
+    expression = await _expression_et_site(ctx, hebergementId, corps)
     tache = m.TachePlanifieeWeb(
         id=nouvel_id(),
         hebergementId=hebergementId,
         libelle=corps.libelle,
-        expression=corps.expression,
-        lisible=service.traduire_cron(corps.expression),
+        expression=expression,
+        lisible=service.traduire_cron(expression),
         commande=corps.commande,
         siteId=corps.siteId,
         actif=bool(corps.actif if corps.actif is not None else True),
         prochaine=maintenant(),
         statut="ok",
     )
+    tache = taches.datee(tache)
+    await taches.poser(ctx, tache)
     await depot_taches.creer(ctx, tache, parent_id=hebergementId)
     await journaliser(
         ctx,
@@ -609,10 +628,11 @@ async def modifier_tache_web(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     await depot.obtenir(ctx, hebergementId)
-    await depot_taches.obtenir(ctx, tacheId)
-    patch = corps.model_dump(exclude_none=True)
-    if corps.expression:
-        patch["lisible"] = service.traduire_cron(corps.expression)
+    tache = await depot_taches.obtenir(ctx, tacheId)
+    patch = corps.model_dump(exclude_none=True, exclude={"notifierEchec"})
+    patch["expression"] = await _expression_et_site(ctx, hebergementId, corps)
+    patch["lisible"] = service.traduire_cron(patch["expression"])
+    await taches.poser(ctx, tache.model_copy(update=patch))
     await depot_taches.modifier(ctx, tacheId, patch)
     await journaliser(
         ctx,
@@ -621,7 +641,7 @@ async def modifier_tache_web(
         cible_id=tacheId,
         details=corps.model_dump(mode="json", exclude_none=True),
     )
-    return await depot_taches.obtenir(ctx, tacheId)
+    return taches.datee(await depot_taches.obtenir(ctx, tacheId))
 
 
 @router.delete("/{hebergementId}/taches/{tacheId}", status_code=status.HTTP_204_NO_CONTENT)
@@ -629,7 +649,7 @@ async def supprimer_tache_web(
     hebergementId: str, tacheId: str, ctx: Contexte = Depends(exige("service.admin"))
 ) -> Response:  # noqa: N803
     await depot.obtenir(ctx, hebergementId)
-    await depot_taches.obtenir(ctx, tacheId)
+    await taches.retirer(ctx, await depot_taches.obtenir(ctx, tacheId))
     await depot_taches.supprimer(ctx, tacheId)
     await journaliser(
         ctx, action="hebergement.tache.suppression", cible_type="web_tache", cible_id=tacheId

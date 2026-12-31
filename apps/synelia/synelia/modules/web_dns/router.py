@@ -181,13 +181,8 @@ async def appliquer_modele_dns(
     modele = next((mo for mo in service.MODELES_DNS if mo.id == modeleId), None)
     if modele is None:
         raise erreurs.introuvable("Modèle DNS", modeleId)
-    remplacer = (
-        corps.remplacerExistants
-        if corps.remplacerExistants is not None
-        else bool(modele.remplaceExistants)
-    )
-    zone = await service.appliquer_enregistrements(
-        ctx, zoneId, modele.enregistrements, remplacer=remplacer
+    zone = await service.appliquer_modele(
+        ctx, zoneId, modele, remplacer=bool(corps.remplacerExistants)
     )
     await journaliser(
         ctx, action="dns.modele_applique", cible_type="dns_zone", cible_id=zoneId, cible=modele.nom

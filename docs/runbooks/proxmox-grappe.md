@@ -1,0 +1,166 @@
+# Proxmox VE sur trois nœuds
+
+Monter une grappe Proxmox VE 9.3 et la déclarer au portail comme un seul socle.
+
+État : écrit contre la documentation et le code de Proxmox 9.3.1, joué contre une grappe imitée
+(`packages/fournisseurs/tests/test_proxmox_grappe.py`). **Pas encore joué sur trois vrais nœuds** :
+`tools/lab/proxmox/grappe.sh` est prêt pour cela. Ne pas y mettre de client avant.
+
+## Ce que fait le portail
+
+| Sujet | Nœud seul | Grappe |
+|---|---|---|
+| Reconnue à | zone SDN `synelia` de type `simple` | zone SDN `synelia` de type `evpn` |
+| Réseau d'un Espace | un VNet dans la zone `synelia` | sa propre zone EVPN, copiée de `synelia` : même réseau sur les trois nœuds, table de routage à part |
+| Adresse d'une VM | DHCP | fixe, choisie par le portail ; EVPN n'a pas de DHCP. La VM la porte en étiquette (`ip-10.20.0.7`) |
+| Nœud d'une VM | celui de la connexion | celui qui a promis le moins de mémoire ; les nœuds d'un même cluster Kubernetes sont répartis |
+| Nœud qui tombe | tout s'arrête | les VM repartent ailleurs si le stockage le permet |
+| Migration à chaud | refusée (`422`) | oui |
+
+Pourquoi EVPN et non VXLAN : une zone VXLAN n'a ni passerelle ni sortie vers Internet. Il faudrait
+une VM routeur par Espace, donc un point de panne chacune.
+
+Un groupe de nœuds dont la zone `synelia` est restée `simple` marche encore, mais tout reste sur le
+nœud de la connexion. Le test de connexion le dit.
+
+**Passer d'un nœud seul à une grappe ne se fait pas en changeant le type de la zone** : ses Espaces
+y ont leurs réseaux. Monter la grappe à part, la déclarer comme un nouveau socle.
+
+## 1. Avant de commencer
+
+- Trois serveurs au même Proxmox, à la même heure (NTP), qui se résolvent par leur nom.
+- Les mêmes noms partout : ponts (`vmbr0`, `vmbr1`), stockages. Le portail suppose que ce qui existe
+  sur un nœud existe sur les autres.
+- Des liens séparés : corosync (la grappe perd ses nœuds si ce lien sature), stockage, réseau des
+  VM, administration.
+- **Garder la place d'un nœud.** Quand un nœud tombe, les deux autres portent tout : ne pas vendre
+  plus des deux tiers de la mémoire. Le portail affiche la capacité totale, il ne retire pas ce tiers.
+
+## 2. La grappe
+
+Sur le premier nœud, puis sur chacun des autres (vides : un nœud qui a des VM est refusé) :
+
+    pvecm create synelia --link0 <IP corosync>
+    pvecm add <IP du premier> --link0 <IP corosync du nœud>
+    pvecm status        # Quorate: Yes, trois votes
+
+Avec trois nœuds, un seul peut manquer. À deux de moins, plus rien ne s'écrit.
+
+## 3. Le réseau
+
+Sur chaque nœud :
+
+    apt install frr frr-pythontools && systemctl enable --now frr
+    cat >/etc/sysctl.d/90-synelia-grappe.conf <<S
+    net.ipv4.ip_forward = 1
+    net.ipv4.conf.all.rp_filter = 0
+    net.ipv4.conf.default.rp_filter = 0
+    S
+    sysctl --system
+
+`rp_filter` à zéro : avec plusieurs nœuds de sortie, une réponse peut revenir par un autre nœud que
+l'aller, et le noyau la jetterait.
+
+Une fois, sur n'importe quel nœud :
+
+    pvesh create /cluster/sdn/controllers --controller evpn --type evpn --asn 65000 \
+      --peers <IP1>,<IP2>,<IP3>
+    pvesh create /cluster/sdn/zones --zone synelia --type evpn --controller evpn \
+      --vrf-vxlan 10000 --exitnodes <nœud1>,<nœud2>,<nœud3> --ipam pve --mtu <voir ci-dessous>
+    pvesh set /cluster/sdn
+    pvesh set /cluster/firewall/options --enable 1
+
+La zone `synelia` ne reçoit aucun réseau : c'est le modèle que le portail copie pour chaque Espace,
+avec un numéro VXLAN au-dessus du sien. Les trois nœuds sont des sorties ; chaque Espace en emploie
+une, et passe à une autre si elle tombe.
+
+- **Taille des paquets.** L'encapsulation prend 50 octets. Le mieux : régler les cartes et le
+  commutateur qui relient les nœuds à 9000 (1550 au moins) et la zone à `--mtu 1500`. Sinon, zone à
+  `--mtu 1450` : les VM le savent, mais Docker et certaines appliances supposent 1500 et perdent
+  alors leurs gros paquets.
+- **DNS.** Une VM reçoit les serveurs DNS de son nœud (`/etc/resolv.conf`) : ils doivent être
+  joignables depuis les réseaux des Espaces.
+- **Plages.** Deux réseaux d'un même socle ne peuvent pas se recouvrir, même entre clients : le
+  portail refuse le second (`422`) et propose une plage libre.
+- **Administration.** Une VM sort par son nœud de sortie, avec l'adresse de celui-ci. Le pare-feu
+  amont doit donc empêcher ces adresses d'atteindre l'administration de Proxmox (8006, 22), le
+  stockage et corosync. Vérifier depuis une VM de test avant d'ouvrir aux clients.
+- **Adresses publiques.** `vmbr1` porte la même plage sur les trois nœuds, reliée au même réseau : une
+  VM garde son adresse quand elle change de nœud.
+
+## 4. Le stockage
+
+Le portail lit ce que Proxmox en dit et s'adapte, sans réglage :
+
+| Stockage de la connexion | Si un nœud tombe | Particularités |
+|---|---|---|
+| Partagé (Ceph RBD) | la VM redémarre ailleurs, sans perte | |
+| ZFS local, même nom de pool partout | elle redémarre ailleurs, avec ses données d'il y a 5 minutes au plus | le portail pose une réplication vers les deux autres nœuds ; chaque disque compte trois fois ; seul le dernier instantané se restaure ; un exercice de reprise demande un stockage de sauvegarde |
+| Autre disque local (LVM) | elle reste arrêtée | pas de haute disponibilité : Proxmox déplacerait une VM sans son disque |
+
+Une VM ZFS créée depuis moins de quelques minutes n'a pas encore sa première copie : elle ne
+repartirait pas.
+
+**Sauvegardes** : un stockage partagé, hors des trois nœuds (Proxmox Backup Server). Sur un stockage
+local, les copies partent avec leur nœud. Le test de connexion le signale.
+
+## 5. Les droits et les gabarits
+
+    GRAPPE=1 tools/lab/proxmox/role.sh
+
+ajoute au rôle du portail `VM.Migrate`, `VM.Replicate` et `Sys.Console`. Ce dernier est large : c'est
+sous lui que Proxmox range la haute disponibilité. Le jeton du portail vaut donc un accès
+d'administration ; le garder comme tel.
+
+Le gabarit Linux se crée une fois, puis se copie sur chaque autre nœud :
+
+    CPU=x86-64-v3 STOCKAGE=<stockage> tools/lab/proxmox/gabarit.sh 9000 <URL de l'image>
+    tools/lab/proxmox/copier-gabarit.sh 9000 <nœud2>
+    tools/lab/proxmox/copier-gabarit.sh 9000 <nœud3>
+
+Les copies portent l'étiquette `copie-de-9000` ; le portail n'affiche que l'original. Sans copie, les
+créations marchent, plus lentes, mais **s'arrêtent si le nœud du gabarit tombe**, même avec Ceph.
+`CPU=x86-64-v3` : avec le type `host`, une VM ne migre à chaud qu'entre processeurs identiques.
+
+## 6. La déclarer au portail
+
+Un seul backend de type Proxmox pour les trois nœuds :
+
+- **Adresse** : les trois, séparées par des virgules
+  (`https://pve1:8006,https://pve2:8006,https://pve3:8006`). Le portail passe à la suivante si
+  l'une ne répond plus. Chaque certificat doit être valable, ou la vérification désactivée.
+- **Nœud** : n'importe lequel ; il ne sert plus qu'à un nœud seul.
+- **Stockage, stockage de sauvegarde, pont public** : les noms communs aux trois.
+
+Tester la connexion : le message donne les nœuds en ligne et ce qui manque pour tenir une panne ; la
+capacité devient celle des trois nœuds.
+
+## 7. Quand un nœud tombe
+
+1. Pendant une à deux minutes, Proxmox attend d'être sûr. Le portail répond que ces machines sont
+   injoignables ; il ne les croit jamais supprimées.
+2. Les VM protégées redémarrent sur les deux autres nœuds, avec les mêmes adresses. Kubernetes à
+   trois serveurs continue ; son troisième serveur attend le retour du nœud, pour ne pas en mettre
+   deux au même endroit.
+3. Les créations continuent sur les deux nœuds restants.
+4. Au retour du nœud, les VM ne reviennent pas seules. Répartir par la migration du portail.
+
+Quand un nœud redémarre, une VM allumée ou créée par le portail se rallume ; éteinte au portail, elle
+reste éteinte. C'est vrai aussi d'un nœud seul. Deux limites :
+
+- Une VM éteinte depuis son propre système se rallume avec son nœud. L'éteindre au portail.
+- Une VM créée avant cette version n'a pas le réglage. L'arrêter puis la démarrer au portail, ou, sur
+  son nœud : `qm set <vmid> --onboot 1`.
+
+Vider un nœud pour une maintenance : `ha-manager crm-command node-maintenance enable <nœud>`. Ses VM
+partent, et le portail n'y pose plus rien.
+
+**À savoir** : une VM protégée qu'on éteint *de l'intérieur* (`poweroff`) est rallumée par Proxmox.
+Pour l'arrêter, passer par le portail.
+
+## 8. Limites
+
+- La passerelle VPN et le répartiteur d'un Espace restent une VM chacun : ils repartent ailleurs,
+  avec une coupure de quelques minutes.
+- Deux créations simultanées peuvent choisir le même nœud.
+- Un orphelin laissé par une opération interrompue sur un nœud éteint n'est pas nettoyé tout seul.

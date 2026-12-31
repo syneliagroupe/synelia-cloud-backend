@@ -5,6 +5,12 @@ RBAC (créer/modifier une Organisation est une action d'équipe — un client s'
 `/auth/inscription`, il ne crée pas d'organisation par cette API). Le côté client est
 vérifié par `test_rbac_client.py` (accès refusé là où il faut)."""
 
+from synelia_db.modeles import CleApi
+from synelia_db.session import fabrique
+from synelia_kernel import courriel
+
+from synelia.securite import hacher_jeton
+
 
 async def test_cycle_organisation(client):
     r = await client.get("/v1/organisations")
@@ -72,3 +78,49 @@ async def test_utilisateurs(client):
     r = await client.get("/v1/utilisateurs")
     assert r.status_code == 200
     assert r.json()["pagination"]["total"] >= 1
+
+
+async def test_suspension_previent_et_coupe_les_cles(client, monkeypatch):
+    boite = []
+    monkeypatch.setenv(courriel.ENV_HOTE, "smtp.invalid")
+    monkeypatch.setenv(courriel.ENV_UTILISATEUR, "test@invalid")
+    monkeypatch.setattr(courriel, "_envoyer_bloquant", lambda *a: boite.append(a[:2]))
+    r = await client.post(
+        "/v1/organisations",
+        json={
+            "nom": "Suspendue CI",
+            "pays": "CI",
+            "administrateur": {"nom": "Ama K.", "email": "ama@suspendue.example"},
+        },
+    )
+    assert r.status_code == 201, r.text
+    oid = r.json()["id"]
+    async with fabrique()() as s:  # une clé se crée par un membre, ici posée d'avance
+        s.add(
+            CleApi(
+                org_id=oid,
+                nom="ci",
+                prefixe="syn_ci",
+                secret_hash=hacher_jeton("syn_ci.secret"),
+                portee=["org.dashboard.view"],
+                role_emetteur="org_admin",
+            )
+        )
+        await s.commit()
+    cle = {"X-Api-Key": "syn_ci.secret", "Authorization": ""}
+    assert (await client.get("/v1/organisations", headers=cle)).status_code == 200
+
+    boite.clear()
+    r = await client.post(
+        f"/v1/organisations/{oid}/emprunt-identite", json={"motif": "SYN-1", "dureeMin": 5}
+    )
+    assert r.status_code == 201, r.text
+    r = await client.post(
+        f"/v1/organisations/{oid}/suspension",
+        params={"confirmation": "Suspendue CI"},
+        json={"motif": "impayés", "notifier": True},
+    )
+    assert r.status_code == 200, r.text
+    assert [a for a, _ in boite] == ["ama@suspendue.example"] * 2
+    r = await client.get("/v1/organisations", headers=cle)
+    assert r.status_code == 403 and r.json()["erreur"]["code"] == "organisation_suspendue"

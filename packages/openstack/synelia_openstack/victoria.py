@@ -8,10 +8,11 @@ ne doit jamais faire échouer l'écran, elle le dégrade)."""
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
@@ -20,6 +21,9 @@ import httpx
 ENV_METRICS_URL = "SYNELIA_VICTORIAMETRICS_URL"
 ENV_LOGS_URL = "SYNELIA_VICTORIALOGS_URL"
 ENV_GRAFANA_URL = "SYNELIA_GRAFANA_URL"
+
+LIGNES_MAX = 20  # l'extrait du portail ; une ligne de plus dit qu'il en reste
+_NIVEAUX = {"ERR": "ERROR", "CRI": "ERROR", "FAT": "ERROR", "WAR": "WARN", "DEB": "DEBUG"}
 
 # Largeur de fenêtre et pas d'échantillonnage par format `SparkChart` — CLAUDE.md du
 # frontend borne l'observabilité à ces trois fenêtres, on n'en sert pas d'autres.
@@ -32,7 +36,7 @@ _FENETRES: dict[str, tuple[int, int]] = {
 
 class VictoriaSimule:
     def lien_logs(self, recherche: str | None = None) -> str:
-        base = os.environ.get(ENV_LOGS_URL, "https://victorialogs.synelia.cloud")
+        base = os.environ.get(ENV_LOGS_URL) or "https://victorialogs.synelia.cloud"
         # `recherche` est un texte libre côté utilisateur (peut contenir `&`, `#`, espaces…) :
         # non échappé, il tronquait ou corrompait silencieusement le lien de sortie généré
         # (vérifié en direct : `?recherche=error & disk#1 100%` produisait un lien
@@ -49,6 +53,7 @@ class VictoriaSimule:
 
     def extrait_logs(
         self,
+        org_id: str,
         ressource_id: str | None = None,
         niveau: str | None = None,
         depuis: str | None = None,
@@ -90,6 +95,7 @@ class VictoriaReel(VictoriaSimule):
 
     def extrait_logs(
         self,
+        org_id: str,
         ressource_id: str | None = None,
         niveau: str | None = None,
         depuis: str | None = None,
@@ -97,18 +103,26 @@ class VictoriaReel(VictoriaSimule):
     ) -> list[dict[str, Any]]:
         url = os.environ.get(ENV_LOGS_URL)
         if not url:
-            return super().extrait_logs(ressource_id, niveau, depuis, recherche)
-        params: dict[str, Any] = {}
-        if ressource_id:
-            params["_stream_fields"] = ressource_id
-        if recherche:
-            params["query"] = recherche
-        try:
-            r = httpx.get(f"{url}/select/logsql/query", params=params, timeout=5)
-            r.raise_for_status()
-        except httpx.HTTPError:
-            return []
-        return r.json()
+            return super().extrait_logs(org_id, ressource_id, niveau, depuis, recherche)
+        # Le filtre d'organisation passe par `extra_filters` : VictoriaLogs l'applique à la
+        # requête entière, sous-requêtes comprises. Le texte cherché n'est qu'une chaîne.
+        portee = {"org": org_id, **({"ressource": ressource_id} if ressource_id else {})}
+        requete = f"i({json.dumps(recherche, ensure_ascii=False)}*)" if recherche else "*"
+        if niveau:
+            requete += f" level:i({json.dumps(niveau)}*)"
+        debut = depuis or (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        r = httpx.post(
+            f"{url}/select/logsql/query",
+            data={
+                "query": f"{requete} | sort by (_time) desc limit {LIGNES_MAX + 1}",
+                "extra_filters": json.dumps(portee),
+                "start": debut,
+                "limit": str(LIGNES_MAX + 1),
+            },
+            timeout=5,
+        )
+        r.raise_for_status()
+        return [_ligne_log(json.loads(x)) for x in r.text.splitlines() if x.strip()]
 
     def serie(self, promql: str, fenetre: str) -> list[dict[str, Any]]:
         url = os.environ.get(ENV_METRICS_URL)
@@ -160,3 +174,13 @@ def _nombre(valeur: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return 0.0 if math.isnan(n) else n  # VictoriaMetrics renvoie parfois "NaN" en texte
+
+
+def _ligne_log(brut: dict[str, Any]) -> dict[str, Any]:
+    """Une ligne VictoriaLogs dans la forme du contrat (`LigneLog`)."""
+    return {
+        "ts": brut.get("_time"),
+        "niveau": _NIVEAUX.get(str(brut.get("level") or "")[:3].upper(), "INFO"),
+        "source": str(brut.get("source") or brut.get("ressource") or ""),
+        "message": str(brut.get("_msg") or ""),
+    }

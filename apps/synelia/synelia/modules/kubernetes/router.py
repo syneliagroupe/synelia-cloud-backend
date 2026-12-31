@@ -15,6 +15,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.modules.espaces.service import exiger_site
 from synelia.modules.kubernetes.service import (
     cible_k8s,
     depot_cluster,
@@ -85,6 +86,8 @@ def _numero(version: str) -> tuple[int, int, int]:
 
 _NOEUDS_MAX = 50
 _LABEL = r"([a-z0-9.-]+/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?=[A-Za-z0-9_.-]{0,63}"
+# Le kubelet refuse de démarrer avec un label de ces domaines, hors `node.` et `kubelet.`.
+_LABEL_RESERVE = r"(?!(node|kubelet)\.kubernetes\.io/)([a-z0-9.-]+\.)?(kubernetes|k8s)\.io/.*"
 _TAINT = _LABEL + r":(NoSchedule|PreferNoSchedule|NoExecute)"
 
 
@@ -101,6 +104,8 @@ def _pool_valide(p: Any, pool: m.PoolWorkers, minimum: int = 1) -> m.PoolWorkers
         champs["flavor"] = "Un gabarit du catalogue, ou « 4 vCPU · 8 Go »."
     if any(not re.fullmatch(_LABEL, x) for x in pool.labels or ()):
         champs["labels"] = "Forme cle=valeur."
+    elif any(re.fullmatch(_LABEL_RESERVE, x) for x in pool.labels or ()):
+        champs["labels"] = "Les domaines kubernetes.io et k8s.io sont réservés."
     if any(not re.fullmatch(_TAINT, x) for x in pool.taints or ()):
         champs["taints"] = "Forme cle=valeur:NoSchedule."
     if champs:
@@ -163,7 +168,7 @@ async def creer_cluster(
     corps: m.ClusterK8sCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot_cluster.exiger_nom_libre(ctx, corps.nom)
-    await Depot("espace", m.EspaceCloud).obtenir(ctx, corps.espaceId)
+    exiger_site(await Depot("espace", m.EspaceCloud).obtenir(ctx, corps.espaceId), corps.site)
     p = await pilote_k8s(ctx, corps.espaceId)
     p.exiger(K8S, "Kubernetes")
     _numero(corps.version)

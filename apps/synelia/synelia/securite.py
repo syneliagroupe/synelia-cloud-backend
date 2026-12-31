@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
 
@@ -147,6 +148,14 @@ def role_effectif_equipe(equipe: dict[str, Any] | None) -> str | None:
         if e.get("role"):
             return e["role"]
     return equipe.get("role")
+
+
+def roles_par_org(membres: Iterable[Any]) -> dict[str, str]:
+    """Rôle par organisation : celui de l'appartenance entière, sinon la lecture seule."""
+    membres = list(membres)
+    return {m.org_id: "read_only" for m in membres} | {
+        m.org_id: m.role for m in membres if m.scope_type == "org"
+    }
 
 
 def ip_autorisee(ip: str | None, plages: list[dict[str, Any]], portee_requise: str) -> bool:

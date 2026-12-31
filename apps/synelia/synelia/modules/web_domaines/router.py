@@ -4,10 +4,9 @@ import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
-from pydantic import BaseModel, Field
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
-from synelia_kernel.dates import maintenant
+from synelia_kernel.dates import dans
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
@@ -20,23 +19,14 @@ from synelia.travaux import demarrer_travail
 router = APIRouter(prefix="/web/domaines", tags=["Web Cloud — domaines & DNS"])
 
 
-class ParametresEntreeWeb(BaseModel):
-    """DNS publics à viser pour un domaine externe (alignés sur `SYNELIA_DOMAINE_DNS_*`)."""
-
-    dnsEntreeA: str | None = Field(default=None, description="Apex `@` — entrée edge IPv4")
-    dnsEntreeWildcardCname: str | None = Field(
-        default=None, description="Wildcard `*` — CNAME vers le vhost edge"
-    )
-
-
 @router.get(
     "/parametres-entree",
-    response_model=ParametresEntreeWeb,
+    response_model=m.WebDomainesParametresEntreeGetResponse,
     response_model_exclude_none=True,
 )
 async def parametres_entree_web(ctx: Contexte = Depends(exige(None))) -> Any:
     r = ctx.reglages
-    return ParametresEntreeWeb(
+    return m.WebDomainesParametresEntreeGetResponse(
         dnsEntreeA=r.domaine_dns_entree_a,
         dnsEntreeWildcardCname=r.domaine_dns_entree_wildcard_cname,
     )
@@ -53,7 +43,7 @@ async def verifier_disponibilite_domaine(
         e if e.startswith(".") else f".{e}"
         for e in (extensions.split(",") if extensions else [service.tld_de(nom) or "com"])
     ]
-    candidats = [f"{base}{e}" for e in liste]
+    candidats = [service.exiger_nom_valide(f"{base}{e}") for e in liste]
     dispo = []
     for c in candidats:
         deja_a_nous = await Depot("web_domaine", m.Domaine).par_nom(ctx, c) is not None
@@ -100,7 +90,9 @@ async def verifier_disponibilite_domaine(
 async def commander_domaine(
     corps: m.CommandeDomaine, ctx: Contexte = Depends(exige("marketplace.subscribe"))
 ) -> Any:
+    corps.nom = service.exiger_nom_valide(corps.nom)
     await service.exiger_nom_libre_global(ctx, corps.nom)
+    entree = service.entree_payante(corps, corps.nom)
     extension = service.tld_de(corps.nom)
     domaine = m.Domaine(
         id=nouvel_id(),
@@ -129,7 +121,11 @@ async def commander_domaine(
         corps.nom,
         cible_type="web_domaine",
         cible_id=domaine.id,
-        entree=corps.model_dump(mode="json"),
+        entree=entree,
+        etapes=[
+            *service.ETAPES_COMMANDE,
+            *([service.ETAPE_ZONE_DNS] if corps.creerZoneDns else []),
+        ],
     )
 
 
@@ -142,6 +138,7 @@ async def lister_domaines(
     renouvellementAuto: bool | None = None,
     ctx: Contexte = Depends(exige(None)),
 ) -> Any:  # noqa: N803, PLR0917
+    await service.reprendre_suivis(ctx)
     return await depot.lister(
         ctx,
         page,
@@ -163,6 +160,7 @@ async def lister_domaines(
 async def transferer_domaine(
     corps: m.TransfertDomaine, ctx: Contexte = Depends(exige("marketplace.subscribe"))
 ) -> Any:
+    corps.nom = service.exiger_nom_valide(corps.nom)
     await service.exiger_nom_libre_global(ctx, corps.nom)
     extension = service.tld_de(corps.nom)
     domaine = m.Domaine(
@@ -176,7 +174,7 @@ async def transferer_domaine(
         verrouTransfert=True,
         provisionnement="manuel",
     )
-    await depot.creer(ctx, domaine)
+    await depot.creer(ctx, domaine, secrets={"code_auth_entrant": corps.codeAuth})
     await journaliser(
         ctx,
         action="domaine.transfert",
@@ -190,7 +188,8 @@ async def transferer_domaine(
         corps.nom,
         cible_type="web_domaine",
         cible_id=domaine.id,
-        entree=corps.model_dump(mode="json"),
+        entree=corps.model_dump(mode="json", exclude={"codeAuth"}),
+        etapes=service.ETAPES_TRANSFERT,
     )
 
 
@@ -200,6 +199,7 @@ async def transferer_domaine(
     response_model_exclude_none=True,
 )
 async def obtenir_domaine(domaineId: str, ctx: Contexte = Depends(exige(None))) -> Any:  # noqa: N803
+    await service.reprendre_suivis(ctx)
     d = await depot.obtenir(ctx, domaineId)
     return {"domaine": d, **await service.agregats(ctx, d.nom)}
 
@@ -230,12 +230,15 @@ async def obtenir_code_auth_domaine(
     domaineId: str, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
     d = await depot.obtenir(ctx, domaineId)
+    await service.exiger_enregistrement_termine(ctx, domaineId)
     code = await asyncio.to_thread(service.amont().code_auth, d.nom)
     await depot.definir_secrets(ctx, domaineId, {"code_auth": code["code"]})
+    await depot.modifier(ctx, domaineId, {"verrouTransfert": False})
     await journaliser(
         ctx, action="domaine.code_auth", cible_type="web_domaine", cible_id=domaineId, cible=d.nom
     )
-    return {"code": code["code"], "expire": maintenant()}
+    heures = code.get("expire_heures")
+    return {"code": code["code"], "expire": dans(heures * 3600) if heures else None}
 
 
 @router.delete(
@@ -251,6 +254,7 @@ async def resilier_domaine(
 ) -> Any:  # noqa: N803
     d = await depot.obtenir(ctx, domaineId)
     exiger_confirmation(d.nom, confirmation)
+    await service.exiger_enregistrement_termine(ctx, domaineId)
     if d.hebergementId:
         raise erreurs.conflit(
             "Un hébergement est encore attaché à ce domaine. Détachez-le ou supprimez-le d’abord."
@@ -284,6 +288,8 @@ async def renouveler_domaine(
     ctx: Contexte = Depends(exige("marketplace.subscribe")),
 ) -> Any:  # noqa: N803
     d = await depot.obtenir(ctx, domaineId)
+    await service.exiger_enregistrement_termine(ctx, domaineId)
+    entree = service.entree_payante(corps, d.nom)
     await journaliser(
         ctx,
         action="domaine.renouvellement",
@@ -298,5 +304,5 @@ async def renouveler_domaine(
         d.nom,
         cible_type="web_domaine",
         cible_id=domaineId,
-        entree=corps.model_dump(mode="json"),
+        entree=entree,
     )

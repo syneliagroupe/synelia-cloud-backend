@@ -85,11 +85,8 @@ def _ecrire_et_recharger(hote: str, suffixe: str, contenu: str) -> None:
     )
 
 
-def verifier_dns(hote: str) -> None:
-    """Le nom doit déjà résoudre vers l'entrée dev01 (A ou CNAME aboutissant à cette IP)."""
-    attendu = reglages().domaine_dns_entree_a
-    if not _edge_actif() or not attendu:
-        return
+def verifier_dns(hote: str, attendu: str) -> None:
+    """Le nom doit déjà résoudre vers l'entrée publique (A, ou CNAME aboutissant à cette IP)."""
     try:
         adresses = {i[4][0] for i in socket.getaddrinfo(hote, 80, socket.AF_INET)}
     except OSError:

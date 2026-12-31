@@ -6,19 +6,29 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from synelia_contract import modeles as m
 from synelia_db import rls
-from synelia_db.modeles import Audit, Membership, Organisation, Ressource, Travail, Utilisateur
+from synelia_db.modeles import (
+    Audit,
+    CleApi,
+    Membership,
+    Organisation,
+    Ressource,
+    SessionAuth,
+    Travail,
+    Utilisateur,
+)
 from synelia_kernel import courriel, erreurs
-from synelia_kernel.dates import depuis_iso, maintenant
+from synelia_kernel.dates import dans, depuis_iso, maintenant
+from synelia_kernel.ids import jeton_opaque
 from synelia_kernel.journal import journal
-from synelia_openstack import fournisseur
-from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
+from synelia import cibles, push
 from synelia.cibles import depot_backend, depot_placement, socle_repond
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.securite import hacher_jeton
 from synelia.travaux import Executeur, executeur
 
 log = journal("admin")
@@ -29,10 +39,6 @@ BACKEND_REEL_ID = "backend-abj"  # seul backend réellement adossé au lab OpenS
 # les chiffres étaient inventés — un datacenter fantôme avec des nombres précis est plus
 # trompeur qu'un site absent. Le site physique GBM (Grand-Bassam) reste un choix valide
 # ailleurs dans le produit (sélection d'Espace, DRP) : seul ce backend fictif est retiré.
-
-
-def amont() -> ComputeSimule:
-    return fournisseur(ComputeSimule, ComputeOpenStack)
 
 
 depot_fenetre = Depot(
@@ -82,32 +88,37 @@ async def lignes_type(ctx: Contexte, type_: str, org_id: str | None = None) -> l
     return list((await ctx.session.execute(q)).scalars().all())
 
 
+async def semer_socle_par_defaut(ctx: Contexte) -> None:
+    """Inscrit l'OpenStack du processus sur une base neuve, dès le démarrage : sans cette ligne,
+    un Espace créé avant qu'un exploitant ouvre /admin n'aurait ni socle ni fonctions connues.
+    En production sans OpenStack il n'y a rien à inscrire : les socles se déclarent."""
+    reel = cibles.openstack_vise()
+    if (ctx.reglages.env == "production" and not reel) or await depot_backend.tous(ctx):
+        return
+    # Un vrai OpenStack annonce zéro jusqu'au premier relevé, jamais une capacité inventée.
+    hotes, vcpu, ram, stockage = (0, 0, 0, 0) if reel else (24, 1024, 8192, 1024)
+    await depot_backend.creer(
+        ctx,
+        m.Backend(
+            id=BACKEND_REEL_ID,
+            code="openstack-abj",
+            type="openstack",
+            site="ABJ",
+            hosts=hotes,
+            statut="en_ligne",
+            usage=m.Usage(vcpuPct=0, ramPct=0, stockagePct=0),
+            capacite=m.Quota(vcpu=vcpu, ramGo=ram, stockageTo=stockage),
+            souverain=True,
+        ),
+    )
+
+
 async def amacer_backends(ctx: Contexte, *, tolerer_panne: bool = False) -> list[m.Backend]:
-    """Les socles avec leur occupation mesurée. Crée `backend-abj` si la table est vide, puis
-    rafraîchit sa capacité depuis la statistique Nova réelle (`None` en simulation : la capacité
-    enregistrée reste). `tolerer_panne` garde la dernière capacité connue quand OpenStack ne
-    répond pas, pour les écrans qui doivent justement s'afficher pendant une panne."""
+    """Les socles avec leur occupation mesurée, et leur capacité relevée par Nova (simulé : la
+    capacité enregistrée reste). `tolerer_panne` garde la dernière capacité connue quand
+    OpenStack ne répond pas, pour les écrans qui doivent justement s'afficher pendant une panne."""
+    await semer_socle_par_defaut(ctx)
     existants = await depot_backend.tous(ctx)
-    if not existants:
-        base = [
-            ("backend-abj", "openstack-abj", "ABJ", 24, "en_ligne", 1024, 8192, 1024),
-        ]
-        for id_, code, site, hosts, statut, vcpu, ram, stockage in base:
-            await depot_backend.creer(
-                ctx,
-                m.Backend(
-                    id=id_,
-                    code=code,
-                    type="openstack",
-                    site=site,
-                    hosts=hosts,
-                    statut=statut,
-                    usage=m.Usage(vcpuPct=0, ramPct=0, stockagePct=0),
-                    capacite=m.Quota(vcpu=vcpu, ramGo=ram, stockageTo=stockage),
-                    souverain=True,
-                ),
-            )
-        existants = await depot_backend.tous(ctx)
 
     # Nettoyage d'une base déjà amorcée avant le 2026-09-09 : `backend-gbm` a pu y être créé
     # par un amorçage antérieur, avant le retrait ci-dessus — on le supprime pour de bon plutôt
@@ -117,24 +128,21 @@ async def amacer_backends(ctx: Contexte, *, tolerer_panne: bool = False) -> list
         await depot_backend.supprimer(ctx, "backend-gbm")
         existants = [b for b in existants if b.id != "backend-gbm"]
 
-    # `amont().capacite_plateforme` (openstacksdk, synchrone) est déchargé via
-    # `asyncio.to_thread` : même garde que `vms.service`, sans quoi un appel amont lent
-    # gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
-    try:
-        reel = await asyncio.to_thread(amont().capacite_plateforme)
-    except Exception:
-        if not tolerer_panne:
-            raise
-        reel = None
-    if reel is not None:
-        actuel = next((b for b in existants if b.id == BACKEND_REEL_ID), None)
-        cap = m.Quota(vcpu=reel["vcpu"], ramGo=reel["ramGo"], stockageTo=reel["stockageTo"])
-        if actuel is not None and (actuel.hosts != reel["hosts"] or actuel.capacite != cap):
-            await depot_backend.modifier(
-                ctx,
-                BACKEND_REEL_ID,
-                {"hosts": reel["hosts"], "capacite": cap.model_dump(mode="json")},
-            )
+    async def relever(b: m.Backend) -> dict[str, object]:
+        # Un socle injoignable garde sa dernière capacité connue : l'écran doit s'afficher pour
+        # qu'on répare sa connexion.
+        try:
+            return await asyncio.wait_for(cibles.capacite_openstack(ctx, b), timeout=10)
+        except Exception:
+            if not tolerer_panne and await cibles.openstack_du_socle(ctx, b) is None:
+                raise
+            return {}
+
+    for b in [b for b in existants if b.type == "openstack"]:
+        releve = await relever(b)
+        capacite = b.capacite.model_dump(mode="json")
+        if releve and releve != {"hosts": b.hosts, "capacite": capacite}:
+            await depot_backend.modifier(ctx, b.id, releve)
             existants = await depot_backend.tous(ctx)
     return await avec_occupation(ctx, existants)
 
@@ -488,6 +496,55 @@ async def envoyer_courriels(
         return u.id
 
     return {i for i in await asyncio.gather(*(un(u) for u in destinataires)) if i}
+
+
+async def prevenir_admins(ctx: Contexte, org_id: str, sujet: str, paragraphes: list[str]) -> None:
+    """Courriel et notification aux administrateurs du client. Au mieux : une messagerie en
+    panne n'annule pas l'action, le journal d'audit du client en garde la trace."""
+    admins = await membres_a_prevenir(ctx, org_id, ["org_admin"])
+    await envoyer_courriels(admins, sujet, paragraphes)
+    await push.notifier(ctx.session, sujet, paragraphes[0], utilisateur_ids=[u.id for u in admins])
+
+
+async def inviter_membre_equipe(ctx: Contexte, u: Utilisateur) -> None:
+    """Même jeton que « mot de passe oublié », valable trois jours : le premier mot de passe."""
+    brut = jeton_opaque()
+    u.reinit_jeton_hash = hacher_jeton(brut)
+    u.reinit_expire_le = dans(3 * 86400)
+    await envoyer_courriels(
+        [u],
+        "Votre accès à l'équipe Synelia Cloud",
+        ["Un compte vous a été ouvert. Choisissez votre mot de passe : ce lien vaut trois jours."],
+        bouton_texte="Choisir mon mot de passe",
+        bouton_url=f"{ctx.reglages.url_frontend}/reinitialiser-mot-de-passe?jeton={brut}",
+    )
+
+
+async def exiger_autre_super_admin(ctx: Contexte, u: Utilisateur) -> None:
+    """Refuse de retirer ou de rétrograder le dernier super administrateur."""
+    if (u.equipe or {}).get("role") != "super_admin":
+        return
+    if not any(
+        x.id != u.id and (x.equipe or {}).get("role") == "super_admin"
+        for x in await membres_equipe(ctx)
+    ):
+        raise erreurs.conflit(
+            "Impossible de retirer le dernier super administrateur.", code="dernier_super_admin"
+        )
+
+
+async def couper_acces(ctx: Contexte, u: Utilisateur) -> None:
+    """Départ de l'équipe : sessions fermées et jetons plateforme créés par lui révoqués."""
+    for table, filtre in (
+        (SessionAuth, SessionAuth.utilisateur_id == u.id),
+        (CleApi, and_(CleApi.cree_par == u.id, CleApi.org_id.is_(None))),
+    ):
+        await ctx.session.execute(
+            update(table)
+            .where(filtre, table.revoquee_le.is_(None))
+            .values(revoquee_le=maintenant())
+            .execution_options(synchronize_session="fetch")
+        )
 
 
 def _equipe(u: Utilisateur) -> dict[str, Any] | None:

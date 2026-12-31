@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 from synelia_contract import modeles as m
+from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, Ressource
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
@@ -31,11 +32,27 @@ def visible(ctx: Contexte, org_id: str) -> bool:
     return bool(p) and (p.est_admin_plateforme or org_id == ctx.org_id_ou_none)
 
 
+async def exiger_membre(ctx: Contexte, utilisateur_id: str) -> None:
+    """Un siège ne s'attribue qu'à un membre de l'organisation."""
+    q = select(Membership.id).where(
+        Membership.org_id == ctx.org_id, Membership.utilisateur_id == utilisateur_id
+    )
+    if (await ctx.session.execute(q.limit(1))).first() is None:
+        raise erreurs.validation(
+            "Cette personne n'est pas membre de votre organisation.", {"userId": "inconnu"}
+        )
+
+
 async def obtenir(ctx: Contexte, org_id: str) -> Organisation:
     """404 pour toute organisation qui n'est pas la sienne (sauf équipe Synelia)."""
     o = await ctx.session.get(Organisation, org_id) if visible(ctx, org_id) else None
     if o is None:
         raise erreurs.introuvable("Organisation", org_id)
+    if org_id != ctx.org_id_ou_none:
+        # L'équipe ouvre une autre organisation que celle de sa session : la RLS Postgres,
+        # scellée sur cette dernière, en cacherait les membres, les ressources et l'audit.
+        rls.org_id_transaction.set(None)
+        await rls.poser(ctx.session, None)
     return o
 
 
@@ -49,6 +66,12 @@ async def nb_utilisateurs(ctx: Contexte, org_id: str) -> int:
 
 
 async def vers_contrat(ctx: Contexte, o: Organisation) -> dict[str, Any]:
+    """Traverse les organisations : la liste en rend plusieurs, une seule est active."""
+    async with rls.sans_org(ctx.session):
+        return await _vers_contrat(ctx, o)
+
+
+async def _vers_contrat(ctx: Contexte, o: Organisation) -> dict[str, Any]:
     from synelia.modules.facturation.service import revenu_mensuel
 
     ca, vcpu = await revenu_mensuel(ctx, o.id)
@@ -80,6 +103,8 @@ def contexte_pour(ctx: Contexte, org_id: str) -> Contexte:
 async def impayes(ctx: Contexte, org_id: str | None = None) -> list[m.Impaye]:
     """Factures émises/impayées en retard d'échéance, de toute la plateforme ou d'une seule
     organisation (les factures se lisent à portée plateforme : le filtre porte sur `orgId`)."""
+    from synelia.modules.facturation.service import net_a_payer
+
     aujourdhui = date.today()
     q = (
         select(Ressource.parent_id, func.count())
@@ -103,7 +128,7 @@ async def impayes(ctx: Contexte, org_id: str | None = None) -> list[m.Impaye]:
                 org=noms.get(f.orgId, f.orgId),
                 orgId=f.orgId,
                 facture=f.numero,
-                montant=f.total,
+                montant=net_a_payer(f),
                 echeance=f.echeance,
                 relances=relances.get(f.id, 0),
                 retardJours=retard,

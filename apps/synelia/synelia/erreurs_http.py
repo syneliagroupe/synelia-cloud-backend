@@ -76,4 +76,9 @@ def installer(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def _inconnue(request: Request, exc: Exception) -> ORJSONResponse:
         log.exception("erreur_interne", erreur=str(exc))
+        # Un appel amont que son pilote n'a pas traduit : c'est l'amont qui manque, pas nous.
+        if type(exc).__module__.split(".")[0] in {"openstack", "keystoneauth1"}:
+            from synelia_openstack.erreurs import traduire
+
+            return _reponse(request, traduire(exc))
         return _reponse(request, erreurs.interne(detail=type(exc).__name__))

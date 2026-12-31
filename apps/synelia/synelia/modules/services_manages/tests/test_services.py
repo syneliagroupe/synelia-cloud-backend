@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pytest
+from synelia.modules.audit.service import details_lus
+from synelia_db.modeles import Audit
 from synelia_kernel.config import reglages
 
 CORPS = {
@@ -87,6 +89,15 @@ async def test_cycle_souscription(client_org, demo):
     )
     assert r.status_code == 200 and r.json()["configuration"]["slug"] == "drive-pro"
 
+    r = await client_org.get("/v1/audit")
+    assert r.status_code == 200 and any(
+        "motDePasseObligatoire" in (e.get("detail") or "") for e in r.json()["donnees"]
+    )
+    # Les lignes d'avant portent une liste, et le journal ne se réécrit pas.
+    assert details_lus(Audit(details=["motDePasseObligatoire"])) == {
+        "champs": ["motDePasseObligatoire"]
+    }
+
     r = await client_org.get(f"/v1/services/{sid}/configuration")
     assert r.status_code == 200
 
@@ -135,13 +146,17 @@ async def test_cycle_souscription(client_org, demo):
     r = await client_org.post(f"/v1/services/{sid}/ouverture")
     assert r.status_code == 201 and r.json()["url"]
 
+    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": "user-1"})
+    assert r.status_code == 422, r.text  # pas membre de l'organisation
+    r = await client_org.get("/v1/membres")
+    membre = r.json()["donnees"][0]["userId"]
     r = await client_org.post(
-        f"/v1/services/{sid}/sieges", json={"userId": "user-1", "quotaTotal": 100}
+        f"/v1/services/{sid}/sieges", json={"userId": membre, "quotaTotal": 100}
     )
     assert r.status_code == 201, r.text
     siege_id = r.json()["id"]
 
-    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": "user-1"})
+    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": membre})
     assert r.status_code == 409
 
     r = await client_org.get(f"/v1/services/{sid}/sieges")
@@ -234,7 +249,9 @@ async def test_souscription_existante_reste_gerable(client_org, monkeypatch):
     assert r.status_code == 200 and r.json()["statut"] == "operationnel"
     r = await client_org.patch(f"/v1/services/{sid}", json={"siegesSouscrits": 6})
     assert r.status_code == 200, r.text
-    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": "user-1"})
+    r = await client_org.get("/v1/membres")
+    membre = r.json()["donnees"][0]["userId"]
+    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": membre})
     assert r.status_code == 201, r.text
     r = await client_org.delete(f"/v1/services/{sid}", params={"confirmation": "Ancien"})
     assert r.status_code == 202, r.text

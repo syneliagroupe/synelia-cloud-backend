@@ -1,6 +1,6 @@
 """Facturation : estimation, consommation, factures, paiement, prépayé, SLA, souscriptions, devis."""
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 
 async def _espace(client) -> str:
@@ -226,7 +226,26 @@ async def test_consommation_export(client):
     assert b"date" in r.content and b"montant" in r.content
 
 
-async def test_factures(client):
+def _simuler(monkeypatch) -> None:
+    from synelia_kernel.config import reglages
+
+    monkeypatch.delenv("PAYSTACK_SECRET_KEY", raising=False)
+    monkeypatch.setattr(reglages(), "simuler_socles", True)
+
+
+async def _ecritures(org_id: str) -> list[tuple[str, int]]:
+    from sqlalchemy import select
+    from synelia_db.modeles import Ressource
+    from synelia_db.session import fabrique
+
+    async with fabrique()() as s:
+        q = select(Ressource.donnees).where(
+            Ressource.type == "ecriture", Ressource.org_id == org_id
+        )
+        return sorted((d["type"], d["montant"]) for d in (await s.execute(q)).scalars())
+
+
+async def test_factures(client, monkeypatch):
     r = await client.get("/v1/facturation/factures")
     assert r.status_code == 200, r.text
     factures = r.json()["donnees"]
@@ -240,6 +259,13 @@ async def test_factures(client):
     assert r.status_code == 200 and r.headers["content-type"] == "application/pdf"
     assert r.content.startswith(b"%PDF")
 
+    # Rien n'est encaissé par cette route : elle ne solde une facture que dans la démo simulée.
+    r = await client.post(f"/v1/facturation/factures/{fid}/paiement", json={"moyenId": "moyen-x"})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "paiement_en_ligne_requis"
+    r = await client.get(f"/v1/facturation/factures/{fid}")
+    assert r.json()["statut"] == "emise"
+
+    _simuler(monkeypatch)
     r = await client.post(f"/v1/facturation/factures/{fid}/paiement", json={"moyenId": "moyen-x"})
     assert r.status_code == 200, r.text
     assert r.json()["statut"] == "payee"
@@ -263,15 +289,20 @@ async def test_moyens_paiement(client):
     assert r.status_code == 204
 
 
-async def test_prepaye_rechargement(client):
-    r = await client.post(
-        "/v1/facturation/prepaye/rechargement", json={"montant": 25000, "moyenId": "moyen-x"}
-    )
+async def test_prepaye_rechargement(client, monkeypatch):
+    corps = {"montant": 25000, "moyenId": "moyen-x"}
+    r = await client.post("/v1/facturation/prepaye/rechargement", json=corps)
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "paiement_en_ligne_requis"
+    assert await _ecritures(client.org_id) == []
+
+    _simuler(monkeypatch)
+    r = await client.post("/v1/facturation/prepaye/rechargement", json=corps)
     assert r.status_code == 200, r.text
     assert r.json()["statut"] == "credite" and r.json()["solde"] == 25000
 
 
 async def test_sla(client):
+    periode = f"{datetime.now(UTC):%Y-%m}"
     r = await client.get("/v1/facturation/sla")
     assert r.status_code == 200 and len(r.json()["engagements"]) == 3
 
@@ -280,19 +311,20 @@ async def test_sla(client):
     # être refusée, pas créditée à l'aveugle (fraude interne triviale sinon).
     r = await client.post(
         "/v1/facturation/sla/reclamations",
-        json={"periode": "2026-08", "composant": "compute", "motif": "Coupure 2h"},
+        json={"periode": periode, "composant": "compute", "motif": "Coupure 2h"},
     )
     assert r.status_code == 409 and r.json()["erreur"]["code"] == "sla_non_manque"
 
     r = await client.post(
         "/v1/facturation/sla/reclamations",
-        json={"periode": "2026-08", "composant": "inconnu", "motif": "x"},
+        json={"periode": periode, "composant": "inconnu", "motif": "x"},
     )
     assert r.status_code == 422
 
     # Manquement réel : assez de travaux `failed` récents sur une cible "compute" pour faire
     # passer la dispo constatée sous l'engagement (99.9 %) — la réclamation doit alors passer.
-    from synelia_db.modeles import Travail
+    from sqlalchemy import select
+    from synelia_db.modeles import Ressource, Travail
     from synelia_db.session import fabrique
     from synelia_kernel.dates import maintenant
     from synelia_kernel.ids import nouvel_id
@@ -316,9 +348,32 @@ async def test_sla(client):
 
     r = await client.post(
         "/v1/facturation/sla/reclamations",
-        json={"periode": "2026-08", "composant": "compute", "motif": "Coupure 2h"},
+        json={"periode": periode, "composant": "compute", "motif": "Coupure 2h"},
     )
     assert r.status_code == 201 and "reference" in r.json()
+
+    # Une seule fois par composant et par fenêtre de mesure.
+    r = await client.post(
+        "/v1/facturation/sla/reclamations",
+        json={"periode": periode, "composant": "compute", "motif": "Encore"},
+    )
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "sla_deja_credite"
+    async with fabrique()() as s:
+        q = select(Ressource).where(
+            Ressource.type == "ecriture",
+            Ressource.org_id == org_id,
+            Ressource.nom.like("Crédit SLA%"),
+        )
+        assert len((await s.execute(q)).scalars().all()) == 1
+    credits = (await client.get("/v1/facturation/sla")).json()["credits"]
+    assert [(c["composant"], c["periode"], c["credit"]) for c in credits] == [
+        ("compute", periode, 5000)
+    ]
+    r = await client.post(
+        "/v1/facturation/sla/reclamations",
+        json={"periode": "2026-01", "composant": "compute", "motif": "Vieux"},
+    )
+    assert r.status_code == 422, r.text
 
 
 async def test_souscriptions(client):
@@ -427,3 +482,156 @@ async def test_paiement_de_facture_simule(client, monkeypatch):
         if f["id"] == fid
     )
     assert facture["statut"] == "payee"
+
+
+async def test_pdf_de_facture_complet(client):
+    """Le PDF porte ce qui fait une facture : client, dates, lignes, HT, TVA et TTC."""
+    r = await client.get("/v1/facturation/factures/facture-demo/pdf")
+    assert r.status_code == 200 and r.content.startswith(b"%PDF-")
+    assert "SYN-2026-000001.pdf" in r.headers["content-disposition"]
+    texte = r.content.decode("cp1252").replace("\\(", "(").replace("\\)", ")")
+    org = (await client.get(f"/v1/organisations/{client.org_id}")).json()["nom"]
+    for attendu in (org, "2026-08", "15/09/2026", "Consommation Espace Pro", "À régler"):
+        assert attendu in texte, attendu
+    for libelle, montant in (("Total HT", "45 000"), ("TVA 18 %", "8 100"), ("TTC", "53 100")):
+        [ligne] = [x for x in texte.splitlines() if libelle in x and "Désignation" not in x]
+        assert f"{montant} FCFA" in ligne
+    assert (await client.get("/v1/facturation/factures/inconnue/pdf")).status_code == 404
+
+
+async def test_paiement_verifie_aupres_de_paystack(client, monkeypatch):
+    """Une transaction ne compte qu'une fois, pour son montant exact et en FCFA."""
+    from synelia.modules.facturation import paystack
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test")
+    transactions: dict[str, dict] = {}
+
+    async def verifier(reference):
+        return transactions.get(reference)
+
+    monkeypatch.setattr(paystack, "verifier_aupres_de_paystack", verifier)
+
+    async def payer(reference, montant, **autres):
+        transactions[reference] = {
+            "reference": reference,
+            "status": "success",
+            "currency": "XOF",
+            "channel": "card",
+            "amount": montant * 100,
+            **autres,
+        }
+        r = await client.get(f"/v1/facturation/paystack/verifier/{reference}")
+        assert r.status_code == 200, r.text
+        return r.json()["statut"]
+
+    facture = (await client.get("/v1/facturation/factures")).json()["donnees"][0]
+    fid, total = facture["id"], facture["total"]
+    url = f"/v1/facturation/factures/{fid}/paystack/initier"
+    ref1 = (await client.post(url)).json()["reference"]
+    ref2 = (await client.post(url)).json()["reference"]
+
+    assert await payer(ref1, total, currency="NGN") == "en_attente"
+    assert await payer(ref1, total - 1) == "en_attente"
+    assert await payer(ref1, total, status="abandoned") == "en_attente"
+    assert await _ecritures(client.org_id) == []
+
+    assert await payer(ref1, total) == "payee"
+    assert await payer(ref1, total) == "payee"  # webhook et retour du popup
+    assert await _ecritures(client.org_id) == [("paiement", total)]
+    r = await client.get(f"/v1/facturation/factures/{fid}")
+    assert r.json()["statut"] == "payee" and r.json()["moyen"] == "carte"
+
+    # Payée deux fois : le second versement va au prépayé, une seule fois.
+    assert await payer(ref2, total) == "payee"
+    assert await payer(ref2, total) == "payee"
+    assert await _ecritures(client.org_id) == [("credit", total), ("paiement", total)]
+
+    prepaye = paystack.generer_reference_prepaiement(client.org_id, 5000)
+    assert await payer(prepaye, 50) == "en_attente"
+    assert await payer(prepaye, 5000) == "payee"
+    inconnue = paystack.generer_reference_prepaiement("org-inconnue", 5000)
+    assert await payer(inconnue, 5000) == "en_attente"
+    assert len(await _ecritures(client.org_id)) == 3
+
+
+async def test_avance_exigee_avant_un_espace(client, monkeypatch):
+    from types import SimpleNamespace
+
+    from synelia.modules.facturation import service
+    from synelia_db.session import fabrique
+    from synelia_testing import inscrire_et_verifier
+
+    s = await inscrire_et_verifier(
+        client,
+        "awa@avance.ci",
+        "Awa",
+        "Awa!2026-secret",
+        organisation={"nom": "Avance", "pays": "CI"},
+    )
+    entetes = {"Authorization": f"Bearer {s['accessToken']}"}
+    org = s["organisationActive"]
+
+    async def creer(n: int, offre: str = "offre-espace-pro", **k):
+        corps = {
+            "code": f"EC-ABJ-0{n}",
+            "offerId": offre,
+            "site": "ABJ",
+            "cidr": f"10.{n}.0.0/22",
+            "quota": {"vcpu": 4, "ramGo": 16, "stockageTo": 0.5},
+        }
+        return await client.post("/v1/espaces", json=corps, **{"headers": entetes, **k})
+
+    async def crediter(montant: int) -> None:
+        async with fabrique()() as session:
+            await service.crediter(SimpleNamespace(session=session), org, "Avance", montant)
+            await session.commit()
+
+    async def codes() -> list[str]:
+        r = await client.get("/v1/espaces", headers=entetes)
+        return [e["code"] for e in r.json()["donnees"]]
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test")
+    r = await creer(1)
+    assert (r.status_code, r.json()["erreur"]["code"]) == (402, "avance_requise"), r.text
+    assert r.json()["erreur"]["details"]["montant"] == 53_100 and await codes() == []
+    await crediter(53_099)
+    assert (await creer(1)).status_code == 402
+    await crediter(1)
+    assert (await creer(1)).status_code == 202
+
+    # La même avance n'en ouvre pas un second, jusqu'à la suppression du premier.
+    assert (await creer(2)).status_code == 402
+    [e] = (await client.get("/v1/espaces", headers=entetes)).json()["donnees"]
+    r = await client.delete(
+        f"/v1/espaces/{e['id']}", params={"confirmation": e["code"]}, headers=entetes
+    )
+    assert r.status_code == 202 and await codes() == []
+    assert (await creer(2)).status_code == 202
+
+    assert (await creer(3, "offre-inconnue")).status_code == 422
+    assert (await creer(3, headers={})).status_code == 202  # l'équipe Synelia
+
+
+async def test_ancien_paiement_reverifie_ne_compte_pas_deux_fois(client, monkeypatch):
+    """Les paiements d'avant n'ont que leur ligne d'audit pour porter la référence."""
+    from synelia.audit import journaliser
+    from synelia.modules.facturation import paystack
+    from synelia_db.session import fabrique
+    from synelia_kernel.config import reglages
+
+    fid = (await client.get("/v1/facturation/factures")).json()["donnees"][0]["id"]
+    reference = paystack.generer_reference(client.org_id, fid)
+    async with fabrique()() as s:
+        ctx = paystack._ContexteService(session=s, reglages=reglages(), org_id_force=client.org_id)
+        await journaliser(
+            ctx,
+            action="facture.paiement",
+            cible_type="facture",
+            cible_id=fid,
+            details={"reference": reference},
+        )
+        await s.commit()
+    assert await paystack.enregistrer_paiement(
+        client.org_id, fid, 53100, moyen="carte", reference=reference
+    )
+    assert await _ecritures(client.org_id) == []

@@ -1,41 +1,35 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
-from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
-from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.deploiements import service
 from synelia.modules.deploiements.service import (
     _CLE_APPROBATION,
     SANTE_NULLE,
-    depot_app,
     depot_deploy,
-    depot_env,
 )
+from synelia.modules.projets import service as projets
+from synelia.modules.projets.service import depot_env, depot_service
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(tags=["Déploiements"])
 
-_ETAPES_DEPLOIEMENT = [
-    {"nom": "build", "dureeS": 4},
-    {"nom": "scan", "dureeS": 3},
-    {"nom": "provision", "dureeS": 5},
-    {"nom": "deploy", "dureeS": 6},
-]
 
-
-async def _deploiement_depuis_id(
-    ctx: Contexte, deploiement_id: str, *, exiger_approbation: bool = False
-) -> m.Deploiement:
-    d = await depot_deploy.obtenir(ctx, deploiement_id)
-    return d
+async def _ouvrir(ctx: Contexte, d: m.Deploiement, env: m.Environnement) -> m.Deploiement:
+    """Lance le déploiement, ou le laisse en attente si l'environnement exige une approbation."""
+    if env.protection and env.protection.approbationRequise:
+        await service._poser_drapeau(ctx, d.id, _CLE_APPROBATION, True)
+    else:
+        await service.lancer(ctx, d)
+    return await depot_deploy.obtenir(ctx, d.id)
 
 
 @router.get(
@@ -72,57 +66,43 @@ async def lancer_deploiement(
     corps: m.DeploiementDemande, ctx: Contexte = Depends(exige("app.deploy"))
 ) -> Any:
     env = await depot_env.obtenir(ctx, corps.envId)
-    version = corps.commit or corps.image or f"v{maintenant().strftime('%Y%m%d%H%M%S')}"
-    d = m.Deploiement(
-        id=nouvel_id(),
-        envId=env.id,
-        envNom=env.nom,
-        appId=env.appId or "",
-        version=version,
-        commit=corps.commit,
-        commitMessage=corps.message,
-        branche=corps.branche,
-        auteur=ctx.principal.email if ctx.principal else "systeme",
-        statut="queued",
-        etapes=[
-            m.Etape(nom=n, statut="pending", logRef=f"/deploiement/{deploiement_ref()}/etapes/{n}")
-            for n in ("build", "scan", "provision", "deploy")
-        ],
-        findings=[],
-        startedAt=maintenant(),
-        dureeS=None,
-    )
-    await depot_deploy.creer(ctx, d, parent_id=env.id)
-    awaiting = bool(env.protection and env.protection.approbationRequise)
-    if awaiting:
-        await service._poser_drapeau(ctx, d.id, _CLE_APPROBATION, True)
-    await journaliser(
-        ctx, action="deploiement.lancement", cible_type="deploiement", cible_id=d.id, cible=version
-    )
-    if awaiting:
-        return await _deploiement_depuis_id(ctx, d.id)
-    await demarrer_travail(
+    service.refuser_strategie(corps.strategie)
+    service.refuser_gel(env)
+    svc, projet = await service.service_et_projet(ctx, env)
+    source = svc.source
+    if corps.image:
+        type_source, ref = "image", corps.image
+    elif source:
+        type_source, ref = source.type, source.ref
+    else:
+        raise erreurs.validation(
+            "Ce service n'a pas de source : indiquez l'image à déployer.", {"image": "requise"}
+        )
+    git = type_source == "git"
+    branche = corps.branche or (source.branche if git and source else None)
+    for ref_git in (branche, corps.commit) if git else (None,):
+        projets.valider_source(projet, type_source, ref, ref_git)
+    d = await service.creer(
         ctx,
-        "app.deploy",
-        version,
+        env,
+        svc,
+        projet,
+        type_source=type_source,
+        ref=ref,
+        branche=branche,
+        commit=corps.commit,
+        message=corps.message,
+        bloquer_critiques=not corps.ignorerScan,
+    )
+    await journaliser(
+        ctx,
+        action="deploiement.lancement",
         cible_type="deploiement",
         cible_id=d.id,
-        entree=corps.model_dump(mode="json"),
-        etapes=[
-            {"nom": "Build de l'image", "dureeS": 4},
-            {"nom": "Scan de vulnérabilités", "dureeS": 3},
-            {"nom": "Provisionnement", "dureeS": 5},
-            {"nom": "Déploiement", "dureeS": 6},
-        ],
-        contexte={},
+        cible=d.version,
+        details={"ignorerScan": True} if corps.ignorerScan else None,
     )
-    return await _deploiement_depuis_id(ctx, d.id)
-
-
-def deploiement_ref() -> str:
-    import uuid
-
-    return str(uuid.uuid4())[:8]
+    return await _ouvrir(ctx, d, env)
 
 
 @router.get(
@@ -163,7 +143,8 @@ async def approuver_deploiement(
             cible_id=d.id,
             details={"motif": corps.motif},
         )
-        return await _deploiement_depuis_id(ctx, d.id)
+        return await depot_deploy.obtenir(ctx, d.id)
+    service.refuser_gel(await depot_env.obtenir(ctx, d.envId))
     await service._poser_drapeau(ctx, d.id, _CLE_APPROBATION, False)
     await journaliser(
         ctx,
@@ -172,20 +153,8 @@ async def approuver_deploiement(
         cible_id=d.id,
         details={"motif": corps.motif},
     )
-    await demarrer_travail(
-        ctx,
-        "app.deploy",
-        d.version,
-        cible_type="deploiement",
-        cible_id=d.id,
-        etapes=[
-            {"nom": "Build de l'image", "dureeS": 4},
-            {"nom": "Scan de vulnérabilités", "dureeS": 3},
-            {"nom": "Provisionnement", "dureeS": 5},
-            {"nom": "Déploiement", "dureeS": 6},
-        ],
-    )
-    return await _deploiement_depuis_id(ctx, d.id)
+    await service.lancer(ctx, d)
+    return await depot_deploy.obtenir(ctx, d.id)
 
 
 @router.post(
@@ -199,34 +168,8 @@ async def regler_canari_deploiement(
     corps: m.DeploiementsDeploiementIdCanariPostRequest,
     ctx: Contexte = Depends(exige("app.deploy")),
 ) -> Any:  # noqa: N803
-    d = await depot_deploy.obtenir(ctx, deploiementId)
-    env = await depot_env.obtenir(ctx, d.envId)
-    canari = env.canari or m.Canari(pct=0.0, seuil5xx=1.0, fenetreS=300)
-    if corps.action == "terminer":
-        pct = 100.0
-    elif corps.action == "annuler":
-        pct = 0.0
-    else:
-        pct = float(corps.pct if corps.pct is not None else canari.pct)
-        if corps.action == "avancer":
-            pct = min(100.0, max(0.0, canari.pct + (corps.pct or 10)))
-    await depot_env.modifier(
-        ctx,
-        d.envId,
-        {
-            "canari": env.canari.model_copy(update={"pct": pct}).model_dump(mode="json")
-            if env.canari
-            else m.Canari(pct=pct, seuil5xx=1.0, fenetreS=300).model_dump(mode="json")
-        },
-    )
-    await journaliser(
-        ctx,
-        action="deploiement.canari",
-        cible_type="deploiement",
-        cible_id=d.id,
-        details={"action": corps.action, "pct": pct},
-    )
-    return await _deploiement_depuis_id(ctx, d.id)
+    await depot_deploy.obtenir(ctx, deploiementId)
+    service.refuser_strategie("canari")
 
 
 @router.get(
@@ -238,20 +181,13 @@ async def obtenir_journaux_deploiement(
     deploiementId: str, etape: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     d = await depot_deploy.obtenir(ctx, deploiementId)
-    lignes = []
-    refs = [e for e in d.etapes if not etape or e.nom == etape]
-    for e in refs:
-        etat = "ok" if e.statut == "ok" else ("en cours" if e.statut == "running" else "en attente")
-        lignes.append(
-            m.LigneLog(
-                ts=maintenant(),
-                niveau="INFO",
-                source=e.nom,
-                message=f"[{e.nom}] étape {e.logRef} — statut : {etat}",
-            )
-        )
-    tronque = len(lignes) > 20
-    return m.ExtraitLogs(lignes=lignes[:20], tronque=tronque, lienVictoriaLogs=None)
+    brut = json.loads((await depot_deploy.secrets(ctx, d.id)).get("journal") or "[]")
+    lignes = [
+        m.LigneLog(ts=ts, niveau=niveau, source=source, message=message)
+        for ts, niveau, source, message in brut
+        if not etape or source == etape
+    ]
+    return m.ExtraitLogs(lignes=lignes[-20:], tronque=len(lignes) > 20, lienVictoriaLogs=None)
 
 
 @router.post(
@@ -267,40 +203,38 @@ async def promouvoir_deploiement(
 ) -> Any:  # noqa: N803
     d = await depot_deploy.obtenir(ctx, deploiementId)
     cible = await depot_env.obtenir(ctx, corps.envCibleId)
-    nouveau = d.model_copy(deep=True)
-    nouveau.id = nouvel_id()
-    nouveau.envId = cible.id
-    nouveau.envNom = cible.nom
-    nouveau.startedAt = maintenant()
-    nouveau.statut = "queued"
-    nouveau.etapes = [m.Etape(nom=e.nom, statut="pending", logRef=f"/{e.nom}") for e in d.etapes]
-    nouveau.dureeS = None
-    await depot_deploy.creer(ctx, nouveau, parent_id=cible.id)
+    service.refuser_gel(cible)
+    svc, projet = await service.service_et_projet(ctx, cible)
+    origine = await depot_service.obtenir(ctx, d.appId)
+    if d.statut != "live":
+        raise erreurs.conflit(
+            "Seule une version mise en service se promeut.", code="deploiement_non_promouvable"
+        )
+    if svc.projetId != origine.projetId:
+        raise erreurs.validation(
+            "La promotion se fait entre services d'un même projet.",
+            {"envCibleId": "environnement d'un autre projet"},
+        )
+    nouveau = await service.creer(
+        ctx,
+        cible,
+        svc,
+        projet,
+        type_source="image",
+        ref=(await depot_deploy.secrets(ctx, d.id))["image"],
+        branche=d.branche,
+        commit=d.commit,
+        message=d.commitMessage,
+        version=d.version,
+    )
     await journaliser(
         ctx,
         action="deploiement.promotion",
         cible_type="deploiement",
         cible_id=nouveau.id,
-        cible=version_cible(d.version),
+        cible=d.version,
     )
-    await demarrer_travail(
-        ctx,
-        "app.deploy",
-        nouveau.version,
-        cible_type="deploiement",
-        cible_id=nouveau.id,
-        etapes=[
-            {"nom": "Build de l'image", "dureeS": 4},
-            {"nom": "Scan de vulnérabilités", "dureeS": 3},
-            {"nom": "Provisionnement", "dureeS": 5},
-            {"nom": "Déploiement", "dureeS": 6},
-        ],
-    )
-    return await _deploiement_depuis_id(ctx, nouveau.id)
-
-
-def version_cible(version: str) -> str:
-    return version
+    return await _ouvrir(ctx, nouveau, cible)
 
 
 @router.post(
@@ -315,27 +249,28 @@ async def annuler_deploiement(
     ctx: Contexte = Depends(exige("app.rollback")),
 ) -> Any:  # noqa: N803
     d = await depot_deploy.obtenir(ctx, deploiementId)
-    precedents = await depot_deploy.tous(
-        ctx, filtre=lambda x: x.envId == d.envId and x.statut == "live" and x.id != d.id
-    )
-    if not precedents:
-        raise erreurs.conflit("Aucun déploiement stable à annuler.", code="rien_a_annuler")
+    svc = await depot_service.obtenir(ctx, d.appId)
+    if (await depot_service.secrets(ctx, svc.id)).get("deploiement_id") != d.id:
+        raise erreurs.conflit(
+            "Ce déploiement n'est pas la version en service.", code="pas_en_service"
+        )
+    cible = await service.version_precedente(ctx, d, corps.versionCible)
     await journaliser(
         ctx,
         action="deploiement.rollback",
         cible_type="deploiement",
         cible_id=d.id,
-        cible=corps.versionCible or d.version,
+        cible=cible.version,
     )
     await demarrer_travail(
         ctx,
         "app.rollback",
-        corps.versionCible or d.version,
+        cible.version,
         cible_type="deploiement",
         cible_id=d.id,
-        entree=corps.model_dump(mode="json"),
+        entree={"cibleId": cible.id},
     )
-    return await _deploiement_depuis_id(ctx, d.id)
+    return await depot_deploy.obtenir(ctx, d.id)
 
 
 # ── environnements ───────────────────────────────────────────────────────
@@ -348,18 +283,22 @@ async def annuler_deploiement(
 async def creer_environnement(
     corps: m.EnvironnementCreation, ctx: Contexte = Depends(exige("app.deploy"))
 ) -> Any:
-    app_id = corps.appId
-    parent_id = app_id
-    domaine_defaut = f"{corps.nom}.{ctx.reglages.domaine_apps_defaut}"
-    if app_id:
-        app = await depot_app.obtenir(ctx, app_id)
-        domaine_defaut = f"{corps.nom}.{app.domainePrincipal}"
-    await depot_env.exiger_nom_libre(ctx, corps.nom, parent_id=parent_id)
+    service.refuser_strategie("canari" if corps.canari else corps.strategie)
+    domaines = corps.domaines or []
+    if corps.appId:
+        svc = await depot_service.obtenir(ctx, corps.appId)
+        if await depot_env.tous(ctx, parent_id=svc.id):
+            raise erreurs.conflit(
+                "Ce service a déjà son environnement : modifiez-le, ou créez un second service.",
+                code="environnement_existant",
+            )
+    else:
+        await depot_env.exiger_nom_libre(ctx, corps.nom)
     env = m.Environnement(
         id=nouvel_id(),
-        appId=app_id,
+        appId=corps.appId,
         nom=corps.nom,
-        domaines=corps.domaines or [domaine_defaut],
+        domaines=domaines,
         couleur=corps.couleur or "#6366f1",
         statut="building",
         autoDeploy=m.AutoDeploy(
@@ -370,12 +309,8 @@ async def creer_environnement(
         protection=corps.protection,
         sante=SANTE_NULLE,
         strategie=corps.strategie,
-        canari=m.Canari(**corps.canari.model_dump()) if corps.canari else None,
     )
-    await depot_env.creer(ctx, env, parent_id=parent_id)
-    if app_id:
-        nb = len(await depot_env.tous(ctx, parent_id=app_id))
-        await depot_app.modifier(ctx, app_id, {"environnements": nb})
+    await depot_env.creer(ctx, env, parent_id=corps.appId)
     await journaliser(
         ctx,
         action="environnement.creation",
@@ -400,6 +335,11 @@ async def modifier_environnement(
     envId: str, corps: m.EnvironnementCreation, ctx: Contexte = Depends(exige("app.deploy"))
 ) -> Any:  # noqa: N803
     env = await depot_env.obtenir(ctx, envId)
+    service.refuser_strategie("canari" if corps.canari else corps.strategie)
+    if corps.appId and corps.appId != env.appId:
+        raise erreurs.conflit(
+            "Un environnement ne change pas de service.", code="environnement_rattache"
+        )
     if corps.nom and corps.nom != env.nom:
         await depot_env.exiger_nom_libre(ctx, corps.nom, parent_id=env.appId)
     await depot_env.modifier(ctx, envId, corps)
@@ -424,6 +364,11 @@ async def supprimer_environnement(
 ) -> Any:  # noqa: N803
     env = await depot_env.obtenir(ctx, envId)
     exiger_confirmation(env.nom, confirmation)
+    if env.appId and await depot_service.trouver(ctx, env.appId):
+        raise erreurs.conflit(
+            "Le service de cet environnement existe encore : supprimez d'abord le service.",
+            code="environnement_utilise",
+        )
     await journaliser(
         ctx,
         action="environnement.suppression",
@@ -451,12 +396,11 @@ async def lister_branches_depot(
     appId: str | None = None,
     ctx: Contexte = Depends(exige("app.deploy")),
 ) -> Any:  # noqa: N803
-    dep = Depot("application", m.ApplicationPaas)
     if not url and appId:
-        app = await dep.obtenir(ctx, appId)
-        if app.repo:
-            url = app.repo.url
-            provider = provider or app.repo.provider
+        svc = await depot_service.obtenir(ctx, appId)
+        if svc.source and svc.source.type == "git":
+            url = svc.source.ref
+            provider = provider or ("gitlab" if "gitlab" in url else "github")
     if not url or not provider:
         raise erreurs.amont_indisponible("github", "Aucun dépôt à énumérer.", donnees_partielles=[])
     try:

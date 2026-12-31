@@ -16,7 +16,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.fabrique import connexion, connexion_avec
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 
-from synelia.cibles import pilote_espace
+from synelia.cibles import pilote_espace, sur_son_socle
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, demarrer_travail, executeur
@@ -112,7 +112,6 @@ async def _rebrancher_infra_openstack_espace(
         a.creer_projet,
         domaine_id,
         f"espace-{espace.code}",
-        "RegionOne" if espace.site == "ABJ" else "GBM",
     )
     await asyncio.to_thread(
         a.poser_quotas, projet_id, espace.quota.vcpu, espace.quota.ramGo, espace.quota.stockageTo
@@ -191,6 +190,11 @@ async def _rafraichir_application_credential_secrets(
     return True
 
 
+@sur_son_socle
+async def poser_quotas(ctx: Contexte, espace_id: str, projet_id: str, q: m.Quota) -> None:
+    await asyncio.to_thread(amont().poser_quotas, projet_id, q.vcpu, q.ramGo, q.stockageTo)
+
+
 async def usage(ctx: Contexte, espace_id: str) -> dict[str, float]:
     vms = await Depot("vm", m.Vm).tous(
         ctx, filtre=lambda v: v.espaceId == espace_id and v.statut != "error"
@@ -228,6 +232,31 @@ async def verifier_quota(
             detail=f"usage={u} quota={e.quota.model_dump()}",
         )
     return e
+
+
+def exiger_site(espace: m.EspaceCloud, site: str | None) -> None:
+    """Une ressource vit là où vit son Espace : un autre site est refusé, jamais enregistré."""
+    if site and site != espace.site:
+        raise erreurs.validation(
+            f"Cet Espace est sur le site {espace.site}, pas {site}.",
+            champs={"site": f"Attendu : {espace.site}"},
+        )
+
+
+async def exiger_adresse_passerelle(ctx: Contexte, espace_id: str) -> None:
+    """Sur un socle à pont public, chaque Espace reçoit une passerelle VPN et son adresse
+    publique : sans adresse libre, refuser ici plutôt que créer l'Espace puis tout défaire."""
+    from synelia.cibles import adresse_libre
+    from synelia.modules.espaces.openvpn import _pilote_vpn
+
+    if VPN not in (await pilote_espace(ctx, espace_id, PiloteEspace)).capacites:
+        return
+    if await _pilote_vpn(ctx, espace_id) and await adresse_libre(ctx, espace_id) is None:
+        raise erreurs.conflit(
+            "Ce socle n'a aucune adresse publique libre pour la passerelle VPN de l'Espace. "
+            "Un administrateur de la plateforme doit d'abord y déclarer une plage d'IP publiques.",
+            "plages_epuisees",
+        )
 
 
 @executeur("espace.create")
@@ -281,6 +310,8 @@ class ExecuteurEspaceCreate(Executeur):
                 {k: str(v) for k, v in vpn.items() if k.startswith("vpn_")},
             )
             travail.contexte = c
+            if not vpn:
+                return "Passerelle VPN éteinte sur cette plateforme"
             return f"Passerelle OpenVPN : {vpn.get('vpn_endpoint', 'simulée')}"
         return None
 
@@ -740,7 +771,6 @@ async def assurer_secrets_openstack_espace(
         a.creer_projet,
         domaine_id,
         f"espace-{e.code}",
-        "RegionOne" if e.site == "ABJ" else "GBM",
     )
     await asyncio.to_thread(
         a.poser_quotas, projet_id, e.quota.vcpu, e.quota.ramGo, e.quota.stockageTo

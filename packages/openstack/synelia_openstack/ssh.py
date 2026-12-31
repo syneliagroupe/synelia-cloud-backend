@@ -17,6 +17,8 @@ from synelia_kernel.ids import nouvel_id
 
 
 class SshSimule:
+    est_reel = False
+
     def generer_cle(self) -> dict[str, str]:
         return {"prive": f"cle-simulee-{nouvel_id()}", "publique": f"ssh-ed25519 AAAA{nouvel_id()}"}
 
@@ -30,6 +32,8 @@ class SshSimule:
 
 
 class SshReel(SshSimule):
+    est_reel = True
+
     def generer_cle(self) -> dict[str, str]:
         import paramiko
 
@@ -61,6 +65,9 @@ class SshReel(SshSimule):
         # par Nova (même contournement que la connexion SSH manuelle vers ctrl1/comp1).
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507
         client.connect(hote, username=utilisateur, pkey=cle, timeout=20, banner_timeout=20)
+        # Une construction d'image reste muette plusieurs minutes : sans rien sur le fil, un
+        # pare-feu intermédiaire oublie la connexion.
+        client.get_transport().set_keepalive(30)
         return client
 
     def ecrire_fichier(
@@ -69,7 +76,8 @@ class SshReel(SshSimule):
         client = self._client(hote, cle_privee, utilisateur)
         try:
             dossier = chemin.rsplit("/", 1)[0]
-            client.exec_command(f"mkdir -p {dossier}")
+            # `exec_command` rend la main avant la fin : le fichier s'ouvrirait sans dossier.
+            client.exec_command(f"mkdir -p {dossier}")[1].channel.recv_exit_status()
             sftp = client.open_sftp()
             try:
                 with sftp.open(chemin, "w") as f:

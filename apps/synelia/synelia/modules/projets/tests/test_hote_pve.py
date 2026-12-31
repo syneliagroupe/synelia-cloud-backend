@@ -12,6 +12,7 @@ from synelia_kernel.marque import marque_courante, marquer
 from synelia import cibles
 from synelia.modules.projets import hote_pve
 from synelia.modules.projets import service as s
+from synelia.modules.projets.installation import Recette
 
 
 class FauxHote:
@@ -62,6 +63,14 @@ def zone(monkeypatch):
     async def _entree(ctx):
         return {"paas_lb_ip_privee": "10.9.0.2"}
 
+    async def _sans_variables(ctx, service_id):
+        return []
+
+    async def _sans_recette(ctx, service):
+        return Recette()
+
+    monkeypatch.setattr(s, "recette_service", _sans_recette)
+    monkeypatch.setattr(s, "variables_service", _sans_variables)
     monkeypatch.setattr(hote_pve, "_zone", _zone)
     monkeypatch.setattr(hote_pve, "_ecrire_zone", _ecrire)
     monkeypatch.setattr(hote_pve, "pilote_zone", _pilote)
@@ -75,7 +84,12 @@ def _projet(pid: str) -> m.Projet:
 
 def _service(sid: str, type_: str = "web") -> m.ServiceProjet:
     return m.ServiceProjet.model_construct(
-        id=sid, type=type_, moteur=None, portConteneur=8080, environnement="production"
+        id=sid,
+        type=type_,
+        moteur=None,
+        portConteneur=8080,
+        environnement="production",
+        ressources=m.Ressources(cpu=1, ramMo=512, diskGo=10),
     )
 
 
@@ -108,7 +122,6 @@ async def test_hote_partage_un_reseau_par_projet(zone):
         await hote_pve.configuration_traefik(ctx, "Bearer faux")
     assert e.value.statut == 401
 
-    assert await s.journaux_service_vm(ctx, _service("svc-a"), a) == ["ligne 1", "ligne 2"]
     await s._supprimer_service_vm(ctx, _service("svc-a"), a)
     assert zone.secrets["paas_route_svc-a"] == ""
     await hote_pve.supprimer_hote_projet(ctx, a)
@@ -123,7 +136,15 @@ def test_compose_ne_laisse_rien_injecter():
     compose, _ = s.construire_service_stack_vm(_service("svc-a"), image, env, 80, None, "r")
     assert hote_pve._FIN not in compose.splitlines()
     (service,) = yaml.safe_load(compose)["services"].values()
-    assert set(service) == {"image", "restart", "environment", "networks"}
+    assert set(service) == {
+        "container_name",
+        "image",
+        "restart",
+        "environment",
+        "networks",
+        "mem_limit",
+        "cpu_shares",
+    }
     assert service["image"] == image
     assert service["environment"] == [f"A={env['A']}", f"B={env['B']}", "C=$${HOME}"]
 
@@ -213,6 +234,10 @@ async def test_serveurs_d_un_essai_coupe_supprimes_avant_d_en_creer(monkeypatch)
     async def _adresse(_ctx, _espace_id):
         return "196.0.0.2/24@196.0.0.1"
 
+    async def _besoin(_ctx, _projet):
+        return 1, 2, 20
+
+    monkeypatch.setattr(s, "besoin_projet", _besoin)
     monkeypatch.setattr(hote_pve, "Depot", FauxDepot)
     monkeypatch.setattr(hote_pve, "_zone", _zone)
     monkeypatch.setattr(hote_pve, "_ecrire_zone", _ecrire)

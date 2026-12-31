@@ -38,7 +38,6 @@ from synelia.deps.contexte import Contexte
 RACINE = "/srv/synelia"
 DOMAINE_PROVISOIRE = ".cloud.dev01.ovh.smile.ci"
 PORT_SFTP_VM = 2222  # conteneur `atmoz/sftp` des serveurs d'hébergement
-GABARIT_DEDIE = Gabarit("paas", "paas", 1, 2, 20)
 GABARIT_PARTAGE = Gabarit("paas-partage", "paas-partage", 4, 8, 80)
 PORT_SFTP_MIN, PORT_SFTP_MAX = 49000, 51999  # même plage que `web_hebergement.sftp_dev01`
 # Les points d'entrée de Traefik sont statiques : en ajouter un redémarre l'entrée de tous les
@@ -113,7 +112,7 @@ async def _ecrire_hote(ctx: Contexte, projet: m.Projet, maj: dict[str, str]) -> 
 INSTALLER_DOCKER = """if ! docker compose version >/dev/null 2>&1; then
   cloud-init status --wait >/dev/null 2>&1 || true
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -q
+  for _ in $(seq 60); do apt-get update -q && break; sleep 5; done
   compose="docker-cli docker-compose"
   if apt-cache show docker-compose-v2 >/dev/null 2>&1; then compose=docker-compose-v2; fi
   # Debian laisse les conteneurs ouvrir un milliard de descripteurs : sshd ou MySQL les parcourent
@@ -203,10 +202,15 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     return {**zone, **maj}
 
 
+async def ip_hote(ctx: Contexte, projet: m.Projet) -> str:
+    return (await _lire_hote(ctx, projet))["pve_ip_privee"]
+
+
 async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     """(pilote, hote_id, ip privée) de l'hôte Docker du projet, créé et configuré au besoin.
     L'hôte est inscrit avant sa configuration : un échec laisse de quoi le supprimer."""
     from synelia.cibles import purger_essai_precedent
+    from synelia.modules.projets.service import besoin_projet, taille_hote
 
     p = await pilote_zone(ctx, PiloteHote)
     if p is None:
@@ -215,13 +219,22 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     if not sec.get("pve_hote_id"):
         await purger_essai_precedent(ctx, _zone_id(ctx))
         partage = projet.cible == "vm_partagee"
+        gabarit = (
+            GABARIT_PARTAGE
+            if partage
+            else Gabarit("paas", "paas", *await besoin_projet(ctx, projet))
+        )
         h = await p.creer(
             "paas-partage" if partage else f"vm-projet-{slug_court(projet.id)}",
-            GABARIT_PARTAGE if partage else GABARIT_DEDIE,
+            gabarit,
             (await _zone(ctx)).get("reseau_id") or None,
             {"zone": "paas"} if partage else {"org": ctx.org_id, "projet": projet.id},
         )
-        sec = {"pve_hote_id": h["hote_id"], "pve_ip_privee": h["ip_privee"]}
+        sec = {
+            "pve_hote_id": h["hote_id"],
+            "pve_ip_privee": h["ip_privee"],
+            **taille_hote(gabarit.vcpu, gabarit.ram_go, gabarit.disque_go),
+        }
         await _ecrire_hote(ctx, projet, sec)
         await ctx.session.commit()  # la configuration est longue : l'hôte doit lui survivre
     if not sec.get("pve_pret"):
@@ -241,6 +254,7 @@ async def installer_service(
     routage: tuple[str, str] | None,
     service_id: str,
     hote_public: str | None,
+    commande: str = "docker compose up -d",
 ) -> None:
     p, hote_id, ip = await assurer_hote(ctx, projet, compose_traefik)
     reseau = reseau_projet(projet)
@@ -254,20 +268,20 @@ cat >{racine}/docker-compose.yml <<'{_FIN}'
 {_FIN}
 {fichier_route}docker network create {reseau} >/dev/null 2>&1 || true
 docker network connect {reseau} "$(cd {RACINE} && docker compose ps -q traefik)" 2>/dev/null || true
-cd {racine} && docker compose up -d
+cd {racine} && {commande}
 """,
     )
     if hote_public:
         await publier_route(ctx, service_id, hote_public, ip)
 
 
-async def executer(ctx: Contexte, projet: m.Projet, script: str) -> str | None:
+async def executer(ctx: Contexte, projet: m.Projet, script: str, **options: Any) -> str | None:
     """Une commande sur l'hôte du projet ; `None` s'il n'a jamais été créé."""
     sec = await _lire_hote(ctx, projet)
     p = await pilote_zone(ctx, PiloteHote)
     if p is None or not sec.get("pve_hote_id"):
         return None
-    return await p.executer(sec["pve_hote_id"], script)
+    return await p.executer(sec["pve_hote_id"], script, **options)
 
 
 async def publier_route(ctx: Contexte, route_id: str, hote: str, ip: str) -> None:
@@ -277,6 +291,7 @@ async def publier_route(ctx: Contexte, route_id: str, hote: str, ip: str) -> Non
     if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", hote) or ".." in hote:
         raise erreurs.conflit(f"Nom d'hôte invalide : « {hote} ».", code="hote_invalide")
     cle = f"paas_route_{route_id}"
+    await _ecrire_zone(ctx, {})  # verrou : un même nom ne se prend pas deux fois
     for k, v in (await _zone(ctx)).items():
         if not v or k == cle or not k.startswith("paas_route_"):
             continue
@@ -293,6 +308,8 @@ async def retirer_route(ctx: Contexte, service_id: str) -> None:
 async def ouvrir_sftp(ctx: Contexte, hebergement_id: str, ip: str) -> tuple[str, int]:
     """(hôte public, port) du SFTP d'un hébergement : un port TCP de l'entrée lui est réservé."""
     zone = await assurer_entree(ctx)
+    await _ecrire_zone(ctx, {})  # verrou : deux hébergements ne prennent pas le même port
+    zone = {**zone, **await _zone(ctx)}
     cle = f"sftp_route_{hebergement_id}"
     if zone.get(cle):
         port = int(zone[cle].split(" ")[0])

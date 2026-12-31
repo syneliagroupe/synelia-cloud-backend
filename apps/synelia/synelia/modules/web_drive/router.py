@@ -13,6 +13,7 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.modules.organisations.service import exiger_membre
 from synelia.modules.web_drive import service
 from synelia.modules.web_drive.service import depot, depot_siege
 from synelia.travaux import demarrer_travail
@@ -140,6 +141,11 @@ async def modifier_drive(
     }
     if corps.sieges is not None:
         modifs["sieges"] = _sieges_souscrits(drive, corps.sieges)
+    # Le dépôt fusionne en surface : un réglage partiel y effacerait ses voisins.
+    for cle in ("partage", "versionsFichiers", "corbeille"):
+        if cle in modifs:
+            recus = {k: v for k, v in modifs[cle].items() if v is not None}
+            modifs[cle] = getattr(drive, cle).model_dump(mode="json") | recus
     await depot.modifier(ctx, driveId, modifs)
     await journaliser(
         ctx,
@@ -230,6 +236,7 @@ async def attribuer_siege_drive(
             "Le plan drive ne comprend pas plus de sièges.",
             detail=f"souscrits={drive.sieges.souscrits}",
         )
+    await exiger_membre(ctx, corps.userId)
     siege = m.Siege(
         id=nouvel_id(),
         managedServiceId=driveId,

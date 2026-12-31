@@ -9,6 +9,8 @@ from typing import Any
 
 from synelia_kernel.ids import nouvel_id
 
+from synelia_openstack import octavia
+
 
 class NetworkSimule:
     """Aucun amont : renvoie des identifiants plausibles, instantanément."""
@@ -69,6 +71,9 @@ class NetworkSimule:
         return lb
 
     def supprimer_load_balancer(self, lb_id: str) -> None:
+        return None
+
+    def configurer_lb(self, lb_id: str, etat: octavia.Etat) -> None:
         return None
 
     def associer_ip_flottante_lb(self, lb_id: str, projet_id: str | None) -> dict[str, Any]:
@@ -194,21 +199,23 @@ class NetworkOpenStack(NetworkSimule):
             return None
 
     def details_lb(self, lb_id: str) -> dict[str, Any] | None:
-        """Load balancer Octavia réel (statuts de provisioning/exploitation + VIP) —
+        """Load balancer Octavia réel (statuts, et l'adresse où le joindre : publique s'il en a une) —
         `None` s'il a disparu hors bande. Même en `ERROR`/`OFFLINE` (état courant du
         lab), c'est une information réelle : l'appelant la reflète au lieu d'une
         fiche DB figée."""
+        c = self._c()
         try:
-            lb = self._c().load_balancer.get_load_balancer(lb_id)
+            lb = c.load_balancer.get_load_balancer(lb_id)
         except Exception as exc:  # noqa: BLE001 — seul le 404 vaut fantôme, le reste remonte
             if "NotFound" in type(exc).__name__:
                 return None
             raise
+        publique = next(c.network.ips(port_id=lb.vip_port_id), None) if lb.vip_port_id else None
         return {
             "id": lb.id,
             "provisioning": lb.provisioning_status,
             "exploitation": lb.operating_status,
-            "vip": lb.vip_address,
+            "vip": publique.floating_ip_address if publique else lb.vip_address,
         }
 
     def creer_reseau(self, nom: str, cidr: str, **kw: Any) -> dict[str, Any]:
@@ -319,6 +326,9 @@ class NetworkOpenStack(NetworkSimule):
             resultat["fip_id"] = fip.get("id")
             resultat["fip_adresse"] = fip.get("adresse")
         return resultat
+
+    def configurer_lb(self, lb_id: str, etat: octavia.Etat) -> None:
+        octavia.configurer(self._c().load_balancer, lb_id, etat)
 
     def supprimer_load_balancer(self, lb_id: str) -> None:
         self._c().load_balancer.delete_load_balancer(lb_id, cascade=True, ignore_missing=True)
@@ -595,18 +605,13 @@ class NetworkOpenStack(NetworkSimule):
 
     def attacher_groupe_serveur(self, groupe_id: str, serveur_id: str) -> None:
         c = self._c()
-        port = next(iter(c.network.ports(device_id=serveur_id)), None)
-        if port is None:
-            return
-        ids = set(port.security_group_ids or [])
-        ids.add(groupe_id)
-        c.network.update_port(port.id, security_group_ids=list(ids))
+        # Toutes les cartes : une règle qui n'en couvre qu'une laisserait passer par les autres.
+        for port in list(c.network.ports(device_id=serveur_id)):
+            ids = {*(port.security_group_ids or []), groupe_id}
+            c.network.update_port(port.id, security_group_ids=list(ids))
 
     def detacher_groupe_serveur(self, groupe_id: str, serveur_id: str) -> None:
         c = self._c()
-        port = next(iter(c.network.ports(device_id=serveur_id)), None)
-        if port is None:
-            return
-        ids = set(port.security_group_ids or [])
-        ids.discard(groupe_id)
-        c.network.update_port(port.id, security_group_ids=list(ids))
+        for port in list(c.network.ports(device_id=serveur_id)):
+            ids = set(port.security_group_ids or []) - {groupe_id}
+            c.network.update_port(port.id, security_group_ids=list(ids))

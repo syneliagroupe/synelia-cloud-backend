@@ -37,8 +37,14 @@ def utc(d: datetime | None) -> datetime | None:
     return d.astimezone(UTC) if d.tzinfo else d.replace(tzinfo=UTC)
 
 
+def details_lus(a: Audit) -> dict[str, Any]:
+    """Le journal est scellé : une ligne ancienne dont les détails sont une liste se lit telle
+    quelle, elle ne se corrige pas."""
+    return a.details if isinstance(a.details, dict) else {"champs": a.details} if a.details else {}
+
+
 def vers_contrat(a: Audit, org_nom: str | None, noms: dict[str, str]) -> dict[str, Any]:
-    details = a.details or {}
+    details = details_lus(a)
     acteur = a.acteur or "systeme"
     if acteur.startswith("cle:"):
         type_acteur = "api"

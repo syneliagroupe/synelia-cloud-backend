@@ -165,6 +165,7 @@ async def _creer_tunnel(client, nom="vpn-site"):
             "type": "ipsec",
             "passerelleDistante": "203.0.113.10",
             "reseauxAnnonces": ["10.50.0.0/16"],
+            "secretPartage": "cle-partagee-de-test",
         },
     )
 
@@ -241,10 +242,16 @@ async def test_cycle_ip(client):
     r = await client.get("/v1/ips")
     assert r.status_code == 200 and any(x["id"] == ipid for x in r.json()["donnees"])
 
-    r = await client.patch(
-        f"/v1/ips/{ipid}", json={"espaceId": ESPACE, "site": "ABJ", "ptr": "www.example.com"}
-    )
-    assert r.status_code == 200 and r.json()["ptr"] == "www.example.com"
+    # Ce qu'aucun socle ne pose est refusé, jamais inscrit sur la fiche.
+    corps = {"espaceId": ESPACE, "site": "ABJ"}
+    for ecart in ({"ptr": "www.example.com"}, {"antiDdos": True}, {"espaceId": "autre"}):
+        r = await client.patch(f"/v1/ips/{ipid}", json={**corps, **ecart})
+        assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", ecart
+    r = await client.patch(f"/v1/ips/{ipid}", json={**corps, "site": "GBM"})
+    assert r.status_code == 422 and "site" in r.json()["champs"]
+    assert (await client.patch(f"/v1/ips/{ipid}", json=corps)).json() == ip
+    r = await client.post("/v1/ips", json={**corps, "ptr": "www.example.com"})
+    assert r.status_code == 422
 
     r = await client.delete(f"/v1/ips/{ipid}", params={"confirmation": ip["adresse"]})
     assert r.status_code == 204
@@ -438,24 +445,17 @@ async def test_cycle_load_balancer(client):
     r = await client.get(f"/v1/load-balancers/{lbid}")
     assert r.status_code == 200 and r.json()["exposure"] == "public"
 
-    r = await client.patch(
-        f"/v1/load-balancers/{lbid}",
-        json={
-            "espaceId": ESPACE,
-            "nom": "lb-api-2",
-            "layer": "l7",
-            "exposure": "interne",
-            "algo": "least_conn",
-        },
-    )
-    assert r.status_code == 200 and r.json()["exposure"] == "interne"
+    corps = {"espaceId": ESPACE, "nom": "lb-api-2", "layer": "l7", "exposure": "public"}
+    r = await client.patch(f"/v1/load-balancers/{lbid}", json={**corps, "algo": "least_conn"})
+    assert r.status_code == 200 and r.json()["algo"] == "least_conn", r.text
 
     # Modifier sans renommer : le nom du LB lui-même n'est pas « déjà pris ».
-    r = await client.patch(
-        f"/v1/load-balancers/{lbid}",
-        json={"espaceId": ESPACE, "nom": "lb-api-2", "layer": "l7", "exposure": "public"},
-    )
-    assert r.status_code == 200 and r.json()["exposure"] == "public", r.text
+    r = await client.patch(f"/v1/load-balancers/{lbid}", json=corps)
+    assert r.status_code == 200 and r.json()["algo"] == "least_conn", r.text
+
+    # L'adresse est posée à la création : changer d'exposition n'aurait aucun effet.
+    r = await client.patch(f"/v1/load-balancers/{lbid}", json={**corps, "exposure": "interne"})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
 
     r = await client.put(
         f"/v1/load-balancers/{lbid}/pool",
@@ -512,18 +512,24 @@ async def test_cycle_vpn(client):
     )
     assert r.status_code == 200 and r.json()["nom"] == "vpn-site-2"
 
-    r = await client.post(
-        f"/v1/vpn/{tid}/profils", json={"nom": "alice", "utilisateur": "alice@corp"}
-    )
-    assert r.status_code == 201 and r.json()["configuration"]
-
-    r = await client.delete(f"/v1/vpn/{tid}/profils/alice")
-    assert r.status_code == 204
-
     r = await client.post(f"/v1/vpn/{tid}/renegociation")
     assert r.status_code == 200 and r.json()["derniereNegociation"]
 
     r = await client.delete(f"/v1/vpn/{tid}", params={"confirmation": "vpn-site-2"})
+    assert r.status_code == 204
+
+    # L'accès nomade : un par Espace, et c'est lui qui porte les profils.
+    corps = {"espaceId": ESPACE, "nom": "nomade", "type": "ssl"}
+    r = await client.post("/v1/vpn", json=corps)
+    assert r.status_code == 201 and r.json()["statut"] == "up", r.text
+    tid = r.json()["id"]
+    assert (await client.post("/v1/vpn", json={**corps, "nom": "nomade-2"})).status_code == 409
+    r = await client.post(
+        f"/v1/vpn/{tid}/profils", json={"nom": "alice", "utilisateur": "alice@corp"}
+    )
+    assert r.status_code == 201 and r.json()["configuration"]
+    assert (await client.delete(f"/v1/vpn/{tid}/profils/alice")).status_code == 204
+    r = await client.delete(f"/v1/vpn/{tid}", params={"confirmation": "nomade"})
     assert r.status_code == 204
 
 
@@ -542,7 +548,7 @@ def test_configuration_traefik() -> None:
             "vip": "",
             "algo": "weighted",
             "sticky": "cookie",
-            "listeners": [{"protocole": "https", "port": 443}],
+            "listeners": [{"protocole": "HTTPS", "port": 443}],
             "pool": [
                 {"targetId": "a", "targetLabel": "a", "poids": 3, "sante": "ok"},
                 {"targetId": "b", "targetLabel": "b", "poids": 1, "sante": "drain"},
@@ -564,17 +570,27 @@ def test_configuration_traefik() -> None:
                 "taux5xx": 0,
                 "connexions": 0,
             },
-            "reglesL7": [{"hote": "api.example.ci", "cible": "a"}],
+            "reglesL7": [
+                {"hote": "api.example.ci", "cible": "a"},
+                {"chemin": "/admin/*", "cible": "refus-403"},
+                {"entete": "X-Canary: oui", "cible": "b"},
+            ],
         }
     )
     conf = configuration(lb, {"a": "10.0.0.5", "b": "10.0.0.6"})  # c : adresse inconnue
     assert set(conf) == {"http"}
     pool = conf["http"]["services"]["pool"]["loadBalancer"]
-    assert pool["servers"] == [{"url": "http://10.0.0.5:443", "weight": 3}]
+    assert pool["servers"] == [{"url": "http://10.0.0.5:80", "weight": 3}]
     assert pool["healthCheck"]["path"] == "/sante" and pool["sticky"]["cookie"]
     regle = conf["http"]["routers"]["tcp-443-regle-0"]
     assert regle["rule"] == "Host(`api.example.ci`)" and regle["service"] == "regle-0"
     assert regle["tls"] == {"certResolver": "le"}
+    refus = conf["http"]["routers"]["tcp-443-regle-1"]
+    assert refus["rule"] == "PathPrefix(`/admin`)" and refus["priority"] < regle["priority"]
+    assert refus["middlewares"] == ["refus-403"] and "refus-403" in conf["http"]["middlewares"]
+    canari = conf["http"]["routers"]["tcp-443-regle-2"]
+    assert canari["rule"] == "Header(`X-Canary`, `oui`)"
+    assert canari["service"] == "pool"  # cible en drainage : le pool commun répond
 
 
 async def test_configuration_traefik_exige_le_jeton(client):

@@ -16,6 +16,7 @@ import pytest
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import SpecEspace, SpecVpn
 from synelia_fournisseurs.kubernetes import PoolSpec, SpecCluster
+from synelia_fournisseurs.metriques import MetriquesProxmox, SpecMesure
 from synelia_fournisseurs.proxmox import (
     ConfigProxmox,
     EspaceProxmox,
@@ -166,6 +167,46 @@ def test_instantane_restaure(cfg: ConfigProxmox, vm: str) -> None:
     assert not pil.instantane_utilisable(vm, ref)
 
 
+def test_instantane_avec_memoire(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    pil.executer(vm, "echo vive >/run/t")  # tmpfs : ne survit que si la mémoire est figée
+    ref = pil.instantane(vm, "chaud", memoire=True)
+    taille, memoire = pil.details_instantane(vm, ref)
+    assert memoire and taille > 0
+    pil.executer(vm, "rm /run/t")
+    pil.restaurer(vm, ref)
+    assert pil.statut(vm) == v.StatutVm.en_marche
+    assert pil.executer(vm, "cat /run/t").strip() == "vive"
+    pil.supprimer_instantane(vm, ref)
+    froid = pil.instantane(vm, "froid")
+    assert pil.details_instantane(vm, froid) == (0.0, False)
+    pil.restaurer(vm, froid)
+    assert pil.statut(vm) == v.StatutVm.en_marche  # rallumée après la restauration
+    pil._attendre_ip(vm)
+    pil.supprimer_instantane(vm, froid)
+
+
+def test_cartes_reseau(cfg: ConfigProxmox, vm: str) -> None:
+    pil, res = VmProxmox(cfg), ReseauProxmox(cfg)
+    pil._attendre_ip(vm)
+    compte = "cloud-init status --wait >/dev/null; ip -4 -o addr | grep -c 'inet 10.77.0.'"
+    ip = res.reserver_ip({}, "203.0.113.21/24@203.0.113.1")
+    pil.cartes_reseau(vm, 2)
+    privee = pil._attendre_ip(vm)
+    assert pil.executer(vm, compte).strip() == "2"
+    res.associer_ip(ip["id"] or "", vm)
+    pil._attendre_ip(vm)
+    assert pil.executer(vm, compte).strip() == "2"
+    assert "203.0.113.21" in pil.executer(vm, "ip -4 -o addr")
+    assert pil.ip_privee(vm) == privee
+    pil.cartes_reseau(vm, 1)
+    pil._attendre_ip(vm)
+    assert pil.executer(vm, compte).strip() == "1"
+    assert "203.0.113.21" in pil.executer(vm, "ip -4 -o addr")  # l'IP publique est restée
+    res.dissocier_ip(ip["id"] or "", vm)
+    pil._attendre_ip(vm)
+
+
 def test_sauvegarde_vzdump(cfg: ConfigProxmox, vm: str) -> None:
     pil = VmProxmox(cfg)
     pil.executer(vm, "echo archive >/root/t; sync")
@@ -176,6 +217,34 @@ def test_sauvegarde_vzdump(cfg: ConfigProxmox, vm: str) -> None:
     assert pil.executer(vm, "cat /root/t").strip() == "archive"
     pil.supprimer_instantane(vm, ref)
     assert not pil.instantane_utilisable(vm, ref)
+
+
+@pytest.mark.parametrize("archive", [True, False])
+def test_essayer_copie(cfg: ConfigProxmox, vm: str, archive: bool) -> None:
+    """L'exercice de reprise : la copie démarre à côté, sans réseau, et rien n'en reste."""
+    pil = VmProxmox(cfg)
+    ref = pil.sauvegarder(vm, "exercice") if archive else pil.instantane(vm, "exercice")
+
+    def vmids() -> set[int]:
+        return {x["vmid"] for x in pil._api("GET", f"/nodes/{cfg.noeud}/qemu")}
+
+    avant = vmids()
+    vues: list[dict] = []
+    origine = pil._attendre_agent
+
+    def _observer(essai: str) -> None:
+        vues.append(pil._api("GET", pil._qemu(essai) + "/config"))
+        origine(essai)
+
+    pil._attendre_agent = _observer  # type: ignore[method-assign]
+    try:
+        with marquer("lab-essai/1"):
+            assert pil.essayer_copie(vm, ref) is True
+        assert not [k for k in vues[0] if k.startswith("net")]
+        assert "lab-essai/1" in vues[0]["description"]
+        assert vmids() == avant and pil.statut(vm) == v.StatutVm.en_marche
+    finally:
+        pil.supprimer_instantane(vm, ref)
 
 
 def test_pare_feu_et_groupes(cfg: ConfigProxmox, vm: str) -> None:
@@ -225,7 +294,9 @@ def test_volume(cfg: ConfigProxmox, vm: str) -> None:
     assert vol.statut_volume(volid) == "available"
     assert vol.attacher(volid, vm) == volid
     assert vol.attacher(volid, vm) == volid  # déjà attaché : rien à faire
-    assert "donnees" in pil.executer(vm, f"head -c 7 {dernier}")
+    # Vu une fois : l'invité a mis un instant à revoir le disque rattaché à chaud.
+    attendre = f'for _ in $(seq 20); do [ -n "{dernier}" ] && break; sleep 1; done'
+    assert "donnees" in pil.executer(vm, f"{attendre}; head -c 7 {dernier}")
     vol.detacher(volid, vm)
     vol.supprimer(volid)
     assert vol._emplacement(vm, volid) is None
@@ -344,3 +415,23 @@ def test_kubernetes_k3s(cfg: ConfigProxmox) -> None:
     finally:
         k8s.supprimer(cl)
     assert k8s.statut(cl) == "DELETE_COMPLETE"
+
+
+def test_metriques(cfg: ConfigProxmox, vm: str) -> None:
+    """Une charge posée dans la VM se lit dans ses mesures, et le disque vient de l'agent."""
+    VmProxmox(cfg).executer(vm, "nohup timeout 240 sh -c 'while :; do :; done' >/dev/null 2>&1 &")
+    pil, spec = MetriquesProxmox(cfg), SpecMesure("vm", vm)
+    fin = time.monotonic() + 240  # `rrddata` a un point par minute, avec retard
+    r: dict[str, float] = {}
+    while time.monotonic() < fin and r.get("cpu", 0) < 40:
+        time.sleep(10)
+        r = pil.releve(spec)
+    print("relevé", r)
+    assert r["cpu"] >= 40, r
+    assert 0 < r["ram"] <= 100 and 0 < r["disque"] < 100 and r["reseau_entrant"] >= 0
+    for fenetre in ("24h", "7j", "30j"):
+        h = pil.historique(spec, fenetre)
+        print(fenetre, h)
+        assert set(h) == {"cpu", "ram", "reseau_entrant"}
+    assert pil.historique(spec, "24h")["cpu"], "aucun point sur 24 h"
+    assert pil.releve(SpecMesure("vm", "pve/99999")) == {}

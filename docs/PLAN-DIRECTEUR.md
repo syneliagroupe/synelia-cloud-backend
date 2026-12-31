@@ -492,6 +492,8 @@ Règles :
   détection de réutilisation (famille de rafraîchissement).
 - Emprunt d'identité (`POST /organisations/{id}/emprunt-identite`) : jeton marqué
   `emprunt: true`, 30 min, journalisé, bandeau côté frontend.
+  L'équipe Synelia l'ouvre avant toute lecture ou écriture chez un client dont elle n'est pas
+  membre (`exiger_acces_temporaire`) ; `SYNELIA_ACCES_TEMPORAIRE_REQUIS=false` lève l'exigence.
 - Élévation (`/admin/equipe/{id}/elevation`) : rôle `super_admin` temporaire, motif
   obligatoire, expiration.
 - Idempotence des mutations sensibles : en-tête `Idempotency-Key` stocké 24 h dans Valkey.

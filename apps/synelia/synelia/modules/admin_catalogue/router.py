@@ -19,7 +19,8 @@ from synelia.depot import Depot
 from synelia.deps import Page, exige_admin
 from synelia.deps.contexte import Contexte
 from synelia.deps.pagination import filtrer_trier_paginer
-from synelia.modules.facturation.service import CycleFacturation
+from synelia.modules.facturation.service import CycleFacturation, net_a_payer
+from synelia.modules.modeles import service as modeles
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/admin", tags=["Super admin — produit"])
@@ -33,13 +34,6 @@ depot_fiche = Depot(
 )
 depot_version = Depot(
     "version_service", m.VersionService, plateforme=True, libelle="Version de service"
-)
-depot_modele = Depot(
-    "modele_applicatif",
-    m.ModeleApplicatif,
-    plateforme=True,
-    champ_nom="slug",
-    libelle="Modèle applicatif",
 )
 depot_offre = Depot("offre", m.Offre, plateforme=True, champ_nom="code", libelle="Offre")
 depot_cycle = Depot(
@@ -287,10 +281,12 @@ async def modifier_modele_applicatif(
     slug: str, corps: m.ModeleApplicatif, ctx: Contexte = Depends(exige_admin("catalog.edit"))
 ) -> Any:
     modele = corps.model_copy(update={"slug": slug})
-    if await depot_modele.trouver(ctx, slug, org_id=None):
-        await depot_modele.remplacer(ctx, slug, modele, org_id=None)
+    # Préfixé : le slug seul est déjà l'identifiant d'une fiche de catalogue ou d'un ancien modèle.
+    ident = f"modele-{slug}"
+    if await modeles.depot.trouver(ctx, ident, org_id=None):
+        await modeles.depot.remplacer(ctx, ident, modele, org_id=None)
     else:
-        await depot_modele.creer(ctx, modele, org_id=None, id_=slug)
+        await modeles.depot.creer(ctx, modele, org_id=None, id_=ident)
     await journaliser(
         ctx, action="modele_applicatif.maj", cible_type="modele_applicatif", cible_id=slug
     )
@@ -420,7 +416,7 @@ async def lancer_relances(
         facture = trouvees[0]
         sujet = f"{objet} : facture {facture.numero}"
         texte = (
-            f"Votre facture {facture.numero} de {facture.total} {facture.devise}, "
+            f"Votre facture {facture.numero} de {net_a_payer(facture)} {facture.devise}, "
             f"à échéance le {facture.echeance}, reste à régler."
         )
         membres = await admin_service.membres_a_prevenir(

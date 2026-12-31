@@ -33,7 +33,7 @@ from synelia_fournisseurs.reseau import PiloteLb, PiloteReseau
 @dataclass(frozen=True)
 class Cible:
     type: str  # "openstack" | "proxmox" | "simule"
-    config: Any = None  # ConfigProxmox… ; rien pour OpenStack (réglages du processus)
+    config: Any = None  # ConfigProxmox, ConfigOpenStack ; `None` : l'OpenStack du processus
     identifiants: dict[str, Any] = field(default_factory=dict)
     desactivees: frozenset[str] = frozenset()  # éteintes par le super admin sur ce backend
 
@@ -170,7 +170,14 @@ def pilote[P](cible: Cible, port: type[P]) -> Any:
         raise erreurs.non_porte(
             f"Le backend « {cible.type} » ne porte pas {port.__name__}."
         ) from None
-    return Asynchrone(fabrique(cible), cible.desactivees)
+    p = fabrique(cible)
+    if cible.type == "openstack":
+        # Les pilotes OpenStack ouvrent leur connexion à chaque appel : ils visent celui-ci,
+        # quel que soit l'Espace dont s'occupait l'appelant.
+        from synelia_openstack.fabrique import Epingle
+
+        p = Epingle(p, cible.config)
+    return Asynchrone(p, cible.desactivees)
 
 
 def cible_par_defaut(identifiants: dict[str, Any] | None = None) -> Cible:
