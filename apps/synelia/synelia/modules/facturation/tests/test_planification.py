@@ -24,7 +24,7 @@ from synelia_kernel.config import reglages
 from synelia_kernel.dates import iso, maintenant
 from synelia_kernel.ids import nouvel_id
 
-CYCLE, RELANCES, RELEVE, SSL = PLANIFICATIONS
+CYCLE, RELANCES, RELEVE, SSL, ALERTES = PLANIFICATIONS
 
 
 def _le(*a: int) -> datetime:
@@ -109,6 +109,8 @@ async def _facture(id_: str, org_id: str, echeance: date, statut="emise", total=
         (RELANCES, _le(2027, 1, 1, 5), _le(2026, 12, 31, 6), _le(2027, 1, 1, 6)),
         (RELEVE, _le(2027, 1, 1, 0, 30), _le(2027, 1, 1), _le(2027, 1, 1, 1)),
         (SSL, _le(2027, 1, 1, 3, 0, 1), _le(2027, 1, 1, 3), _le(2027, 1, 2, 3)),
+        (ALERTES, _le(2027, 1, 1, 0, 4, 59), _le(2027, 1, 1), _le(2027, 1, 1, 0, 5)),
+        (ALERTES, _le(2027, 1, 1, 0, 5), _le(2027, 1, 1, 0, 5), _le(2027, 1, 1, 0, 10)),
     ],
 )
 def test_echeances(p, quand, precedente, suivante):
@@ -143,7 +145,7 @@ async def test_facturation_eteinte_par_defaut(client, courriels):
     assert reglages().facturation_auto is False
     await _passer(_le(2026, 12, 31, 14))
     types = {t.type for t in await _passer(_le(2027, 1, 1, 7))}
-    assert types == {"metrologie.releve", "web.ssl.renouvellement_auto"}
+    assert types == {"metrologie.releve", "web.ssl.renouvellement_auto", "supervision.alertes"}
     assert await _factures("2026-12") == [] and courriels == []
 
 
@@ -186,7 +188,7 @@ async def test_temporal_recoit_le_travail(client, monkeypatch):
     monkeypatch.setattr(temporal, "lancer", _lancer)
     await planification.passer(_le(2026, 12, 31, 14))
     await planification.passer(_le(2026, 12, 31, 15))
-    assert lances == ["metrologie.releve"]
+    assert lances == ["metrologie.releve", "supervision.alertes"]
 
 
 # ── cycle mensuel ────────────────────────────────────────────────────────────

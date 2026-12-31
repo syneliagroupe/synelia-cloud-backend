@@ -9,9 +9,9 @@ from synelia_contract import modeles as m
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
-from synelia.modules.observabilite import service
-from synelia.modules.observabilite.service import depot
-from synelia.modules.observabilite.service import victoria as _victoria
+from synelia.modules.observabilite import alertes, service
+from synelia.modules.observabilite.alertes import depot
+from synelia.modules.observabilite.mesures import victoria as _victoria
 
 router = APIRouter(prefix="/observabilite", tags=["Observabilité"])
 
@@ -43,9 +43,10 @@ async def creer_regle_alerte(
     corps: m.RegleAlerteCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
     regle = service.regle_vers_modele(corps, ctx)
-    await depot.creer(ctx, regle)
+    secrets = await alertes.secrets_de(ctx, corps.destinataires, corps.urlWebhook)
     if regle.actif:
-        service.appliquer_regle_k8s(regle)
+        await alertes.valider(ctx, regle, secrets.get("url_webhook"))
+    await depot.creer(ctx, regle, secrets=secrets)
     await journaliser(
         ctx,
         action="observabilite.alerte.creation",
@@ -68,23 +69,18 @@ async def modifier_regle_alerte(
     alerteId: str, corps: m.RegleAlerteCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
     regle = await depot.obtenir(ctx, alerteId)
-    patch = {
-        "cible": corps.cible,
-        "metrique": corps.metrique,
-        "seuil": corps.seuil,
-        "canaux": corps.canaux,
-    }
-    if corps.plage is not None:
-        patch["plage"] = corps.plage
-    if corps.escalade is not None:
-        patch["escalade"] = corps.escalade
-    if corps.actif is not None:
-        patch["actif"] = corps.actif
-    updated = await depot.modifier(ctx, alerteId, patch)
+    updated = regle.model_copy(
+        update=corps.model_dump(exclude_none=True, exclude={"destinataires", "urlWebhook"})
+    )
+    secrets = await alertes.secrets_de(ctx, corps.destinataires, corps.urlWebhook)
     if updated.actif:
-        service.appliquer_regle_k8s(updated)
-    else:
-        service.supprimer_regle_k8s(alerteId)
+        connus = {**await depot.secrets(ctx, alerteId), **secrets}
+        await alertes.valider(ctx, updated, connus.get("url_webhook"))
+    await depot.remplacer(ctx, alerteId, updated)
+    await depot.definir_secrets(ctx, alerteId, secrets)
+    # Autre seuil ou autre cible : le dépassement en cours n'est plus celui de cette règle.
+    await alertes.depot_etat.supprimer_enfants(ctx, alerteId)
+    service.supprimer_regle_k8s(alerteId)
     await journaliser(
         ctx,
         action="observabilite.alerte.modification",
@@ -102,6 +98,7 @@ async def supprimer_regle_alerte(
     regle = await depot.obtenir(ctx, alerteId)
     exiger_confirmation(regle.cible, confirmation)
     service.supprimer_regle_k8s(alerteId)
+    await alertes.depot_etat.supprimer_enfants(ctx, alerteId)
     await depot.supprimer(ctx, alerteId, logique=True)
     await journaliser(
         ctx,
@@ -118,9 +115,11 @@ async def supprimer_regle_alerte(
     response_model=m.ObservabiliteAlertesAlerteIdTestPostResponse,
     response_model_exclude_none=True,
 )
-async def tester_regle_alerte(alerteId: str, ctx: Contexte = Depends(exige(None))) -> Any:  # noqa: N803
+async def tester_regle_alerte(
+    alerteId: str, ctx: Contexte = Depends(exige("network.manage"))
+) -> Any:  # noqa: N803
     regle = await depot.obtenir(ctx, alerteId)
-    return {"envoye": True, "canaux": regle.canaux}
+    return {"envoye": True, "canaux": await alertes.tester(ctx, regle)}
 
 
 @router.get(
@@ -138,13 +137,15 @@ async def lister_evenements_supervision(  # noqa: PLR0913
 ) -> Any:
     from synelia.deps.pagination import filtrer_trier_paginer
 
-    events = await service.evenements(ctx)
+    events = await service.evenements(ctx, ressourceId, depuis)
     if gravite:
         events = [e for e in events if e["gravite"] == gravite]
-    if ressourceId:
-        events = [e for e in events if ressourceId in e["ressource"]]
     return filtrer_trier_paginer(
-        events, page, champs_recherche=("ressource", "message"), tri_defaut="ts"
+        events,
+        page,
+        champs_recherche=("ressource", "message"),
+        tri_defaut="ts",
+        ordre_defaut="desc",
     )
 
 
@@ -184,11 +185,6 @@ async def obtenir_metriques(
     fenetre: str = "24h",
     ctx: Contexte = Depends(exige(None)),
 ) -> Any:  # noqa: N803
-    # `service.metriques` enchaîne jusqu'à huit appels httpx synchrones vers VictoriaMetrics
-    # (un par série + un par tuile) : même garde `asyncio.to_thread` que `obtenir_journaux`
-    # ci-dessus — un VictoriaMetrics injoignable prenait jusqu'à 8 × 5 s pour échouer et
-    # gelait la boucle asyncio pendant tout ce temps, donc l'API entière (vérifié en direct
-    # sur dev01 : ~40 s avant ce correctif).
-    return await asyncio.to_thread(
-        service.metriques, fenetre, metriques.split(",") if metriques else None
+    return await service.metriques(
+        ctx, ressourceId, fenetre, metriques.split(",") if metriques else None
     )
