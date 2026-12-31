@@ -293,7 +293,18 @@ class MagnumOpenStack(MagnumSimule):
         self._attendre(fini, "La suppression du pool")
 
     def supprimer_cluster(self, cluster_id: str) -> None:
-        self._c().container_infra.delete_cluster(cluster_id, ignore_missing=True)
+        """Rend la main une fois le cluster vraiment parti : ses load balancers et ses IP tiennent
+        le routeur de l'Espace, et un échec tardif de Magnum passerait inaperçu."""
+        infra = self._c().container_infra
+        infra.delete_cluster(cluster_id, ignore_missing=True)
+
+        def fini() -> bool:
+            cl = infra.find_cluster(cluster_id, ignore_missing=True)
+            if cl is not None:
+                _refuser_echec({"status": cl.status or "", "status_reason": cl.status_reason})
+            return cl is None
+
+        self._attendre(fini, "La suppression du cluster")
 
     def cluster_statut(self, cluster_id: str) -> str:
         """Statut Magnum réel du cluster (`CREATE_COMPLETE`, `CREATE_FAILED`,

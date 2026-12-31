@@ -29,6 +29,7 @@ Tout ce qui dépasse 45 s se lance détaché : `setsid nohup … > journal 2>&1 
 `portail.sh` accepte `bases postgresql 16 17`, `reseau` et `reprise`, et `declare` devant n'importe
 lequel pour passer par un OpenStack déclaré dans l'administration. Compter 13 minutes pour `bases`,
 7 pour `reseau`. Deux essais à la fois au plus, et `reprise` seul : il compte les copies du socle.
+Un essai arrêté en route se reprend sur sa base : `LABO_BASE=… ./portail.sh …`, chemin affiché au départ.
 `interruption` tue le worker pendant une création et vérifie que rien ne reste.
 
 ## Deux OpenStack à la fois
@@ -41,7 +42,11 @@ porte un OpenStack entier, sans Octavia ni Designate, en huit minutes. `./instal
 
 Une machine `ctrl` et une `comp1` (4 CPU, 8 Gio chacune, second disque sur `ctrl`), installées avec
 `MAGNUM=1 ./installer.sh` : Magnum prend la place de Designate. Puis sur `ctrl` :
-`./configurer.sh && ./kubernetes.sh && ./portail.sh declare k8s_magnum`.
+`./configurer.sh && ./kubernetes.sh && ./portail.sh declare k8s_magnum`. Huit minutes pour le premier
+cluster. Une montée de version met trois nœuds à la fois sur `comp1` : lui donner 10 Gio d'échange.
+
+Deux écarts de DevStack 2026.2 que `kubernetes.sh` rattrape, sans équivalent sur un Kolla : Cinder n'y
+est plus publié sous `volumev3`, et Magnum n'y tourne plus sous eventlet, dont le pilote dépend.
 
 ## Limites
 
