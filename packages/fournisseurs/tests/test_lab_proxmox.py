@@ -16,6 +16,7 @@ import pytest
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import SpecEspace, SpecVpn
 from synelia_fournisseurs.kubernetes import PoolSpec, SpecCluster
+from synelia_fournisseurs.metriques import MetriquesProxmox, SpecMesure
 from synelia_fournisseurs.proxmox import (
     ConfigProxmox,
     EspaceProxmox,
@@ -321,3 +322,23 @@ def test_kubernetes_k3s(cfg: ConfigProxmox) -> None:
     finally:
         k8s.supprimer(cl)
     assert k8s.statut(cl) == "DELETE_COMPLETE"
+
+
+def test_metriques(cfg: ConfigProxmox, vm: str) -> None:
+    """Une charge posée dans la VM se lit dans ses mesures, et le disque vient de l'agent."""
+    VmProxmox(cfg).executer(vm, "nohup timeout 240 sh -c 'while :; do :; done' >/dev/null 2>&1 &")
+    pil, spec = MetriquesProxmox(cfg), SpecMesure("vm", vm)
+    fin = time.monotonic() + 240  # `rrddata` a un point par minute, avec retard
+    r: dict[str, float] = {}
+    while time.monotonic() < fin and r.get("cpu", 0) < 40:
+        time.sleep(10)
+        r = pil.releve(spec)
+    print("relevé", r)
+    assert r["cpu"] >= 40, r
+    assert 0 < r["ram"] <= 100 and 0 < r["disque"] < 100 and r["reseau_entrant"] >= 0
+    for fenetre in ("24h", "7j", "30j"):
+        h = pil.historique(spec, fenetre)
+        print(fenetre, h)
+        assert set(h) == {"cpu", "ram", "reseau_entrant"}
+    assert pil.historique(spec, "24h")["cpu"], "aucun point sur 24 h"
+    assert pil.releve(SpecMesure("vm", "pve/99999")) == {}
