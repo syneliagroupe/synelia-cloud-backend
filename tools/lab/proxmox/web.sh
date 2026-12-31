@@ -35,6 +35,9 @@ relancer() {
 case "$1" in
   relancer) relancer ;;
   prepare)
+    # L'hôte partagé des projets demande 8 Gio : sans échange, le noyau tue sa VM sur ce labo.
+    [ -e /swapfile ] || { fallocate -l 8G /swapfile && chmod 600 /swapfile &&
+      mkswap /swapfile >/dev/null && swapon /swapfile; }
     if [[ $SYNELIA_DATABASE_URL == *labo@127.0.0.1/labo ]]; then
       command -v psql >/dev/null || apt-get install -y -q postgresql >/dev/null
       systemctl start postgresql@17-main || systemctl start postgresql

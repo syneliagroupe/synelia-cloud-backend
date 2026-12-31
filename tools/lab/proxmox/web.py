@@ -280,7 +280,13 @@ def drive() -> None:
 
 def services() -> None:
     """Les services managés qui s'installent vraiment, commandés un par un puis résiliés. Demande
-    SYNELIA_SERVICES_OUVERTS (posé par `web.sh`)."""
+    SYNELIA_SERVICES_OUVERTS (posé par `web.sh`). Un hôte ne se vend qu'une fois : le blog et le
+    drive des étapes précédentes laissent la place."""
+    for x in liste("/web/sites"):
+        if x["hote"] == f"blog.{DOMAINE}":
+            api("DELETE", f"/web/sites/{x['id']}", params={"confirmation": x["hote"]})
+    if any(d["domaine"] == DOMAINE for d in liste("/web/drive")):
+        supprimer_drive()
     for slug, chemin, attendu in (
         ("wordpress", "/wp-admin/install.php", "wordpress"),
         ("analytics-web", "/", "matomo"),
@@ -392,6 +398,40 @@ def cron_projet() -> None:
     api("POST", f"{s}/{sid}/execution")
     assert api("GET", f"{s}/{sid}")["cron"]["statut"] == "ok"
     api("DELETE", f"{s}/{sid}", params={"confirmation": "horloge"})
+
+
+def copie_base() -> None:
+    """La base du projet dédié : copiée, abîmée, restaurée, puis copie retirée de l'hôte."""
+    pid = etat["projet_vm"][0]
+    pg = next(x for x in liste(f"/projets/{pid}/services") if x["nom"] == "pg")
+    vms_ = subprocess.run(["qm", "list"], capture_output=True, text=True, check=True).stdout  # noqa: S607
+    hote = f"vm-projet-{pid[-12:]}"
+    vmid = next(x.split()[0] for x in vms_.splitlines() if x.split()[1] == hote)
+
+    def dans(script: str) -> str:
+        commande = ["qm", "guest", "exec", vmid, "--timeout", "60", "--", "bash", "-c", script]
+        r = subprocess.run(commande, capture_output=True, text=True, check=True)  # noqa: S603
+        d = json.loads(r.stdout)
+        assert d.get("exitcode") == 0, d
+        return d.get("out-data", "")
+
+    conteneur = f"$(docker ps -qf name=svc-{pg['id'][-12:]})"
+    psql = f"docker exec {conteneur} sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB -Atc \"{{}}\"'"
+    dans(psql.format("CREATE TABLE IF NOT EXISTS t (n INT); INSERT INTO t VALUES (42)"))
+    plan = {"nom": "essai-base", "scope": {"type": "service", "valeur": pg["id"]}}
+    plan |= {"frequence": "quotidien", "mode": "complete", "retentionJours": 7}
+    plan |= {"destinations": [{"type": "local"}]}
+    plan = api("POST", "/sauvegarde/plans", json=plan)
+    api("POST", f"/sauvegarde/plans/{plan['id']}/execution")
+    point = next(x for x in liste("/sauvegarde/points") if x["resourceId"] == pg["id"])
+    print("  sur l'hôte :", dans(f"ls -s /srv/synelia/sauvegardes/{pg['id']}").split(), flush=True)
+    dans(psql.format("DROP TABLE t"))
+    corps = {"pointId": point["id"], "cible": "origine", "granularite": "complete"}
+    api("POST", "/sauvegarde/restaurations", json=corps)
+    assert "42" in dans(psql.format("SELECT n FROM t"))
+    api("DELETE", f"/sauvegarde/points/{point['id']}", params={"confirmation": pg["nom"]})
+    reste = dans(f"ls /srv/synelia/sauvegardes/{pg['id']} 2>/dev/null || true").strip()
+    assert not reste, reste
 
 
 def tache() -> None:
