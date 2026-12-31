@@ -109,11 +109,12 @@ def emettre_certificat(hote: str, ip: str) -> None:
     _ecrire_et_recharger(hote, "", _HTTP_REDIRECTION.format(hote=hote))
 
 
-def publier_site_web(hote: str) -> None:
+def publier_site_web(hote: str, ip: str | None = None) -> None:
     """Site d'hébergement sur un domaine client : vhost edge → LB partagé, puis TLS. Les
     `*.cloud.dev01…` sont déjà couverts par le vhost wildcard ; le certificat est tenté sans
-    bloquer (DNS pas encore pointé → HTTP seul, relançable)."""
-    ip = reglages().vps_zone_lb_fip
+    bloquer (DNS pas encore pointé → HTTP seul, relançable). `ip` : l'entrée de la zone quand
+    ce n'est pas le LB Octavia des réglages (Proxmox)."""
+    ip = ip or reglages().vps_zone_lb_fip
     if not ip or hote.endswith(".cloud.dev01.ovh.smile.ci"):
         return
     publier(hote, ip)

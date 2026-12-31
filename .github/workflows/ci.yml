@@ -68,6 +68,7 @@ jobs:
               packages/openstack/tests/test_k8s_workload.py
               packages/db/tests/test_schema_diff.py
               apps/synelia/synelia/tests/test_transverses.py
+              apps/synelia/synelia/tests/test_zone_web_proxmox.py
               apps/synelia/synelia/tests/test_travaux_temporal.py
               packages/openstack/tests/test_victoria.py
               packages/openstack/tests/test_minio_rustfs_cli.py
