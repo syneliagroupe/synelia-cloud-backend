@@ -650,6 +650,7 @@ async def test_projet_sur_sa_machine_drive_et_gabarits(client):
 
     r = await client.get("/v1/projets/synthese")
     assert r.json()["coutMensuel"] >= machine
+    assert (await client.get(f"/v1/projets/{projet.id}")).json()["coutMachine"] == machine
     for g in (await client.get("/v1/catalogue/gabarits")).json():
         assert g["prixMensuel"] == metrologie.mensuel(g["vcpu"], g["ramGo"], g["diskGo"])
 

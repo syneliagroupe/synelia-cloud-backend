@@ -3061,6 +3061,12 @@ class Projet(BaseModel):
             description="Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut), `vm` (une VM Docker dédiée, ses services en conteneurs Docker Compose) ou `vm_partagee` : conteneurs Docker Compose sur l’hôte Docker partagé de la plateforme (réseau Docker propre au projet) ; moins cher, noyau partagé. Fixée à la création."
         ),
     ] = "k8s"
+    coutMachine: Annotated[
+        int | None,
+        Field(
+            description="Prix mensuel hors taxes de la machine dédiée (cible `vm`), services compris : leur `coutMensuel` vaut 0. Absent tant que la machine n’existe pas ; elle naît avec le premier service."
+        ),
+    ] = None
     variables: Annotated[
         list[Variable1],
         Field(
