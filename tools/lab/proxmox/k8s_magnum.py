@@ -79,11 +79,13 @@ async def essai(app: Any) -> None:
         "pools": [pool(1)],
         "modules": [],
     }
-    await faire("POST", "/kubernetes", json=corps)
 
     async def cluster() -> dict:
         d = (await appel("GET", "/kubernetes?parPage=200")).json()["donnees"]
-        return next(x for x in d if x["nom"] == "Essai")
+        return next((x for x in d if x["nom"] == "Essai"), {})
+
+    if not await cluster():
+        await faire("POST", "/kubernetes", json=corps)
 
     async def en_service() -> bool:
         return (await cluster())["statut"] == "running"
