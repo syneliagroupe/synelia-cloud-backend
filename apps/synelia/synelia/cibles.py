@@ -13,8 +13,9 @@ et facultativement `stockage`, `pont`, `pool`, `verifier_tls`, `pont_public`,
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from synelia_contract import modeles as m
+from synelia_db import rls
 from synelia_db.modeles import Ressource
 from synelia_fournisseurs import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.proxmox import ConfigProxmox
@@ -267,23 +268,30 @@ async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
     raise erreurs.non_porte(f"Aucun pilote pour le type {b.type}.")
 
 
+async def _adresses_prises(ctx: Contexte) -> set[str]:
+    """Toutes les IP publiques inscrites, **toutes organisations confondues** : sans lever la
+    RLS, une organisation ne verrait que les siennes et reprendrait l'adresse d'une autre."""
+    async with rls.sans_org(ctx.session):
+        lignes = (
+            await ctx.session.execute(
+                select(Ressource.donnees).where(
+                    Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
+                )
+            )
+        ).scalars()
+        return {a for d in lignes if (a := (d or {}).get("adresse"))}
+
+
 async def plage_avec_usage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
     """`attribuees` se compte sur les IP publiques réellement réservées, toutes organisations
     confondues, dont l'adresse tombe dans la plage — quel que soit qui l'a allouée (Neutron)."""
     import ipaddress
 
     reseau = ipaddress.ip_network(p.cidr)
-    lignes = (
-        await ctx.session.execute(
-            select(Ressource.donnees).where(
-                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
-            )
-        )
-    ).scalars()
     n = 0
-    for d in lignes:
+    for adresse in await _adresses_prises(ctx):
         try:
-            n += ipaddress.ip_address((d or {}).get("adresse", "")) in reseau
+            n += ipaddress.ip_address(adresse) in reseau
         except ValueError:
             continue
     return p.model_copy(update={"attribuees": n})
@@ -294,8 +302,9 @@ async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
     pilotes qui n'allouent pas eux-mêmes : `adresse/préfixe@passerelle`. Par convention, la
     première adresse utilisable d'une plage est sa passerelle et n'est jamais attribuée.
 
-    ponytail: deux réservations simultanées peuvent tirer la même adresse ; un verrou ou une
-    contrainte d'unicité sur l'adresse quand le volume le justifiera."""
+    Verrouille la ligne du backend jusqu'au prochain commit : deux réservations simultanées se
+    suivent. L'appelant inscrit donc l'adresse (`ip_publique`) puis **valide aussitôt**, avant
+    toute opération longue — `reseau.service.reserver_ip` fait les trois."""
     import ipaddress
 
     b = await backend_de_l_espace(ctx, espace_id) or await depot_backend.trouver(
@@ -303,15 +312,11 @@ async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
     )
     if b is None:
         return None
-    prises = set()
-    for d in (
-        await ctx.session.execute(
-            select(Ressource.donnees).where(
-                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
-            )
-        )
-    ).scalars():
-        prises.add((d or {}).get("adresse"))
+    # Une écriture sans effet, plutôt que `FOR UPDATE` : elle verrouille aussi sur SQLite.
+    await ctx.session.execute(
+        update(Ressource).where(Ressource.id == b.id).values(modifie_le=Ressource.modifie_le)
+    )
+    prises = await _adresses_prises(ctx)
     for p in sorted(await depot_plage_ip.tous(ctx, parent_id=b.id), key=lambda p: p.cidr):
         reseau = ipaddress.ip_network(p.cidr)
         hotes = reseau.hosts()

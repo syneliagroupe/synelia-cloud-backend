@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 import time
 from typing import Any
 
@@ -15,7 +16,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
-from synelia_openstack.openvpn_cloudinit import construire_cloud_init
+from synelia_openstack.openvpn_cloudinit import construire_cloud_init, script_revocation
 from synelia_openstack.ssh import SshReel, SshSimule
 
 from synelia.deps.contexte import Contexte
@@ -177,29 +178,30 @@ async def _provisionner_par_pilote(
     la retire des plages pour les réservations suivantes."""
     from synelia_fournisseurs import SpecVpn
 
-    from synelia.cibles import adresse_libre
-    from synelia.modules.reseau.service import depot_ip
+    from synelia.modules.reseau.service import rendre_ip, reserver_ip
     from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
-    adresse = await adresse_libre(ctx, espace.id)
-    if adresse is None:
-        raise erreurs.conflit(
-            "Plus aucune adresse libre dans les plages de ce socle pour la passerelle VPN.",
-            "plages_epuisees",
-        )
     cle = (await assurer_cle_ssh_zone(ctx)).get("ssh_publique")
-    sec = await p.creer(
-        SpecVpn(
-            code=espace.code,
-            cidr=espace.cidr,
-            adresse=adresse,
-            reseau_id=secrets_espace.get("reseau_id"),
-            cles_ssh_publiques=(cle,) if cle else (),
-            etiquettes={"org": espace.orgId, "espace": espace.id},
-        )
+    tunnel_id = nouvel_id()
+    ip, adresse = await reserver_ip(
+        ctx, espace.id, attachedTo=tunnel_id, attachedLabel="Passerelle VPN"
     )
+    try:
+        sec = await p.creer(
+            SpecVpn(
+                code=espace.code,
+                cidr=espace.cidr,
+                adresse=adresse,
+                reseau_id=secrets_espace.get("reseau_id"),
+                cles_ssh_publiques=(cle,) if cle else (),
+                etiquettes={"org": espace.orgId, "espace": espace.id},
+            )
+        )
+    except Exception:
+        await rendre_ip(ctx, ip.id)
+        raise
     tunnel = m.TunnelVpn(
-        id=nouvel_id(),
+        id=tunnel_id,
         espaceId=espace.id,
         nom=f"{espace.code}{NOM_TUNNEL_SUFFIX}",
         type="ssl",
@@ -211,15 +213,6 @@ async def _provisionner_par_pilote(
     await depot_vpn.creer(
         ctx, tunnel, secrets={"pilote": "1", "endpoint": sec["vpn_endpoint"], **sec}
     )
-    ip = m.IpPublique(
-        id=nouvel_id(),
-        espaceId=espace.id,
-        adresse=sec["vpn_endpoint"],
-        attachedTo=tunnel.id,
-        attachedLabel="Passerelle VPN",
-    )
-    # ponytail: la ligne se libère comme une autre IP ; la protéger quand un client le fera.
-    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": adresse})
     return {**sec, "vpn_tunnel_id": tunnel.id, "vpn_ip_id": ip.id}
 
 
@@ -293,6 +286,25 @@ async def supprimer_passerelle_openvpn(
         await asyncio.to_thread(_compute().supprimer_serveur, sid)
 
 
+async def sur_passerelle(ctx: Contexte, tunnel_id: str, script: str) -> str | None:
+    """Exécute `script` en root sur la passerelle qui porte ce tunnel : agent QEMU sur Proxmox,
+    SSH sur OpenStack. `None` quand aucune passerelle réelle n'existe (simulé)."""
+    secrets = await depot_vpn.secrets(ctx, tunnel_id)
+    if secrets.get("pilote"):
+        tunnel = await depot_vpn.obtenir(ctx, tunnel_id)
+        if p := await _pilote_vpn(ctx, tunnel.espaceId):
+            return await p.executer(secrets["vpn_serveur_id"], script)
+    if not secrets.get("ssh_prive") or reglages().fournisseur != "openstack":
+        return None
+    return await asyncio.to_thread(
+        _ssh().executer, secrets["endpoint"], secrets["ssh_prive"], script, "root"
+    )
+
+
+async def revoquer_profils_openvpn(ctx: Contexte, tunnel_id: str, noms: list[str]) -> None:
+    await sur_passerelle(ctx, tunnel_id, script_revocation(noms))
+
+
 async def emettre_profil_openvpn(
     ctx: Contexte, tunnel_id: str, nom_profil: str, utilisateur: str
 ) -> str:
@@ -309,9 +321,9 @@ async def emettre_profil_openvpn(
     if reglages().fournisseur != "openstack":
         return _ovpn_bidon(nom_profil, utilisateur, client_host, client_port)
     cmd = (
-        f"export SYNELIA_VPN_PUBLIC_HOST={client_host!r}; "
-        f"export SYNELIA_VPN_PUBLIC_PORT={client_port!r}; "
-        f"/usr/local/bin/synelia-vpn-issue-client {nom_profil!r}"
+        f"export SYNELIA_VPN_PUBLIC_HOST={shlex.quote(client_host)}; "
+        f"export SYNELIA_VPN_PUBLIC_PORT={shlex.quote(client_port)}; "
+        f"/usr/local/bin/synelia-vpn-issue-client {shlex.quote(nom_profil)}"
     )
     brut = await asyncio.to_thread(_ssh().executer, ssh_host, secrets["ssh_prive"], cmd, "root")
     idx = brut.find("client\n")
