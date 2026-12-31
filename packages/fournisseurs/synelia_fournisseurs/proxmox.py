@@ -168,6 +168,11 @@ class _Pve:
     def executer(self, vm_id: str, script: str, delai_s: float = _ATTENTE_TACHE_S) -> str:
         """Lance `script` en root et rend sa sortie. Attend que l'agent réponde (invité qui
         démarre) ; un code de sortie non nul est une erreur."""
+        if not script.isascii():
+            # Proxmox compte mal les octets d'une commande accentuée : au-delà de quelques
+            # caractères, l'agent attend la suite et ne répond plus. Constaté sur la 9.3.
+            b64 = base64.b64encode(script.encode()).decode()
+            script = f'exec /bin/sh -c "$(echo {b64} | base64 -d)"'
         fin = time.monotonic() + delai_s
         while True:
             try:

@@ -199,7 +199,11 @@ class FauxPve:
             return tache()
         if reste == ["agent", "exec"]:
             assert multi["command"][:2] == ["/bin/sh", "-c"]
-            self.executions.append((vmid, multi["command"][2]))
+            script = multi["command"][2]
+            assert script.isascii()  # des accents bloquent l'agent : ils voyagent en base64
+            if script.startswith('exec /bin/sh -c "$(echo '):
+                script = base64.b64decode(script.split()[4]).decode()
+            self.executions.append((vmid, script))
             return ok({"pid": len(self.executions)})
         if reste == ["agent", "exec-status"]:
             script = self.executions[int(req.url.params["pid"]) - 1][1]
