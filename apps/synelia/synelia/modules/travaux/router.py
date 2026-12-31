@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Response, status
+from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
@@ -10,12 +10,18 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import depuis_iso
 
 from synelia.audit import journaliser
-from synelia.deps import Ctx, Page, exiger_confirmation
+from synelia.deps import Ctx, Page, exige, exiger_confirmation
 from synelia.deps.contexte import Contexte
 from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.travaux import moteur, vers_contrat
 
 STATUTS_TERMINAUX = {"done", "failed", "rolled_back"}
+
+# Relancer, annuler ou purger agit sur la ressource derrière le travail : un rôle de simple
+# lecture ne doit pas le pouvoir. ponytail: un seul droit pour tous les types de travaux ;
+# exiger celui de l'opération d'origine si un Opérateur ne doit pas relancer ce qu'il ne
+# peut pas créer.
+AGIR = Depends(exige("component.restart"))
 
 router = APIRouter(prefix="/travaux", tags=["Travaux de provisioning"])
 
@@ -86,7 +92,7 @@ async def telecharger_export_travail(ctx: Ctx, travailId: str) -> Response:  # n
     status_code=status.HTTP_202_ACCEPTED,
     response_model_exclude_none=True,
 )
-async def relancer_travail(ctx: Ctx, travailId: str) -> Any:  # noqa: N803
+async def relancer_travail(travailId: str, ctx: Contexte = AGIR) -> Any:  # noqa: N803
     t = await moteur.relancer(ctx, await _travail(ctx, travailId))
     await journaliser(
         ctx, action="travail.relance", cible_type="travail", cible_id=t.id, cible=t.label
@@ -100,7 +106,7 @@ async def relancer_travail(ctx: Ctx, travailId: str) -> Any:  # noqa: N803
     status_code=status.HTTP_202_ACCEPTED,
     response_model_exclude_none=True,
 )
-async def annuler_travail(ctx: Ctx, travailId: str) -> Any:  # noqa: N803
+async def annuler_travail(travailId: str, ctx: Contexte = AGIR) -> Any:  # noqa: N803
     t = await moteur.annuler(ctx, await _travail(ctx, travailId))
     await journaliser(
         ctx, action="travail.annulation", cible_type="travail", cible_id=t.id, cible=t.label
@@ -109,7 +115,9 @@ async def annuler_travail(ctx: Ctx, travailId: str) -> Any:  # noqa: N803
 
 
 @router.delete("/{travailId}", status_code=status.HTTP_204_NO_CONTENT)
-async def purger_travail(ctx: Ctx, travailId: str, confirmation: str | None = None) -> Response:  # noqa: N803
+async def purger_travail(  # noqa: N803
+    travailId: str, confirmation: str | None = None, ctx: Contexte = AGIR
+) -> Response:
     """Retire une tâche terminée du centre de tâches — le journal d'audit garde la trace."""
     t = await _travail(ctx, travailId)
     exiger_confirmation(t.id, confirmation)
