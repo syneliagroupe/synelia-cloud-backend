@@ -100,10 +100,17 @@ def fournisseur[T](simule: type[T], reel: type[T]) -> T:
 def _ouvrir(**options: Any) -> Any:
     # `load_envvars=False` : jamais les OS_* du shell, une credential ne doit pas recevoir de scope.
     import openstack  # type: ignore[import-not-found]  # paresseux : openstacksdk est un extra
+    from urllib3.util import Retry
 
-    return openstack.connect(
+    c = openstack.connect(
         load_yaml_config=False, load_envvars=False, api_timeout=_TIMEOUT_API_S, **options
     )
+    # Une lecture perdue se relit : sans cela, une seule réponse trop lente pendant les minutes
+    # d'attente d'un serveur défait toute la création (constaté sur une restauration de base).
+    # Jamais une écriture : rejouée, elle créerait deux fois.
+    for adaptateur in c.session.session.adapters.values():
+        adaptateur.max_retries = Retry(total=1, status=0, redirect=False, allowed_methods={"GET"})
+    return c
 
 
 def cible_auth() -> dict[str, Any]:

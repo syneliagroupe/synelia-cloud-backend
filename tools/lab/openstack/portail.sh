@@ -5,6 +5,7 @@
 # `./portail.sh reseau` : adresses, load balancer, VPN et IPsec, vérifiés par du vrai trafic.
 # `./portail.sh declare [bases …|reprise|reseau]` : le même essai, OpenStack déclaré dans
 # l'administration au lieu de l'environnement de l'API.
+# `./portail.sh interruption` : worker tué pendant une création, puis relancé.
 # `./portail.sh deux` : sur `solo1`, les deux OpenStack déclarés ensemble.
 # `./portail.sh declare k8s_magnum` : après `kubernetes.sh`, un cluster par Magnum.
 # `LABO_ENV=…/autre.env` vise un autre OpenStack que celui de la machine.
@@ -34,7 +35,7 @@ if [ "${1:-}" = declare ]; then
   export OS_LABO_DECLARE=1 SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0
 fi
 [ "${1:-}" = api ] && exec uv run --no-sync synelia api --hote 0.0.0.0 --port 4000
-case "${1:-}" in bases | reprise | reseau | deux | k8s_magnum)
+case "${1:-}" in bases | reprise | reseau | deux | interruption | k8s_magnum)
   exec uv run --no-sync python -u "tools/lab/proxmox/$1.py" "${@:2}" ;;
 esac
 exec uv run --no-sync python -u tools/lab/proxmox/portail.py
