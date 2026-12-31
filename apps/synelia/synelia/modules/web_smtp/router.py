@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
@@ -154,7 +155,7 @@ async def creer_cle_smtp(
         derniereUtilisation=None,
         statut="active",
     )
-    mot_de_passe = service.amont().creer_cle()
+    mot_de_passe = await asyncio.to_thread(service.amont().creer_cle)
     await depot_cle.creer(ctx, cle, secrets={"mot_de_passe": mot_de_passe})
     await journaliser(
         ctx, action="smtp.cle.creation", cible_type="smtp_cle", cible_id=cle.id, cible=cle.nom
@@ -211,7 +212,7 @@ async def regenerer_identifiants_smtp(
     if not relais.actif:
         raise erreurs.introuvable("Relais SMTP", relais.id)
     exiger_confirmation("regenerer", corps.confirmation)
-    mot_de_passe = service.amont().regenerer_identifiants()
+    mot_de_passe = await asyncio.to_thread(service.amont().regenerer_identifiants)
     await depot.definir_secrets(ctx, relais.id, {"mot_de_passe": mot_de_passe})
     await journaliser(
         ctx, action="smtp.identifiants.regeneration", cible_type="smtp_relais", cible_id=relais.id
@@ -258,8 +259,12 @@ async def tester_relais_smtp(
         secrets = await depot.secrets(ctx, relais.id)
         identifiant = relais.identifiant
         mot_de_passe = secrets.get("mot_de_passe")
-    resultat = service.amont().envoyer_test(
-        corps.de or "", corps.destinataire, identifiant=identifiant, mot_de_passe=mot_de_passe
+    resultat = await asyncio.to_thread(
+        service.amont().envoyer_test,
+        corps.de or "",
+        corps.destinataire,
+        identifiant=identifiant,
+        mot_de_passe=mot_de_passe,
     )
     await journaliser(ctx, action="smtp.test", cible_type="smtp_relais", cible_id=ctx.org_id)
     return {

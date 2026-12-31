@@ -1,0 +1,163 @@
+"""Graine de démonstration multi-socle, posée par l'API publique elle-même.
+
+L'amorçage livre déjà l'organisation Synelia, l'Espace `demo-abj` (OpenStack imité) et deux
+clients (`demo.clients_de_demo`). Ceci ajoute un socle Proxmox imité
+(`SYNELIA_SIMULER_SOCLES=1`), ouvre chaque socle à un seul client, et crée leurs Espaces et
+une VM chacun : la démo montre les deux jeux de fonctions — et ce qu'un Espace Proxmox n'offre
+pas. Idempotent : un socle ou un Espace déjà là n'est pas recréé.
+
+Passe par l'application en mémoire (`ASGITransport`), pas par le réseau : elle tourne au
+démarrage d'une base neuve quand `SYNELIA_GRAINE_DEMO` est posé (`tools/e2e/api.sh`, démo
+publique sur Vercel), et à chaque remise à zéro de la démo publique (`reinitialiser`)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx
+from sqlalchemy import text
+from synelia_kernel.config import reglages
+from synelia_kernel.journal import journal
+
+log = journal("graine")
+Client = httpx.AsyncClient
+
+
+async def attendre_travail(c: Client, travail: dict) -> None:
+    for _ in range(240):
+        t = (await c.get(f"/travaux/{travail['id']}")).json()
+        if t["statut"] not in ("queued", "running"):
+            if t["statut"] != "done":
+                raise RuntimeError(f"graine : {t['label']} → {t['statut']} {t.get('erreur')}")
+            return
+        await asyncio.sleep(0.5)
+    raise RuntimeError(f"graine : {travail['label']} n'a pas abouti")
+
+
+async def client(app: Any, email: str, mot_de_passe: str) -> Client:
+    c = Client(
+        transport=httpx.ASGITransport(app=app),
+        base_url=f"http://graine{reglages().prefixe_api}",
+        timeout=60,
+    )
+    r = await c.post("/auth/connexion", json={"email": email, "motDePasse": mot_de_passe})
+    r.raise_for_status()
+    c.headers["Authorization"] = f"Bearer {r.json()['accessToken']}"
+    return c
+
+
+async def espace_avec_vm(
+    c: Client, offre: dict, code: str, site: str, cidr: str, backend_id: str, vm: str
+) -> None:
+    """Crée l'Espace `code` sur le socle donné et une VM dedans, sauf s'il existe déjà."""
+    if any(e["code"] == code for e in (await c.get("/espaces?parPage=200")).json()["donnees"]):
+        return
+    travail = await c.post(
+        "/espaces",
+        json={
+            "code": code,
+            "offerId": offre["id"],
+            "site": site,
+            "cidr": cidr,
+            "quota": {"vcpu": 16, "ramGo": 32, "stockageTo": 2},
+            "backendId": backend_id,
+        },
+    )
+    travail.raise_for_status()
+    await attendre_travail(c, travail.json())
+    e = next(
+        e for e in (await c.get("/espaces?parPage=200")).json()["donnees"] if e["code"] == code
+    )
+    travail = await c.post(
+        "/vms",
+        json={
+            "espaceId": e["id"],
+            "nom": vm,
+            "imageId": "ubuntu-24.04",
+            "vcpu": 2,
+            "ramGo": 4,
+            "diskGo": 40,
+        },
+    )
+    travail.raise_for_status()
+    await attendre_travail(c, travail.json())
+
+
+async def semer(app: Any) -> None:
+    c = await client(app, "admin@synelia.cloud", "Synelia!2026")
+
+    socles = (await c.get("/admin/backends")).json()["donnees"]
+    pve = next((b for b in socles if b["type"] == "proxmox"), None)
+    if pve is None:
+        r = await c.post(
+            "/admin/backends",
+            json={
+                "code": "pve-bassam",
+                "type": "proxmox",
+                "site": "GBM",
+                # Jamais contacté : `SYNELIA_SIMULER_SOCLES` le fait tourner sur le simulé.
+                "connexion": {
+                    "url": "https://pve.simule.invalid:8006",
+                    "jetonId": "e2e@pve!simule",
+                    "jetonSecret": "simule",
+                    "noeud": "pve1",
+                    # Sans pont public, un socle Proxmox n'offre ni IP publique ni VPN.
+                    "pontPublic": "vmbr1",
+                },
+                "affectation": {"mode": "toutes"},
+            },
+        )
+        r.raise_for_status()
+        pve = r.json()
+
+    offre = next(
+        o
+        for o in (await c.get("/admin/catalogue/offres?parPage=50")).json()["donnees"]
+        if o["statut"] == "publiee" and o["categorie"] == "espace_cloud"
+    )
+    await espace_avec_vm(c, offre, "demo-pve", "GBM", "10.20.0.0/24", pve["id"], "pve-web-01")
+
+    # Un client par socle (comptes posés par `synelia.demo.clients_de_demo`) : chaque socle
+    # n'est ouvert qu'à l'organisation Synelia et à son client.
+    kanga = await client(app, "kanga@demo.synelia.cloud", "Demo!2026")
+    lagune = await client(app, "lagune@demo.synelia.cloud", "Demo!2026")
+    synelia = (await c.get("/moi")).json()["utilisateur"]["orgId"]
+    openstack = next(b for b in socles if b["type"] == "openstack")
+    for socle, cl in ((openstack, kanga), (pve, lagune)):
+        org = (await cl.get("/moi")).json()["utilisateur"]["orgId"]
+        r = await c.put(
+            f"/admin/backends/{socle['id']}/affectation",
+            json={"mode": "choisies", "orgIds": [synelia, org]},
+        )
+        r.raise_for_status()
+    await espace_avec_vm(
+        kanga, offre, "kanga-prod", "ABJ", "10.30.0.0/24", openstack["id"], "kanga-erp-01"
+    )
+    await espace_avec_vm(
+        lagune, offre, "lagune-dpi", "GBM", "10.40.0.0/24", pve["id"], "lagune-dpi-01"
+    )
+    for x in (c, kanga, lagune):
+        await x.aclose()
+    log.info("graine.posee", clients=["kanga", "lagune"])
+
+
+async def reinitialiser(app: Any) -> None:
+    """Remet la démo publique à zéro : base vidée, amorçage et graine rejoués. Appelé par la
+    tâche planifiée Vercel (`vercel.json`, `crons`), la nuit — ce que les visiteurs ont créé,
+    renommé ou supprimé dans la journée disparaît."""
+    from synelia_db.base import Base
+    from synelia_db.session import engine, initialiser_schema
+
+    from synelia import amorcage
+
+    async with engine().begin() as conn:
+        if reglages().est_postgres:
+            await conn.execute(text("DROP SCHEMA public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+        else:
+            await conn.run_sync(Base.metadata.drop_all)
+    await initialiser_schema()
+    amorcage._AMORCE = False  # noqa: SLF001 — le drapeau du processus, pas celui de la base
+    await amorcage.amorcer()
+    await semer(app)

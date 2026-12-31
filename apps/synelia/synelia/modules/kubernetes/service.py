@@ -6,12 +6,15 @@ from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
+from synelia_fournisseurs import PiloteKubernetes, PoolSpec, SpecCluster
+from synelia_fournisseurs.kubernetes import K8S
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia_openstack.magnum import MagnumOpenStack, MagnumSimule
 
+from synelia.cibles import pilote_espace
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, PauseHumaine, executeur
@@ -31,7 +34,13 @@ MODULES = {
 
 
 def amont() -> MagnumSimule:
+    """Magnum du processus : ne sert plus qu'aux métriques par nœud (diagnostics Nova)."""
     return fournisseur(MagnumSimule, MagnumOpenStack)
+
+
+async def pilote_k8s(ctx: Contexte, espace_id: str):
+    """Magnum ou k3s sur Proxmox, selon le socle de l'Espace du cluster."""
+    return await pilote_espace(ctx, espace_id, PiloteKubernetes)
 
 
 def _compute_amont() -> ComputeSimule:
@@ -60,6 +69,9 @@ async def metriques_instantanees(ctx: Contexte, cluster: m.ClusterK8s) -> dict[s
     `None` si aucun nœud n'est `ACTIVE` (cluster provisionné mais éteint, ou en train de
     basculer d'état) : la liste des nœuds reste utile même sans agrégat CPU/RAM."""
     if not isinstance(amont(), MagnumOpenStack):
+        return None
+    # Les nœuds se lisent par la stack Heat de Magnum : pas d'équivalent sur Proxmox.
+    if (await pilote_k8s(ctx, cluster.espaceId)).type != "openstack":
         return None
     secrets = await depot_cluster.secrets(ctx, cluster.id)
     mid = secrets.get("magnum_cluster_id")
@@ -155,7 +167,7 @@ _DELAI_CREATION_SONDE_S = 10.0
 _GRACE_INCONNU_S = 60.0
 
 
-async def _attendre_issue_creation(mid: str) -> str:
+async def _attendre_issue_creation(p: Any, mid: str) -> str:
     """Sonde le statut Magnum du cluster tout juste soumis jusqu'à un statut terminal connu de
     `_mapper_statut_magnum` (`running`/`degraded`) ou expiration du délai borné ci-dessus.
     Renvoie le dernier statut amont vu dans tous les cas (jamais d'exception : un sondage
@@ -165,7 +177,7 @@ async def _attendre_issue_creation(mid: str) -> str:
     delai = 0.0
     while delai < _DELAI_CREATION_MAX_S:
         try:
-            statut = await asyncio.to_thread(amont().cluster_statut, mid)
+            statut = await p.statut(mid)
         except Exception as exc:  # noqa: BLE001 — lecture best effort, on ressonde
             logger.debug("sondage Magnum %s impossible : %s", mid, exc)
         else:
@@ -201,21 +213,20 @@ async def reconcilier_statut(ctx: Contexte, cluster: m.ClusterK8s) -> m.ClusterK
     mid = secrets.get("magnum_cluster_id")
     if not mid:
         return cluster
-    statut_amont = await asyncio.to_thread(amont().cluster_statut, mid)
+    statut_amont = await (await pilote_k8s(ctx, cluster.espaceId)).statut(mid)
     nouveau = _mapper_statut_magnum(statut_amont)
     if nouveau and nouveau != cluster.statut:
         return await depot_cluster.definir_statut(ctx, cluster.id, nouveau)
     return cluster
 
 
-def kubeconfig_reel(magnum_cluster_id: str) -> dict[str, str] | None:
-    """Kubeconfig admin réel du cluster (CA + certificat client signés par Magnum), ou `None`
-    en mode simulé — l'appelant retombe alors sur un kubeconfig factice."""
-    if not isinstance(amont(), MagnumOpenStack):
+async def kubeconfig_reel(ctx: Contexte, cluster: m.ClusterK8s) -> str | None:
+    """Kubeconfig admin réel (Magnum : CA et certificat client signés ; k3s : celui du
+    serveur), ou `None` en simulé — l'appelant retombe alors sur un kubeconfig factice."""
+    mid = (await depot_cluster.secrets(ctx, cluster.id)).get("magnum_cluster_id")
+    if not mid:
         return None
-    from synelia_openstack.k8s_workload import construire_kubeconfig
-
-    return construire_kubeconfig(magnum_cluster_id)
+    return await (await pilote_k8s(ctx, cluster.espaceId)).kubeconfig(mid)
 
 
 @executeur("k8s.create")
@@ -235,16 +246,28 @@ class ExecuteurK8sCreate(Executeur):
             # cluster dégradé ne pouvait alors être diagnostiqué que via l'API Kubernetes elle-
             # même, inutilisable si c'est justement elle qui est en cause.
             cle_admin = await assurer_cle_ssh_zone(ctx)
-            # `amont().creer_cluster` (openstacksdk Magnum, synchrone) est déchargé via
-            # `asyncio.to_thread` : même garde que `vms.service`, sans quoi un appel amont lent
-            # gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
-            cl = await asyncio.to_thread(
-                amont().creer_cluster,
-                nom=cluster.nom,
-                pools=entree.get("pools") or [],
-                master_count=cluster.controlPlane.nodes,
-                reseau_id=secrets_espace.get("reseau_id"),
-                cle_ssh=cle_admin.get("ssh_cle_nom"),
+            espace = await depot_espaces.obtenir(ctx, cluster.espaceId)
+            p = await pilote_k8s(ctx, cluster.espaceId)
+            p.exiger(K8S, "Kubernetes")
+            cl = await p.creer(
+                SpecCluster(
+                    nom=cluster.nom,
+                    maitres=cluster.controlPlane.nodes,
+                    pools=tuple(
+                        PoolSpec(
+                            nom=x["nom"],
+                            noeuds=x.get("nodes") or 1,
+                            disque_go=x.get("diskGo") or 40,
+                            gabarit_id=x.get("flavor"),
+                        )
+                        for x in entree.get("pools") or []
+                    ),
+                    reseau_id=secrets_espace.get("reseau_id"),
+                    cidr=espace.cidr,
+                    cle_ssh=cle_admin.get("ssh_cle_nom"),
+                    cles_ssh_publiques=tuple(c for c in [cle_admin.get("ssh_publique")] if c),
+                    etiquettes={"org": ctx.org_id_ou_none or "", "espace": cluster.espaceId},
+                )
             )
             await depot_cluster.definir_secrets(ctx, cluster.id, {"magnum_cluster_id": cl["id"]})
             c = dict(travail.contexte)
@@ -273,7 +296,10 @@ class ExecuteurK8sCreate(Executeur):
             mid = secrets.get("magnum_cluster_id")
             if not mid:
                 return None
-            statut_amont = await _attendre_issue_creation(mid)
+            cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
+            statut_amont = await _attendre_issue_creation(
+                await pilote_k8s(ctx, cluster.espaceId), mid
+            )
             c = dict(travail.contexte)
             c["statut_amont"] = statut_amont
             travail.contexte = c
@@ -314,7 +340,8 @@ class ExecuteurK8sCreate(Executeur):
         secrets = await depot_cluster.secrets(ctx, travail.cible_id or "")
         mid = secrets.get("magnum_cluster_id")
         if mid:
-            await asyncio.to_thread(amont().supprimer_cluster, mid)
+            cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
+            await (await pilote_k8s(ctx, cluster.espaceId)).supprimer(mid)
         # `ClusterK8s.statut` n'a pas de valeur `erreur` dans le contrat (seulement `running`/
         # `degraded`/`provisioning`/`updating`) : écrire `erreur` ici cassait la prochaine
         # lecture (`Depot._vers_modele` valide `r.donnees` contre le modèle Pydantic, qui
@@ -329,7 +356,8 @@ class ExecuteurK8sDelete(Executeur):
         secrets = await depot_cluster.secrets(ctx, travail.cible_id or "")
         mid = secrets.get("magnum_cluster_id")
         if mid:
-            await asyncio.to_thread(amont().supprimer_cluster, mid)
+            cluster = await depot_cluster.obtenir(ctx, travail.cible_id or "")
+            await (await pilote_k8s(ctx, cluster.espaceId)).supprimer(mid)
         await depot_pool.supprimer_enfants(ctx, travail.cible_id or "")
         await depot_cluster.supprimer(ctx, travail.cible_id or "", logique=True)
 

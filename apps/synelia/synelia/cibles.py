@@ -1,0 +1,322 @@
+"""Où vit la ressource d'un Espace : Espace → placement → backend → `Cible` du pilote.
+
+Le super admin déclare les backends (`/admin/backends`, connexion dans les secrets chiffrés de
+la ligne) et place chaque Espace sur **un** backend (`/admin/placements`, une ligne à 100 %).
+Un Espace sans placement suit le backend du processus (`SYNELIA_FOURNISSEUR`) : c'est le cas de
+tout l'existant, qui tourne sur le lab OpenStack.
+
+OpenStack lit encore sa connexion dans les réglages du processus (un seul OpenStack à ce jour) ;
+Proxmox lit la sienne sur la ligne Backend — clés `url`, `jeton_id`, `jeton_secret`, `noeud`,
+et facultativement `stockage`, `pont`, `pool`, `verifier_tls`, `pont_public`,
+`modele_linux` (VMID du gabarit des appliances : nœuds k3s, passerelle VPN).
+"""
+
+from __future__ import annotations
+
+from sqlalchemy import select
+from synelia_contract import modeles as m
+from synelia_db.modeles import Ressource
+from synelia_fournisseurs import Cible, cible_par_defaut, pilote
+from synelia_fournisseurs.proxmox import ConfigProxmox
+from synelia_fournisseurs.registre import capacites_du_type
+from synelia_fournisseurs.vm import Gabarit, PiloteVm
+from synelia_kernel import erreurs
+from synelia_kernel.ids import nouvel_id
+from synelia_openstack.compute import GABARITS
+
+from synelia.depot import Depot
+from synelia.deps.contexte import Contexte
+
+depot_backend = Depot("backend", m.Backend, plateforme=True, libelle="Backend", champ_nom="code")
+depot_placement = Depot("placement", m.Placement, plateforme=True, libelle="Placement")
+depot_plage_ip = Depot(
+    "plage_ip", m.PlageIp, plateforme=True, libelle="Plage d'IP", champ_nom="cidr"
+)
+
+BACKEND_PAR_DEFAUT = "backend-abj"  # le lab OpenStack : socle de tout Espace sans placement
+ISOLATION = {"openstack": "dure", "proxmox": "applicative"}
+# Clés de la connexion rangées chiffrées sur la ligne Backend (contrat → secret).
+_CONNEXION = {
+    "url": "url",
+    "jetonId": "jeton_id",
+    "noeud": "noeud",
+    "stockage": "stockage",
+    "pont": "pont",
+    "pool": "pool",
+    "stockageSauvegarde": "stockage_sauvegarde",
+    "pontPublic": "pont_public",
+}
+
+# Le catalogue de gabarits est celui du produit, quel que soit le cloud : Proxmox n'a pas de
+# flavors et dimensionne la VM à ces valeurs.
+_CATALOGUE = tuple(Gabarit(g["id"], g["nom"], g["vcpu"], g["ramGo"], g["diskGo"]) for g in GABARITS)
+
+
+async def backend_de_l_espace(ctx: Contexte, espace_id: str) -> m.Backend | None:
+    placements = await depot_placement.tous(ctx, filtre=lambda p: p.espaceId == espace_id)
+    if not placements:
+        return None
+    # Un seul placement à 100 % par Espace (décision du 2026-12-03) ; `max` tolère les
+    # lignes réparties écrites avant cette décision.
+    principal = max(placements, key=lambda p: p.percent)
+    return await depot_backend.trouver(ctx, principal.backendId)
+
+
+def config_proxmox(secrets: dict[str, str], pool: str | None = None) -> ConfigProxmox:
+    manque = [k for k in ("url", "jeton_id", "jeton_secret", "noeud") if not secrets.get(k)]
+    if manque:
+        raise erreurs.amont_indisponible(
+            "proxmox", f"Backend Proxmox incomplet : {', '.join(manque)} manquant(s)."
+        )
+    return ConfigProxmox(
+        url=secrets["url"],
+        jeton_id=secrets["jeton_id"],
+        jeton_secret=secrets["jeton_secret"],
+        noeud=secrets["noeud"],
+        verifier_tls=secrets.get("verifier_tls", "1") not in ("0", "false", "non"),
+        stockage=secrets.get("stockage") or "local-lvm",
+        pont=secrets.get("pont") or "vmbr0",
+        pool=pool or secrets.get("pool") or None,
+        stockage_sauvegarde=secrets.get("stockage_sauvegarde") or None,
+        pont_public=secrets.get("pont_public") or None,
+        modele_linux=secrets.get("modele_linux") or None,
+        gabarits=_CATALOGUE,
+    )
+
+
+async def cible_espace(ctx: Contexte, espace_id: str | None) -> Cible:
+    """La cible des ressources de cet Espace. Sans Espace (catalogue global) : le défaut."""
+    secrets_espace: dict[str, str] = {}
+    backend = None
+    if espace_id:
+        from synelia.modules.espaces.service import depot as depot_espaces
+
+        try:
+            secrets_espace = await depot_espaces.secrets(ctx, espace_id)
+        except erreurs.AppError:
+            pass
+        backend = await backend_de_l_espace(ctx, espace_id)
+    if backend is None and ctx is not None:
+        backend = await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
+    eteintes = frozenset(backend.capacitesDesactivees or ()) if backend else frozenset()
+    simuler = ctx is not None and ctx.reglages.simuler_socles
+    if backend is None or backend.type == "openstack" or simuler:
+        c = cible_par_defaut(secrets_espace)
+        if c.type == "simule":
+            # Le simulé sait tout : il n'expose que ce que porte le type qu'il imite (sans
+            # backend, le lab OpenStack du processus).
+            imite = backend.type if backend else "openstack"
+            eteintes |= capacites_du_type("simule") - capacites_du_type(imite)
+            if backend is not None:  # même règle que le vrai socle : pas de pont, pas d'IP
+                eteintes |= _sans_pont_public(backend, await _secrets_backend(ctx, backend))
+        return Cible(c.type, c.config, c.identifiants, eteintes)
+    if backend.type == "proxmox":
+        sec = await depot_backend.secrets(ctx, backend.id)
+        conf = config_proxmox(sec, secrets_espace.get("proxmox_pool"))
+        return Cible("proxmox", conf, desactivees=eteintes | _sans_pont_public(backend, sec))
+    return Cible(backend.type)  # `pilote()` répondra 422 non_porte : cloud non piloté
+
+
+def _sans_pont_public(b: m.Backend, sec: dict[str, str]) -> frozenset[str]:
+    """Sur Proxmox, IP publique et passerelle VPN passent par le pont public du socle : sans
+    lui, ces deux capacités n'existent pas sur ce socle."""
+    if b.type != "proxmox" or sec.get("pont_public"):
+        return frozenset()
+    return frozenset({"ip_dediee", "vpn"})
+
+
+# ── socles : ce que le super admin déclare, ce qu'une organisation peut choisir ──
+def autorise(b: m.Backend, org_id: str | None) -> bool:
+    a = b.affectation
+    return a is None or a.mode == "toutes" or (org_id is not None and org_id in (a.orgIds or []))
+
+
+def capacites_effectives(b: m.Backend) -> list[str]:
+    return sorted(capacites_du_type(b.type) - set(b.capacitesDesactivees or ()))
+
+
+async def capacites_du_socle(ctx: Contexte, b: m.Backend) -> list[str]:
+    """Ce que le socle offre vraiment : son type, moins ce que le super admin a éteint, moins
+    ce que sa connexion ne permet pas (pas de pont public), socles imités compris."""
+    return sorted(
+        set(capacites_effectives(b)) - _sans_pont_public(b, await _secrets_backend(ctx, b))
+    )
+
+
+async def _secrets_backend(ctx: Contexte, b: m.Backend) -> dict[str, str]:
+    try:
+        return await depot_backend.secrets(ctx, b.id)
+    except erreurs.AppError:
+        return {}
+
+
+async def presenter_backend(ctx: Contexte, b: m.Backend) -> m.Backend:
+    """La ligne telle que le contrat la montre : capacités, isolation, connexion sans secret."""
+    try:
+        sec = await depot_backend.secrets(ctx, b.id)
+    except erreurs.AppError:
+        sec = {}
+    connexion = None
+    if sec.get("url"):
+        connexion = m.ConnexionBackend(
+            **{k: sec.get(cle) or None for k, cle in _CONNEXION.items()},
+            definiLe=sec.get("defini_le") or None,
+            verifierTls=sec.get("verifier_tls", "1") not in ("0", "false", "non"),
+        )
+    return b.model_copy(
+        update={
+            "capacites": sorted(capacites_du_type(b.type)),
+            "isolation": ISOLATION.get(b.type),
+            "connexion": connexion,
+        }
+    )
+
+
+def secrets_connexion(c: m.ConnexionBackendSaisie) -> dict[str, str]:
+    from synelia_kernel.dates import iso, maintenant
+
+    sec = {cle: str(getattr(c, k)) for k, cle in _CONNEXION.items() if getattr(c, k)}
+    sec["jeton_secret"] = c.jetonSecret
+    sec["verifier_tls"] = "0" if c.verifierTls is False else "1"
+    sec["defini_le"] = iso(maintenant())
+    return sec
+
+
+async def socles_autorises(ctx: Contexte, org_id: str | None) -> list[m.Backend]:
+    tous = await depot_backend.tous(ctx)
+    return [
+        b for b in tous if b.type in ISOLATION and b.statut == "en_ligne" and autorise(b, org_id)
+    ]
+
+
+async def socle_par_defaut(ctx: Contexte, org_id: str | None) -> m.Backend | None:
+    socles = await socles_autorises(ctx, org_id)
+    return next((b for b in socles if b.id == BACKEND_PAR_DEFAUT), socles[0] if socles else None)
+
+
+async def placer_espace(
+    ctx: Contexte, espace_id: str, org_id: str, backend_id: str | None
+) -> m.Backend | None:
+    """Place un nouvel Espace : le socle demandé s'il est ouvert à l'organisation, sinon le
+    socle par défaut. Un Espace sans socle déclaré reste sur le défaut du processus."""
+    if backend_id:
+        b = await depot_backend.trouver(ctx, backend_id)
+        if b is None or b not in await socles_autorises(ctx, org_id):
+            raise erreurs.validation(
+                "Socle indisponible pour cette organisation.",
+                champs={"backendId": "Choisissez un socle de GET /catalogue/socles."},
+            )
+    else:
+        b = await socle_par_defaut(ctx, org_id)
+    if b is not None:
+        await depot_placement.creer(
+            ctx, m.Placement(id=nouvel_id(), espaceId=espace_id, backendId=b.id, percent=100)
+        )
+    return b
+
+
+async def socle_de_l_espace(ctx: Contexte, e: m.EspaceCloud) -> m.EspaceCloud:
+    b = await backend_de_l_espace(ctx, e.id) or await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
+    if b is None:
+        return e
+    capacites = await capacites_du_socle(ctx, b)
+    return e.model_copy(
+        update={
+            "backendId": b.id,
+            "backendType": b.type,
+            "isolation": ISOLATION.get(b.type),
+            "capacites": capacites,
+        }
+    )
+
+
+def adresses(cidr: str) -> int:
+    import ipaddress
+
+    return ipaddress.ip_network(cidr).num_addresses
+
+
+async def pilote_espace[P](ctx: Contexte, espace_id: str | None, port: type[P]):
+    return pilote(await cible_espace(ctx, espace_id), port)
+
+
+async def pilote_espace_si[P](ctx: Contexte, espace_id: str | None, port: type[P]):
+    """Le pilote de ce port quand le socle de l'Espace le porte, sinon `None` : le module garde
+    alors son chemin historique (OpenStack, ou simulé)."""
+    from synelia_fournisseurs.registre import PILOTES
+
+    cible = await cible_espace(ctx, espace_id)
+    return pilote(cible, port) if (cible.type, port) in PILOTES else None
+
+
+async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
+    """Un appel réel, en lecture, avec la connexion déposée : `424` si l'amont ne répond pas."""
+    import asyncio
+
+    from synelia_fournisseurs.proxmox import VmProxmox
+
+    if b.type == "proxmox":
+        conf = config_proxmox(await depot_backend.secrets(ctx, b.id))
+        v = await asyncio.to_thread(VmProxmox(conf)._api, "GET", "/version")
+        return {"ok": True, "version": (v or {}).get("version"), "message": f"Nœud {conf.noeud}"}
+    if b.type == "openstack":
+        p = pilote(cible_par_defaut(), PiloteVm)
+        n = len(await p.gabarits())
+        reel = "simulé" if not p.est_reel else "lab OpenStack"
+        return {"ok": True, "message": f"{reel} : {n} gabarits lus"}
+    raise erreurs.non_porte(f"Aucun pilote pour le type {b.type}.")
+
+
+async def plage_avec_usage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
+    """`attribuees` se compte sur les IP publiques réellement réservées, toutes organisations
+    confondues, dont l'adresse tombe dans la plage — quel que soit qui l'a allouée (Neutron)."""
+    import ipaddress
+
+    reseau = ipaddress.ip_network(p.cidr)
+    lignes = (
+        await ctx.session.execute(
+            select(Ressource.donnees).where(
+                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
+            )
+        )
+    ).scalars()
+    n = 0
+    for d in lignes:
+        try:
+            n += ipaddress.ip_address((d or {}).get("adresse", "")) in reseau
+        except ValueError:
+            continue
+    return p.model_copy(update={"attribuees": n})
+
+
+async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
+    """Première adresse libre des plages du socle de l'Espace, au format attendu par les
+    pilotes qui n'allouent pas eux-mêmes : `adresse/préfixe@passerelle`. Par convention, la
+    première adresse utilisable d'une plage est sa passerelle et n'est jamais attribuée.
+
+    ponytail: deux réservations simultanées peuvent tirer la même adresse ; un verrou ou une
+    contrainte d'unicité sur l'adresse quand le volume le justifiera."""
+    import ipaddress
+
+    b = await backend_de_l_espace(ctx, espace_id) or await depot_backend.trouver(
+        ctx, BACKEND_PAR_DEFAUT
+    )
+    if b is None:
+        return None
+    prises = set()
+    for d in (
+        await ctx.session.execute(
+            select(Ressource.donnees).where(
+                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
+            )
+        )
+    ).scalars():
+        prises.add((d or {}).get("adresse"))
+    for p in sorted(await depot_plage_ip.tous(ctx, parent_id=b.id), key=lambda p: p.cidr):
+        reseau = ipaddress.ip_network(p.cidr)
+        hotes = reseau.hosts()
+        passerelle = next(hotes, None)
+        for h in hotes:
+            if str(h) not in prises:
+                return f"{h}/{reseau.prefixlen}@{passerelle}"
+    return None

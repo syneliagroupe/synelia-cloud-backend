@@ -3,19 +3,23 @@ from __future__ import annotations
 import ipaddress
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Header, Response, status
 from synelia_contract import modeles as m
+from synelia_fournisseurs import traduire
+from synelia_fournisseurs.reseau import IP_DEDIEE, LB, LB_ALGO_AVANCE
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.depot import Depot
-from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
+from synelia.modules.reseau import traefik
 from synelia.modules.reseau.service import (
     ajouter_regle_amont,
     associer_ip_amont,
     attacher_groupe_amont,
+    configuration_traefik,
     creer_groupe_amont,
     creer_reseau_amont,
     depot_groupe,
@@ -26,6 +30,8 @@ from synelia.modules.reseau.service import (
     dissocier_ip_amont,
     liberer_ip_amont,
     metriques_vides,
+    pilote_lb,
+    pilote_reseau,
     reconcilier_groupe,
     reconcilier_ip,
     reconcilier_lb,
@@ -33,6 +39,7 @@ from synelia.modules.reseau.service import (
     reserver_ip_amont,
     resoudre_cible_attachement_ip,
     sante_defaut,
+    spec_traefik,
     supprimer_groupe_amont,
     supprimer_lb_amont,
     supprimer_regle_amont,
@@ -46,6 +53,8 @@ router_ips = APIRouter(prefix="/ips", tags=["Réseau"])
 router_groupes = APIRouter(prefix="/groupes-securite", tags=["Réseau"])
 router_lb = APIRouter(prefix="/load-balancers", tags=["Réseau"])
 router_vpn = APIRouter(prefix="/vpn", tags=["Réseau"])
+# Hors contrat : seuls les répartiteurs Traefik l'appellent, avec leur jeton.
+router_interne = APIRouter(prefix="/interne", include_in_schema=False)
 
 _rbac_lecture = "org.dashboard.view"
 
@@ -255,7 +264,6 @@ async def attacher_ip(
             "Cette IP est déjà attachée à une ressource.", code="ip_deja_attachee"
         )
     cible_type, label = await resoudre_cible_attachement_ip(ctx, corps.cibleId)
-    from synelia_openstack.erreurs import traduire
 
     try:
         await associer_ip_amont(ctx, ipId, corps.cibleId, cible_type)
@@ -343,7 +351,6 @@ async def creer_groupe_securite(
         rules=list(corps.rules or []),
         attaches=0,
     )
-    from synelia_openstack.erreurs import traduire
 
     try:
         gid = await creer_groupe_amont(ctx, corps.espaceId, groupe.nom, groupe.description)
@@ -460,7 +467,6 @@ async def ajouter_regle_securite(
     g = await depot_groupe.obtenir(ctx, groupeId)
     if any(r.id == corps.id for r in g.rules):
         raise erreurs.conflit("Une règle porte déjà cet identifiant.", code="regle_existante")
-    from synelia_openstack.erreurs import traduire
 
     try:
         await ajouter_regle_amont(ctx, groupeId, corps)
@@ -561,6 +567,19 @@ def _exiger_amont_lb(corps: m.LoadBalancerCreation) -> None:
         )
 
 
+async def _exiger_socle_lb(ctx: Contexte, corps: m.LoadBalancerCreation, exposure: str | None):
+    """Le répartiteur du socle porte-t-il ce qui est demandé ? Renvoie le pilote Traefik
+    quand c'en est un (Proxmox), `None` pour Octavia."""
+    p = await pilote_lb(ctx, corps.espaceId)
+    reseau = await pilote_reseau(ctx, corps.espaceId)
+    (p or reseau).exiger(LB, "Load balancer")
+    if (corps.algo and corps.algo not in traefik.ALGOS) or corps.sticky == "ip":
+        reseau.exiger(LB_ALGO_AVANCE, "Moindres connexions, hachage de source ou affinité par IP")
+    if p is not None and exposure == "public":
+        reseau.exiger(IP_DEDIEE, "Load balancer public")
+    return p
+
+
 @router_lb.post(
     "",
     response_model=m.TravailProvisioning,
@@ -570,6 +589,7 @@ def _exiger_amont_lb(corps: m.LoadBalancerCreation) -> None:
 async def creer_load_balancer(
     corps: m.LoadBalancerCreation, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:
+    await _exiger_socle_lb(ctx, corps, corps.exposure)
     await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
     lb = m.LoadBalancer(
@@ -623,7 +643,10 @@ async def modifier_load_balancer(
     lbId: str, corps: m.LoadBalancerCreation, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:  # noqa: N803
     lb = await depot_lb.obtenir(ctx, lbId)
-    if corps.nom and corps.nom != lb.nom:
+    p_traefik = await _exiger_socle_lb(
+        ctx, corps.model_copy(update={"espaceId": lb.espaceId}), None
+    )
+    if corps.nom != lb.nom:
         await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
     changement = corps.model_dump(mode="json", exclude_none=True)
@@ -640,6 +663,12 @@ async def modifier_load_balancer(
             for ln in corps.listeners or []
         ]
     await depot_lb.modifier(ctx, lbId, changement)
+    if p_traefik and "listeners" in changement:
+        # Les points d'entrée sont statiques chez Traefik : réécrits, puis redémarrage.
+        secrets_lb = await depot_lb.secrets(ctx, lbId)
+        if secrets_lb.get("lb_vm_id"):
+            lb = await depot_lb.obtenir(ctx, lbId)
+            await p_traefik.ecouteurs(secrets_lb, await spec_traefik(ctx, lb, secrets_lb))
     await journaliser(
         ctx,
         action="lb.modification",
@@ -701,6 +730,16 @@ async def modifier_regles_l7(
     await depot_lb.modifier(ctx, lbId, {"reglesL7": regles})
     await journaliser(ctx, action="lb.regles_l7", cible_type="load_balancer", cible_id=lbId)
     return await depot_lb.obtenir(ctx, lbId)
+
+
+@router_interne.get("/lb/{orgId}/{lbId}/traefik")
+async def lire_configuration_traefik(
+    orgId: str,  # noqa: N803
+    lbId: str,  # noqa: N803
+    ctx: CtxMachine,
+    authorization: str | None = Header(None),
+) -> dict[str, Any]:
+    return await configuration_traefik(ctx, orgId, lbId, authorization)
 
 
 # ── VPN ────────────────────────────────────────────────────────────────────

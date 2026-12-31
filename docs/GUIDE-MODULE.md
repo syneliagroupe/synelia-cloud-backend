@@ -105,3 +105,21 @@ Règles :
   faux succès indistinguable d'un vrai (vu sur `vm.compose`, `vm.resize`, `/vms/lot`, web_dns, web_ssl,
   `web.backup.restore`…). Toute nouvelle opération de provisioning se vérifie en mode réel : la ressource
   existe-t-elle côté OpenStack après le job ?
+
+## Couches et transactions (vérifiées par `apps/synelia/synelia/tests/test_architecture.py`)
+
+- **Routeur** : HTTP seulement — paramètres, dépendance RBAC, appel d'une fonction du `service`,
+  retour. Il n'importe ni `sqlalchemy`, ni `synelia_db`, ni `synelia_openstack`.
+- **Service** : règles, quotas, audit, `demarrer_travail`, et seul endroit qui parle à l'amont.
+- **Amont** : jamais le SDK (`openstack`) ni `synelia_openstack.fabrique` depuis un module ;
+  jamais `isinstance(amont(), XxxOpenStack|XxxReel|XxxSimule)` ni `fournisseur == "openstack"` —
+  ce sont les points de couture qui empêchent un second fournisseur (Proxmox).
+- **Coroutine** : aucun `amont*().methode(...)` nu dans un `async def` (invariant n° 1 ci-dessus).
+- **Transaction** : une requête = une transaction, validée par la dépendance (`deps/contexte.py`).
+  Le seul `commit()` en cours de requête est celui de `demarrer_travail`, pour que le travail et
+  sa cible soient visibles du worker ; tout ce que la route écrit après est une nouvelle
+  transaction. Un service n'appelle jamais `commit()`.
+
+Le test est un **cliquet** : `TOLERES` fige les écarts existants fichier par fichier. Un écart
+nouveau le fait échouer ; un écart corrigé aussi, jusqu'à ce qu'on abaisse le compte. La liste
+ne fait que décroître.

@@ -5,6 +5,10 @@ import asyncio
 from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
+from synelia_fournisseurs import Gabarit, PiloteVm, SpecVm, StatutVm
+from synelia_fournisseurs import vm as v_port
+from synelia_fournisseurs.openstack import VmOpenStack  # noqa: F401 — cible des patchs de test
+from synelia_fournisseurs.simule import VmSimulee  # noqa: F401 — cible des patchs de test
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
@@ -12,10 +16,11 @@ from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
 from synelia.audit import journaliser
+from synelia.cibles import pilote_espace
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
-from synelia.modules.vms import cloudinit
+from synelia.modules.compte import cles_ssh
 from synelia.travaux import Executeur, demarrer_travail, executeur
 
 depot = Depot("vm", m.Vm, champs_recherche=("nom", "os"))
@@ -25,7 +30,42 @@ instantane_depot = Depot(
 
 
 def amont() -> ComputeSimule:
+    """Ancien accès Nova direct : ne sert plus qu'aux diagnostics et aux images Glance de
+    `sauvegarde`. Tout le cycle de vie d'une VM passe par `pilote_vm()`."""
     return fournisseur(ComputeSimule, ComputeOpenStack)
+
+
+async def pilote_vm(ctx: Contexte, espace_id: str | None = None):  # -> Asynchrone[PiloteVm]
+    """Le pilote de VM du backend où l'Espace est placé (défaut : celui du processus).
+
+    ponytail: la VM suit le placement *actuel* de son Espace ; épingler le backend dans ses
+    secrets le jour où un Espace pourra changer de backend avec des VM dedans."""
+    return await pilote_espace(ctx, espace_id, PiloteVm)
+
+
+async def pilote_de_vm(ctx: Contexte, vm_id: str):
+    vm = await depot.trouver(ctx, vm_id)
+    return await pilote_vm(ctx, vm.espaceId if vm else None)
+
+
+async def gabarit_pour(
+    p, gabarit_id: str | None, vcpu: int, ram_go: int, disque_go: int
+) -> Gabarit:
+    """Le gabarit du catalogue du pilote, ou un gabarit libre aux dimensions de la VM :
+    Proxmox dimensionne sans flavor, OpenStack exige un id (`gabarit_id`) qu'il retrouvera."""
+    for g in await p.gabarits():
+        if g.id == gabarit_id:
+            return g
+    return Gabarit(gabarit_id or "", gabarit_id or "", vcpu, ram_go, disque_go)
+
+
+def _cles(entre: dict, cle_admin: dict) -> tuple[str, ...]:
+    """Clés du compte + clé d'accès admin de la zone (même clé que `web_hebergement`/`projets`),
+    jamais à la place : sans elle une VM créée sans clé, ou avec une clé perdue, devient
+    définitivement injoignable."""
+    return tuple(
+        c for c in [*(entre.get("clesSshPubliques") or []), cle_admin.get("ssh_publique")] if c
+    )
 
 
 def ip_privee(vm: m.Vm) -> str:
@@ -137,7 +177,7 @@ STATUTS_STABLES = {"running", "stopped"}
 STATUTS_A_CONTROLER = STATUTS_STABLES | {"error"}
 
 
-def _mapper_statut_nova(statut_amont: str) -> str | None:
+def _mapper_statut(statut_amont: StatutVm) -> str | None:
     """Statut sincère à écrire quand l'amont Nova contredit la ligne, `None` sinon (on ne touche
     alors pas la ressource).
 
@@ -152,8 +192,7 @@ def _mapper_statut_nova(statut_amont: str) -> str | None:
     l'arrêt que le travail vient de poser (cassé au premier essai dans la suite de tests).
     `SHUTOFF` en particulier n'est **pas** un orphelin : les invités du lab s'éteignent la nuit
     et sont redémarrés."""
-    s = statut_amont.upper()
-    if s in ("ABSENTE", "ERROR"):
+    if statut_amont in (StatutVm.absente, StatutVm.erreur):
         return "error"
     return None
 
@@ -191,7 +230,7 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
     if not sid:
         return vm
     try:
-        statut_amont = await asyncio.to_thread(amont().statut_serveur, sid)
+        statut_amont = await (await pilote_vm(ctx, vm.espaceId)).statut(sid)
     except Exception:  # noqa: BLE001
         # Une panne/latence Keystone-Nova transitoire (`ServiceUnavailable`…) ne doit pas faire
         # échouer toute une liste de VMs pour un incident ponctuel d'amont — même esprit que le
@@ -199,12 +238,12 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
         # que de laisser l'exception remonter nue (elle traverserait alors `CORSMiddleware` sans
         # en-têtes CORS, un client web la verrait comme un blocage CORS plutôt qu'un vrai 5xx).
         return vm
-    if statut_amont.upper() in ("ABSENTE", "DELETED"):
+    if statut_amont == StatutVm.absente:
         # `ABSENTE` : Nova ignore le serveur (purgé) ; `DELETED` : ligne soft-delete encore
         # visible de Nova (purge asynchrone) — dans les deux cas l'objet n'existe plus
         # réellement (pas d'hyperviseur, pas d'IP) : c'est un orphelin confirmé.
         return await _traiter_orphelin(ctx, vm)
-    nouveau = _mapper_statut_nova(statut_amont)
+    nouveau = _mapper_statut(statut_amont)
     if nouveau and nouveau != vm.statut:
         return await depot.definir_statut(ctx, vm.id, nouveau)
     return vm
@@ -303,31 +342,29 @@ class ExecuteurVmCreate(Executeur):
             # toute la boucle asyncio — donc toute l'API, pour tous les tenants — jusqu'à sa fin
             # (constaté en direct via `vm.resize`, qui pouvait ainsi geler l'API entière plusieurs
             # minutes). On le décharge donc systématiquement dans un thread.
-            srv = await asyncio.to_thread(
-                amont().creer_serveur,
-                nom=vm.nom,
-                image_id=entre.get("imageId"),
-                # `vm.flavor` (posé par `_specs()` à la création) est le gabarit résolu, y compris
-                # quand la requête ne donnait que vcpu/ramGo/diskGo : `entre.get("gabarit")` serait
-                # resté vide dans ce cas et Nova aurait reçu un `flavorRef` nul.
-                gabarit_id=vm.flavor,
-                reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
-                identifiants=secrets_espace,
-                org_id=ctx.org_id_ou_none,
-                espace_id=vm.espaceId,
-                cle_ssh=entre.get("cleSsh"),
-                cloud_init=cloudinit.construire(
-                    [*(entre.get("clesSshPubliques") or []), cle_admin.get("ssh_publique")],
-                    entre.get("cloudInit"),
-                ),
-                groupes_securite=groupes_neutron,
+            p = await pilote_vm(ctx, vm.espaceId)
+            srv = await p.creer(
+                SpecVm(
+                    nom=vm.nom,
+                    image_id=entre.get("imageId") or "",
+                    # `vm.flavor` (posé par `_specs()` à la création) est le gabarit résolu, y
+                    # compris quand la requête ne donnait que vcpu/ramGo/diskGo : sans lui Nova
+                    # aurait reçu un `flavorRef` nul.
+                    gabarit=await gabarit_pour(p, vm.flavor, vm.vcpu, vm.ramGo, vm.diskGo),
+                    reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
+                    cles_ssh_publiques=_cles(entre, cle_admin),
+                    cloud_init=entre.get("cloudInit"),
+                    cle_ssh=entre.get("cleSsh"),
+                    groupes_securite=tuple(groupes_neutron),
+                    etiquettes={"org": ctx.org_id_ou_none or "", "espace": vm.espaceId},
+                )
             )
             c = dict(travail.contexte)
-            c["serveur_id"] = srv["id"]
-            await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv["id"]})
-            c["ip_privee"] = srv.get("ip_privee") or ip_privee(vm)
+            c["serveur_id"] = srv.id
+            await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv.id})
+            c["ip_privee"] = srv.ip_privee or ip_privee(vm)
             travail.contexte = c
-            return f"Serveur amont {srv['id']} créé"
+            return f"Serveur amont {srv.id} créé"
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -343,7 +380,7 @@ class ExecuteurVmCreate(Executeur):
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
-            await asyncio.to_thread(amont().supprimer_serveur, sid)
+            await (await pilote_de_vm(ctx, travail.cible_id or "")).supprimer(sid)
         await depot.definir_statut(ctx, travail.cible_id or "", "error")
 
 
@@ -367,37 +404,38 @@ class ExecuteurVmCompose(Executeur):
             gabarits = entre.get("gabarits") or {}
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             cle_admin = await assurer_cle_ssh_zone(ctx)
+            p = await pilote_vm(ctx, espace_id)
             serveurs = []
             for mac in entre.get("machines") or []:
                 quantite = mac.get("quantite") or 1
                 for i in range(quantite):
                     machine_nom = mac["nom"] if quantite == 1 else f"{mac['nom']}{i + 1}"
-                    srv = await asyncio.to_thread(
-                        amont().creer_serveur,
-                        nom=machine_nom,
-                        image_id=mac["imageId"],
-                        gabarit_id=gabarits.get(mac["nom"]),
-                        reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
-                        identifiants=secrets_espace,
-                        org_id=ctx.org_id_ou_none,
-                        espace_id=espace_id,
-                        cle_ssh=entre.get("cleSsh"),
-                        cloud_init=cloudinit.construire(
-                            [*(entre.get("clesSshPubliques") or []), cle_admin.get("ssh_publique")],
-                            entre.get("cloudInit"),
-                        ),
-                        groupes_securite=groupes_neutron,
+                    gabarit = await gabarit_pour(
+                        p, gabarits.get(mac["nom"]), mac["vcpu"], mac["ramGo"], mac["diskGo"]
+                    )
+                    srv = await p.creer(
+                        SpecVm(
+                            nom=machine_nom,
+                            image_id=mac["imageId"],
+                            gabarit=gabarit,
+                            reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
+                            cles_ssh_publiques=_cles(entre, cle_admin),
+                            cloud_init=entre.get("cloudInit"),
+                            cle_ssh=entre.get("cleSsh"),
+                            groupes_securite=tuple(groupes_neutron),
+                            etiquettes={"org": ctx.org_id_ou_none or "", "espace": espace_id or ""},
+                        )
                     )
                     serveurs.append(
                         {
                             "nom": machine_nom,
-                            "serveur_id": srv["id"],
+                            "serveur_id": srv.id,
                             "image_id": mac["imageId"],
                             "vcpu": mac["vcpu"],
                             "ramGo": mac["ramGo"],
                             "diskGo": mac["diskGo"],
                             "nics": mac.get("nics") or 1,
-                            "ip_privee": srv.get("ip_privee")
+                            "ip_privee": srv.ip_privee
                             or ip_privee_mac(machine_nom, mac["imageId"]),
                             "backupPlanId": mac.get("backupPlanId"),
                         }
@@ -412,7 +450,8 @@ class ExecuteurVmCompose(Executeur):
         entre = travail.entree or {}
         espace_id = entre.get("espaceId")
         site = entre.get("site") or "ABJ"
-        noms_images = {i["id"]: i["nom"] for i in await asyncio.to_thread(amont().images)}
+        p = await pilote_vm(ctx, espace_id)
+        noms_images = {i.id: i.nom for i in await p.images()}
         for srv in travail.contexte.get("serveurs") or []:
             vm = m.Vm(
                 id=nouvel_id(),
@@ -434,9 +473,10 @@ class ExecuteurVmCompose(Executeur):
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv["serveur_id"]})
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
+        p = await pilote_vm(ctx, (travail.entree or {}).get("espaceId"))
         for srv in travail.contexte.get("serveurs") or []:
             try:
-                await asyncio.to_thread(amont().supprimer_serveur, srv["serveur_id"])
+                await p.supprimer(srv["serveur_id"])
             except Exception:  # noqa: BLE001, S110 — best effort, une machine du lot ne bloque pas les autres
                 pass
 
@@ -464,7 +504,7 @@ class ExecuteurVmPower(Executeur):
         if index == 0:
             vm = await depot.obtenir(ctx, travail.cible_id or "")
             sid = await serveur_id(ctx, vm.id, travail)
-            await asyncio.to_thread(amont().action, sid, self._ACTION[travail.type])
+            await (await pilote_vm(ctx, vm.espaceId)).action(sid, self._ACTION[travail.type])
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -477,16 +517,21 @@ class ExecuteurVmResize(Executeur):
         if index == 1:
             entre = travail.entree or {}
             vm = await depot.obtenir(ctx, travail.cible_id or "")
+            p = await pilote_vm(ctx, vm.espaceId)
             gabarit = next(
                 (
                     g
-                    for g in await asyncio.to_thread(amont().gabarits)
-                    if g["vcpu"] == entre.get("vcpu")
-                    and g["ramGo"] == entre.get("ramGo")
-                    and g["diskGo"] == entre.get("diskGo")
+                    for g in await p.gabarits()
+                    if g.vcpu == entre.get("vcpu")
+                    and g.ram_go == entre.get("ramGo")
+                    and g.disque_go == entre.get("diskGo")
                 ),
                 None,
             )
+            if gabarit is None and v_port.TAILLE_LIBRE in p.capacites:
+                gabarit = await gabarit_pour(
+                    p, None, entre["vcpu"], entre["ramGo"], entre["diskGo"]
+                )
             if gabarit:
                 # Sans cet appel, le redimensionnement ne touchait que la fiche DB : la VM Nova
                 # gardait son ancien gabarit (constaté en direct — `openstack server show`
@@ -497,8 +542,8 @@ class ExecuteurVmResize(Executeur):
                 # l'attente (constaté en direct : plus aucune requête, même publique, ne répondait
                 # pendant l'appel).
                 sid = await serveur_id(ctx, vm.id, travail)
-                await asyncio.to_thread(amont().redimensionner, sid, gabarit["id"])
-                return f"Redimensionné vers le gabarit {gabarit['id']}"
+                await p.redimensionner(sid, gabarit)
+                return f"Redimensionné vers le gabarit {gabarit.id}"
             # Le routeur valide le triplet contre le catalogue avant de démarrer le travail ;
             # si on arrive ici avec un triplet sans gabarit (entrée directe du travail, ou
             # catalogue modifié entre-temps), échouer franchement plutôt que sauter l'appel
@@ -532,7 +577,9 @@ class ExecuteurVmMigrate(Executeur):
         if index == 1:  # « Transférer la mémoire vive »
             vm = await depot.obtenir(ctx, travail.cible_id or "")
             sid = await serveur_id(ctx, vm.id, travail)
-            hote = await asyncio.to_thread(amont().migrer, sid)
+            p = await pilote_vm(ctx, vm.espaceId)
+            p.exiger(v_port.MIGRER, "Migration à chaud")
+            hote = await p.migrer(sid)
             return f"Migré vers l'hôte {hote}"
         return None
 
@@ -553,7 +600,9 @@ class ExecuteurVmSnapshot(Executeur):
         entre = travail.entree or {}
         nom = entre.get("nom") or "snapshot"
         sid = await serveur_id(ctx, vm.id, travail)
-        image_id = await asyncio.to_thread(amont().instantane, sid, nom)
+        p = await pilote_vm(ctx, vm.espaceId)
+        p.exiger(v_port.INSTANTANE, "Instantané de machine")
+        image_id = await p.instantane(sid, nom)
         inst = m.InstantaneVm(
             id=nouvel_id(),
             vmId=vm.id,
@@ -604,7 +653,7 @@ class ExecuteurVmRestore(Executeur):
                     code="instantane_sans_image",
                 )
             sid = await serveur_id(ctx, vm.id, travail)
-            await asyncio.to_thread(amont().restaurer, sid, image_id)
+            await (await pilote_vm(ctx, vm.espaceId)).restaurer(sid, image_id)
             return f"Serveur restauré depuis l'image {image_id}"
         return None
 
@@ -617,7 +666,7 @@ class ExecuteurVmDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
-            await asyncio.to_thread(amont().supprimer_serveur, sid)
+            await (await pilote_de_vm(ctx, travail.cible_id or "")).supprimer(sid)
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)
 
 
@@ -700,3 +749,12 @@ async def demo(session, org: Organisation, admin: Utilisateur) -> None:
         await assurer_secrets_openstack_espace(session, espace_abj.id)
     except Exception as exc:  # noqa: BLE001
         _journal("vms").warning("demo_espace.openstack_echoue", erreur=str(exc))
+
+
+async def cles_ssh_compte(ctx: Contexte, injecter: bool | None) -> list[str]:
+    """Clés publiques du compte créateur, sauf refus explicite (`injecterClesCompte: false`)."""
+    uid = ctx.principal.utilisateur_id if ctx.principal else None
+    if injecter is False or not uid:
+        return []
+    u = await ctx.session.get(Utilisateur, uid)
+    return [c["publique"] for c in cles_ssh.lister(u.preferences if u else None)]

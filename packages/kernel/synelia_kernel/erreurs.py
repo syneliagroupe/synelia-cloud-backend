@@ -21,6 +21,7 @@ class AppError(Exception):
         donnees_partielles: Any | None = None,
         date_donnees: str | None = None,
         documentation_url: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -33,6 +34,7 @@ class AppError(Exception):
         self.donnees_partielles = donnees_partielles
         self.date_donnees = date_donnees
         self.documentation_url = documentation_url
+        self.details = details
 
     def corps(self, correlation_id: str) -> dict[str, Any]:
         erreur: dict[str, Any] = {
@@ -44,6 +46,8 @@ class AppError(Exception):
             erreur["detail"] = self.detail
         if self.documentation_url:
             erreur["documentationUrl"] = self.documentation_url
+        if self.details:
+            erreur["details"] = self.details
         corps: dict[str, Any] = {"erreur": erreur}
         if self.champs is not None:
             corps["champs"] = self.champs
@@ -103,9 +107,10 @@ def confirmation_invalide(attendu: str) -> AppError:
     )
 
 
-def non_porte(message: str) -> AppError:
-    """Ce que l'amont ne porte pas : un `422` qui dit pourquoi, jamais un `200` creux."""
-    return AppError("non_porte", 422, message)
+def non_porte(message: str, capacite: str | None = None) -> AppError:
+    """Ce que l'amont ne porte pas : un `422` qui dit pourquoi, jamais un `200` creux.
+    `capacite` (enum `CAPACITES_SOCLE` du contrat) permet à l'interface de griser la fonction."""
+    return AppError("non_porte", 422, message, details={"capacite": capacite} if capacite else None)
 
 
 def amont_indisponible(

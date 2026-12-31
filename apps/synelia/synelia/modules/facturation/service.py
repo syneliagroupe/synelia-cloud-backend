@@ -13,6 +13,7 @@ from synelia_kernel import argent, courriel
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
+from synelia import push
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -329,6 +330,14 @@ class ExecuteurCycleFacturation(Executeur):
                 continue
             emises += 1
             montant_total += int(facture["total"])
+            await push.notifier(
+                ctx.session,
+                f"Facture {facture.get('numero', '')} émise",
+                f"{int(facture['total'])} {facture.get('devise', 'XOF')}, échéance {facture.get('echeance', '')}",
+                {"factureId": facture.get("id"), "lien": "/app/facturation"},
+                org_id=org.id,
+                action="invoice.view",
+            )
         if await depot_cycle.trouver(ctx, periode):
             await depot_cycle.modifier(
                 ctx,

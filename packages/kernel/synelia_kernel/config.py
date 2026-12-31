@@ -49,6 +49,9 @@ class Reglages(BaseSettings):
     temporal_espace: str = "default"
     valkey_url: str | None = None
     fournisseur: Literal["simule", "openstack"] = "simule"
+    # e2e : tout backend déclaré (Proxmox compris) tourne sur les pilotes simulés, avec les
+    # capacités de son vrai type. Sans effet hors du mode simulé.
+    simuler_socles: bool = False
     os_cloud: str | None = None
     os_auth_url: str | None = None
     os_application_credential_id: str | None = None
@@ -113,6 +116,8 @@ class Reglages(BaseSettings):
     seed_admin_mot_de_passe: str | None = "Synelia!2026"
     seed_organisation: str = "Synelia (démo)"
     seed_demo: bool = True
+    # Démo multi-socle (`synelia.graine`) posée au démarrage d'une base neuve.
+    graine_demo: bool = False
 
     # Enregistrements DNS posés à chaque commande de domaine (zone OVH) — apex vers l'entrée
     # publique du lab, wildcard vers le vhost edge (Octavia/Apache). Désactiver en vidant l'une

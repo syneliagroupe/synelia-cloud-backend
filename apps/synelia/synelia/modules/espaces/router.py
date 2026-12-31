@@ -9,6 +9,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
+from synelia import cibles
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
@@ -33,7 +34,9 @@ async def lister_espaces(
         tri_defaut="code",
     )
     resultat["donnees"] = [
-        e.model_copy(update={"usage": m.Quota(**await service.usage(ctx, e.id))})
+        await cibles.socle_de_l_espace(
+            ctx, e.model_copy(update={"usage": m.Quota(**await service.usage(ctx, e.id))})
+        )
         for e in resultat["donnees"]
     ]
     return resultat
@@ -67,6 +70,7 @@ async def creer_espace(
         dnsInterne=corps.dnsInterne,
     )
     await depot.creer(ctx, espace)
+    await cibles.placer_espace(ctx, espace.id, ctx.org_id, corps.backendId)
     await journaliser(
         ctx, action="espace.creation", cible_type="espace", cible_id=espace.id, cible=espace.code
     )
@@ -82,7 +86,8 @@ async def creer_espace(
 
 async def _espace(ctx: Contexte, espace_id: str) -> m.EspaceCloud:
     e = await depot.obtenir(ctx, espace_id)
-    return e.model_copy(update={"usage": m.Quota(**await service.usage(ctx, espace_id))})
+    e = e.model_copy(update={"usage": m.Quota(**await service.usage(ctx, espace_id))})
+    return await cibles.socle_de_l_espace(ctx, e)
 
 
 @router.get("/{espaceId}", response_model=m.EspaceCloud, response_model_exclude_none=True)

@@ -951,32 +951,6 @@
     ]
   },
   {
-    "id": "capacite.rebalance",
-    "portee": "fournisseur",
-    "libelle": "Rééquilibrage du placement de {cible}",
-    "lancement": "Les migrations à chaud démarrent maintenant ; les autres attendent la fenêtre du client.",
-    "fin": "Le placement cible est atteint.",
-    "href": "/admin/capacite",
-    "etapes": [
-      {
-        "nom": "Calculer le plan de migration",
-        "dureeS": 22
-      },
-      {
-        "nom": "Migrer à chaud ce qui le permet",
-        "dureeS": 624
-      },
-      {
-        "nom": "Planifier le reste en fenêtre de maintenance",
-        "dureeS": 12
-      },
-      {
-        "nom": "Mettre à jour la table de placement",
-        "dureeS": 8
-      }
-    ]
-  },
-  {
     "id": "migration.lot",
     "portee": "fournisseur",
     "libelle": "Migration inter-backend · {cible}",

@@ -116,6 +116,20 @@ async def contexte_public(
     )
 
 
+async def contexte_machine(
+    request: Request, session: Annotated[AsyncSession, Depends(_session)]
+) -> Contexte:
+    """Appel d'une machine (répartiteur Traefik qui relit sa configuration toutes les 5 s) :
+    ni session ni limitation par IP, plusieurs répartiteurs peuvent sortir par la même
+    adresse. C'est la route qui vérifie le jeton."""
+    return Contexte(
+        request=request,
+        session=session,
+        reglages=reglages(),
+        correlation_id=getattr(request.state, "correlation_id", "-"),
+    )
+
+
 async def _politiques_org(session: AsyncSession, org_id: str | None) -> dict[str, Any]:
     if not org_id:
         return {}
@@ -325,3 +339,4 @@ async def contexte(
 
 Ctx = Annotated[Contexte, Depends(contexte)]
 CtxPublic = Annotated[Contexte, Depends(contexte_public)]
+CtxMachine = Annotated[Contexte, Depends(contexte_machine)]

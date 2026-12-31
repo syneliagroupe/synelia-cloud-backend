@@ -1,0 +1,520 @@
+"""Une seule suite pour tous les pilotes `PiloteVm` : même cycle, mêmes réponses attendues.
+
+Proxmox est exercé contre un faux PVE en mémoire (`httpx.MockTransport`) qui ne connaît que
+les chemins utilisés, avec les formes de réponse de l'API 9.x. OpenStack l'est sur lab réel
+seulement (`tests/` des modules, `sur_lab_reel()`).
+"""
+
+from __future__ import annotations
+
+import itertools
+import re
+from urllib.parse import parse_qs, unquote
+
+import httpx
+import pytest
+from synelia_fournisseurs import vm as v
+from synelia_fournisseurs.espace import PiloteEspace, SpecEspace
+from synelia_fournisseurs.proxmox import ConfigProxmox, EspaceProxmox, ReseauProxmox, VmProxmox
+from synelia_fournisseurs.registre import Cible, pilote
+from synelia_fournisseurs.reseau import PiloteReseau, RegleFlux
+from synelia_fournisseurs.simule import EspaceSimule, ReseauSimule, VmSimulee
+from synelia_kernel import erreurs
+
+GABARIT = v.Gabarit("g1.medium", "G1 Medium", 2, 4, 40)
+GRAND = v.Gabarit("g1.large", "G1 Large", 4, 8, 80)
+
+
+class FauxPve:
+    """Le strict nécessaire de `/api2/json` pour un cycle de vie de VM."""
+
+    def __init__(self) -> None:
+        self.vms: dict[int, dict] = {9000: {"name": "ubuntu-2404", "template": 1}}
+        self.ids = itertools.count(100)
+        self.taches = itertools.count(1)
+        self.appels: list[tuple[str, str, dict]] = []
+        self.pools: set[str] = set()
+        self.vnets: dict[str, list[str]] = {}
+        self.groupes: dict[str, list[dict]] = {}
+        self.archives: list[dict] = []
+        self.restaurations: list[str] = []
+        self.executions: list[tuple[int, str]] = []  # (vmid, script) passés à l'agent QEMU
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        multi = parse_qs(req.content.decode())
+        corps = {k: x[0] for k, x in multi.items()}
+        chemin = req.url.path.removeprefix("/api2/json")
+        self.appels.append((req.method, chemin, corps))
+        p = chemin.strip("/").split("/")
+
+        def ok(data=None):
+            return httpx.Response(200, json={"data": data})
+
+        def tache():
+            return ok(f"UPID:pve:0000:{next(self.taches)}:qmclone::root@pam:")
+
+        if p[0] == "pools":
+            poolid = corps.get("poolid") or req.url.params.get("poolid")
+            (self.pools.add if req.method == "POST" else self.pools.discard)(poolid)
+            return ok()
+        if p[:3] == ["cluster", "firewall", "groups"]:
+            if len(p) == 3:
+                if req.method == "GET":
+                    return ok([{"group": g} for g in self.groupes])
+                self.groupes[corps["group"]] = []
+                return ok()
+            g = p[3]
+            if g not in self.groupes:
+                return httpx.Response(500, json={"message": f"security group '{g}' does not exist"})
+            regles = self.groupes[g]
+            if req.method == "GET":
+                return ok([{**r, "pos": i} for i, r in enumerate(regles)])
+            if req.method == "POST":
+                regles.insert(0, corps)
+            elif len(p) == 5:
+                regles.pop(int(p[4]))
+            else:
+                del self.groupes[g]
+            return ok()
+        if p[0] == "access":
+            return ok()
+        if p[:2] == ["cluster", "sdn"]:
+            if p[2:] == []:
+                return tache()
+            vnet = corps.get("vnet") or p[3]
+            if req.method != "POST" and vnet not in self.vnets:
+                return httpx.Response(500, json={"message": f"vnet '{vnet}' does not exist"})
+            if req.method == "POST" and len(p) == 3:
+                self.vnets[vnet] = []
+            elif req.method == "POST":
+                self.vnets[vnet].append(f"{vnet}-{corps['subnet'].replace('/', '-')}")
+            elif req.method == "GET":
+                return ok([{"subnet": x} for x in self.vnets.get(vnet, [])])
+            elif len(p) == 4:
+                del self.vnets[vnet]
+            else:
+                self.vnets[vnet].remove(p[5])
+            return ok()
+        if p[0] == "nodes" and p[2] == "vzdump":
+            n = len(self.archives)
+            self.archives.append(
+                {"volid": f"pbs:backup/vm/{corps['vmid']}/{n}", "ctime": n, "vmid": corps["vmid"]}
+            )
+            return tache()
+        if p[0] == "nodes" and p[2] == "storage":
+            if req.method == "DELETE":
+                self.archives = [a for a in self.archives if a["volid"] != unquote("/".join(p[5:]))]
+                return ok()
+            vmid = req.url.params.get("vmid")
+            return ok([a for a in self.archives if a["vmid"] == vmid])
+        if p[0] == "nodes" and p[2:] == ["qemu"] and req.method == "POST":
+            self.restaurations.append(corps["archive"])
+            return tache()
+        if p == ["cluster", "nextid"]:
+            return ok(str(next(self.ids)))
+        if p[0] == "nodes" and p[2] == "tasks":
+            return ok({"status": "stopped", "exitstatus": "OK"})
+        if p[2:] == ["qemu"]:
+            return ok([{"vmid": i, **x} for i, x in self.vms.items()])
+        vmid = int(p[3])
+        if vmid not in self.vms:
+            return httpx.Response(500, json={"data": None, "message": f"VM {vmid} does not exist"})
+        vm, reste = self.vms[vmid], p[4:]
+        if reste == ["clone"]:
+            self.vms[int(corps["newid"])] = {
+                "name": corps["name"],
+                "status": "stopped",
+                "snaps": set(),
+            }
+            return tache()
+        if reste[:2] == ["firewall", "rules"] and req.method in ("GET", "DELETE"):
+            regles = vm.setdefault("regles", [])
+            if req.method == "GET":
+                return ok([{**r, "pos": i} for i, r in enumerate(regles)])
+            regles.pop(int(reste[2]))
+            return ok()
+        if reste[:2] == ["firewall", "rules"]:
+            vm.setdefault("regles", []).insert(0, corps)
+        if reste == ["config"] and req.method == "GET":
+            return ok(vm.get("config", {}))
+        if (reste == ["config"] and any(k.startswith(("scsi", "unused")) for k in corps)) or (
+            reste == ["config"] and str(corps.get("delete", "")).startswith(("scsi", "unused"))
+        ):
+            conf = vm.setdefault("config", {})
+            if (d := corps.pop("delete", None)) and d.startswith("scsi"):  # → disque inutilisé
+                n = sum(k.startswith("unused") for k in conf)
+                conf[f"unused{n}"] = conf.pop(d).split(",")[0]
+            elif d:
+                conf.pop(d)
+            for k, val in corps.items():  # `stockage:Go` alloue un disque neuf
+                if re.fullmatch(r"[\w-]+:\d+", val):
+                    n = sum("disk" in str(x) for x in conf.values())
+                    val = f"{val.split(':')[0]}:vm-{vmid}-disk-{n + 1},size={val.split(':')[1]}G"
+                conf[k] = val
+            return ok()
+        if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
+            vm.setdefault("config", {}).update(corps)
+            return tache() if reste == ["resize"] else ok()
+        if reste == ["status", "current"]:
+            return ok({"status": vm["status"]})
+        if reste[:1] == ["status"]:
+            vm["status"] = "running" if reste[1] in ("start", "reboot") else "stopped"
+            return tache()
+        if reste == ["agent", "exec"]:
+            assert multi["command"][:2] == ["/bin/sh", "-c"]
+            self.executions.append((vmid, multi["command"][2]))
+            return ok({"pid": len(self.executions)})
+        if reste == ["agent", "exec-status"]:
+            return ok({"exited": 1, "exitcode": 0, "out-data": "client\nremote x 1194\n"})
+        if reste == ["agent", "file-read"]:
+            return ok({"content": "server: https://127.0.0.1:6443\n"})
+        if reste == ["agent", "network-get-interfaces"]:
+            ips = [{"ip-address-type": "ipv4", "ip-address": f"10.0.0.{vmid}"}]
+            return ok({"result": [{"name": "lo"}, {"name": "eth0", "ip-addresses": ips}]})
+        if reste == ["snapshot"] and req.method == "POST":
+            vm["snaps"].add(corps["snapname"])
+            return tache()
+        if reste == ["snapshot"] and req.method == "GET":
+            return ok([{"name": n} for n in vm["snaps"]] + [{"name": "current"}])
+        if reste[:1] == ["snapshot"] and len(reste) == 2 and req.method == "DELETE":
+            vm["snaps"].discard(reste[1])
+            return tache()
+        if reste[:1] == ["snapshot"] and reste[2:] == ["rollback"]:
+            return (
+                tache()
+                if reste[1] in vm["snaps"]
+                else httpx.Response(500, json={"message": "no such snapshot"})
+            )
+        if reste == [] and req.method == "DELETE":
+            del self.vms[vmid]
+            return tache()
+        return httpx.Response(501, json={"message": f"non simulé : {req.method} {chemin}"})
+
+
+def _proxmox() -> tuple[VmProxmox, FauxPve]:
+    faux = FauxPve()
+    cfg = ConfigProxmox(
+        "https://pve:8006/api2/json", "root@pam!t", "s", "pve", gabarits=(GABARIT, GRAND)
+    )
+    client = httpx.Client(base_url=cfg.url, transport=httpx.MockTransport(faux))
+    return VmProxmox(cfg, client), faux
+
+
+@pytest.fixture(params=["simule", "proxmox"])
+def pil(request) -> v.PiloteVm:
+    return VmSimulee() if request.param == "simule" else _proxmox()[0]
+
+
+def test_cycle_de_vie(pil: v.PiloteVm) -> None:
+    assert isinstance(pil, v.PiloteVm)
+    image = pil.images()[0]
+    gabarit = next(g for g in pil.gabarits() if g.vcpu == 2)
+    vm = pil.creer(v.SpecVm(nom="Web 01", image_id=image.id, gabarit=gabarit))
+    assert vm.statut == v.StatutVm.en_marche
+    assert pil.statut(vm.id) == v.StatutVm.en_marche
+    assert pil.ip_privee(vm.id)
+
+    pil.action(vm.id, "arret")
+    assert pil.statut(vm.id) == v.StatutVm.arretee
+    pil.action(vm.id, "demarrage")
+    assert pil.statut(vm.id) == v.StatutVm.en_marche
+
+    pil.redimensionner(vm.id, next(g for g in pil.gabarits() if g.vcpu == 4))
+    ref = pil.instantane(vm.id, "avant maj")
+    pil.restaurer(vm.id, ref)
+    assert pil.instantane_utilisable(vm.id, ref)
+    pil.supprimer_instantane(vm.id, ref)
+    pil.supprimer_instantane(vm.id, ref)  # idempotent
+    assert not pil.instantane_utilisable(vm.id, ref)
+
+    pil.supprimer(vm.id)
+    assert pil.statut(vm.id) == v.StatutVm.absente
+    pil.supprimer(vm.id)  # idempotent
+
+
+def test_proxmox_pose_taille_et_cle() -> None:
+    pve, faux = _proxmox()
+    vm = pve.creer(
+        v.SpecVm(
+            "Base",
+            "9000",
+            GABARIT,
+            cles_ssh_publiques=("ssh-ed25519 AAAA x@y",),
+            groupes_securite=("web",),
+        )
+    )
+    cfg = faux.vms[int(vm.id.split("/")[1])]["config"]
+    assert cfg["cores"] == "2" and cfg["memory"] == "4096" and cfg["size"] == "40G"
+    assert cfg["sshkeys"] == "ssh-ed25519%20AAAA%20x%40y"  # encodé dans la valeur, exigence PVE
+    assert cfg["action"] == "web" and cfg["type"] == "group"
+    assert cfg["policy_in"] == "DROP"  # refus par défaut en entrée
+
+
+@pytest.mark.parametrize("nom", ["simule", "proxmox"])
+def test_cycle_espace(nom: str) -> None:
+    spec = SpecEspace("prod", "org-1", "ABJ", "10.20.0.0/24", 8, 16, 1.0)
+    if nom == "simule":
+        pil, faux = EspaceSimule(), None
+    else:
+        vm, faux = _proxmox()
+        pil = EspaceProxmox(vm.cfg, vm._http)
+    assert isinstance(pil, PiloteEspace)
+    secrets = pil.creer(spec)
+    assert secrets["reseau_id"]
+    if faux:
+        assert secrets["proxmox_pool"] in faux.pools and faux.vnets[secrets["reseau_id"]]
+    pil.supprimer(secrets)
+    pil.supprimer(secrets)  # idempotent
+    if faux:
+        assert not faux.pools and not faux.vnets
+
+
+@pytest.mark.parametrize("nom", ["simule", "proxmox"])
+def test_cycle_reseau(nom: str) -> None:
+    if nom == "simule":
+        pil, vm_id = ReseauSimule(), "srv-x"
+    else:
+        vms, faux = _proxmox()
+        pil = ReseauProxmox(vms.cfg, vms._http)
+        vm_id = vms.creer(v.SpecVm("w", "9000", GABARIT)).id
+    assert isinstance(pil, PiloteReseau)
+    espace = {"proxmox_pool": "espace-prod", "projet_id": "p"}
+    net = pil.creer_reseau(espace, "back", "10.30.0.0/24")
+    assert pil.reseau_existe(net["reseau_id"]) in (True, None)
+    g = pil.creer_groupe(espace, "web", None)
+    r1 = pil.ajouter_regle(g, RegleFlux("r1", "in", "tcp", "443", "0.0.0.0/0"))
+    r2 = pil.ajouter_regle(g, RegleFlux("r2", "in", "tcp", "8000-8100", "10.0.0.0/8"))
+    pil.supprimer_regle(g, r1)
+    pil.attacher_groupe(g, vm_id)
+    pil.attacher_groupe(g, vm_id)  # idempotent
+    if nom == "proxmox":
+        assert [r["comment"] for r in faux.groupes[g]] == ["synelia:r2"] and r2 == "r2"
+        assert faux.groupes[g][0]["dport"] == "8000:8100"
+        vmid = int(vm_id.split("/")[1])
+        assert sum(r.get("action") == g for r in faux.vms[vmid]["regles"]) == 1
+        with pytest.raises(erreurs.AppError) as e:
+            pil.ajouter_regle(g, RegleFlux("r3", "in", "tcp", "22", "sg-autre"))
+        assert e.value.statut == 422
+    pil.detacher_groupe(g, vm_id)
+    pil.supprimer_groupe(g)
+    pil.supprimer_groupe(g)  # idempotent
+    pil.supprimer_reseau(net["reseau_id"])
+    pil.supprimer_reseau(net["reseau_id"])
+    assert pil.reseau_existe(net["reseau_id"]) in (False, None)
+    if nom == "proxmox":
+        assert not faux.groupes and not faux.vnets
+        assert not pil.groupe_existe(g)
+
+
+def test_espace_proxmox_defait_ce_qu_il_a_fait() -> None:
+    vm, faux = _proxmox()
+    pil = EspaceProxmox(vm.cfg, vm._http)
+    with pytest.raises(erreurs.AppError):
+        pil.creer(SpecEspace("x", "o", "ABJ", "10.0.0.0/30", 1, 1, 1.0))  # trop petit
+    assert not faux.pools and not faux.vnets
+
+
+def test_proxmox_refuse_ce_qu_il_ne_porte_pas() -> None:
+    pve, _ = _proxmox()
+    with pytest.raises(erreurs.AppError) as e:
+        pve.creer(v.SpecVm("x", "9000", GABARIT, cloud_init="#cloud-config\n"))
+    assert e.value.statut == 422
+    with pytest.raises(erreurs.AppError):
+        pve.console("pve/100")
+    assert v.CONSOLE not in pve.capacites
+
+
+async def test_facade_asynchrone_et_capacites() -> None:
+    p = pilote(Cible("simule"), v.PiloteVm)
+    vm = await p.creer(v.SpecVm("a", "ubuntu-24.04", GABARIT))
+    assert await p.statut(vm.id) == v.StatutVm.en_marche
+    assert p.est_reel is False
+    p.exiger(v.INSTANTANE, "Instantané")
+    with pytest.raises(erreurs.AppError) as e:
+        pilote(Cible("vsphere"), v.PiloteVm)
+    assert e.value.statut == 422
+
+
+def test_proxmox_sauvegarde_hors_hote() -> None:
+    from dataclasses import replace
+
+    vms, faux = _proxmox()
+    pve = VmProxmox(replace(vms.cfg, stockage_sauvegarde="pbs"), vms._http)
+    vm = pve.creer(v.SpecVm("db", "9000", GABARIT))
+    ref = pve.sauvegarder(vm.id, "nuit")
+    assert ref.startswith("pbs:backup/vm/") and pve.instantane_utilisable(vm.id, ref)
+    pve.restaurer(vm.id, ref)
+    assert faux.restaurations == [ref] and pve.statut(vm.id) == v.StatutVm.en_marche
+    pve.supprimer_instantane(vm.id, ref)
+    assert not pve.instantane_utilisable(vm.id, ref)
+    # Sans stockage de sauvegarde : un instantané, et le dire n'est pas mentir sur le 3-2-1.
+    assert ":" not in vms.sauvegarder(vm.id, "x")
+
+
+def test_proxmox_ip_publique_seconde_interface() -> None:
+    from dataclasses import replace
+
+    vms, faux = _proxmox()
+    vm = vms.creer(v.SpecVm("web", "9000", GABARIT))
+    sans_pont = ReseauProxmox(vms.cfg, vms._http)
+    with pytest.raises(erreurs.AppError) as e:
+        sans_pont.reserver_ip({}, "196.201.10.2/28@196.201.10.1")
+    assert e.value.statut == 422
+
+    pil = ReseauProxmox(replace(vms.cfg, pont_public="vmbr1"), vms._http)
+    ip = pil.reserver_ip({}, "196.201.10.2/28@196.201.10.1")
+    assert ip["adresse"] == "196.201.10.2"
+    pil.associer_ip(ip["id"], vm.id)
+    cfg = faux.vms[int(vm.id.split("/")[1])]["config"]
+    assert cfg["net1"] == "virtio,bridge=vmbr1,firewall=1"
+    assert cfg["ipconfig1"] == "ip=196.201.10.2/28,gw=196.201.10.1"
+    pil.dissocier_ip(ip["id"], vm.id)
+    assert cfg["delete"] == "net1,ipconfig1"
+    with pytest.raises(erreurs.AppError) as e:
+        pil.reserver_ip({}, None)  # plages épuisées
+    assert e.value.statut == 409
+
+
+def test_proxmox_k3s_sur_vms_clonees() -> None:
+    from synelia_fournisseurs.kubernetes import PiloteKubernetes, PoolSpec, SpecCluster
+    from synelia_fournisseurs.proxmox import K8sProxmox
+
+    vms, faux = _proxmox()
+    k8s = K8sProxmox(vms.cfg, vms._http)
+    assert isinstance(k8s, PiloteKubernetes)
+    cl = k8s.creer(
+        SpecCluster(
+            "prod", maitres=3, pools=(PoolSpec("w", 2, gabarit_id="g1.large"),), cidr="10.9.0.0/24"
+        )
+    )
+    ids = cl["id"].split(";")
+    assert len(ids) == 5 and k8s.statut(cl["id"]) == "CREATE_COMPLETE"
+    scripts = [s for _, s in faux.executions]
+    premier = ids[0].split("/")[1]
+    assert "--cluster-init" in scripts[0] and "server --server https://10.0.0." in scripts[1]
+    assert all(f"agent --server https://10.0.0.{premier}:6443" in s for s in scripts[3:])
+    assert len({s.split("K3S_TOKEN=")[1].split()[0] for s in scripts}) == 1  # un seul jeton
+    w = faux.vms[int(ids[3].split("/")[1])]
+    assert w["config"]["cores"] == "4" and w["regles"][0]["source"] == "10.9.0.0/24"
+    assert k8s.kubeconfig(cl["id"]) == f"server: https://10.0.0.{premier}:6443\n"
+    k8s.supprimer(cl["id"])
+    assert k8s.statut(cl["id"]) == "DELETE_COMPLETE"
+    k8s.supprimer(cl["id"])  # idempotent
+
+
+def test_proxmox_passerelle_vpn() -> None:
+    from dataclasses import replace
+
+    from synelia_fournisseurs.espace import PiloteVpn, SpecVpn
+    from synelia_fournisseurs.proxmox import VpnProxmox
+
+    vms, faux = _proxmox()
+    spec = SpecVpn("prod", "10.20.0.0/24", "196.201.10.2/28@196.201.10.1", reseau_id="evnet")
+    with pytest.raises(erreurs.AppError) as e:
+        VpnProxmox(vms.cfg, vms._http).creer(spec)  # sans pont public : pas de passerelle
+    assert e.value.statut == 422
+    vpn = VpnProxmox(replace(vms.cfg, pont_public="vmbr1"), vms._http)
+    assert isinstance(vpn, PiloteVpn)
+    sec = vpn.creer(spec)
+    assert sec["vpn_endpoint"] == "196.201.10.2"
+    vm = faux.vms[int(sec["vpn_serveur_id"].split("/")[1])]
+    assert vm["config"]["ipconfig1"] == "ip=196.201.10.2/28,gw=196.201.10.1"
+    assert vm["regles"][0]["dport"] == "1194" and "-d 10.20.0.0/24" in faux.executions[0][1]
+    assert vpn.emettre_profil(sec, "alice", "196.201.10.2", "1194").startswith("client")
+    vpn.supprimer(sec)
+    assert int(sec["vpn_serveur_id"].split("/")[1]) not in faux.vms
+
+
+def test_proxmox_repartiteur_traefik() -> None:
+    import json
+    from dataclasses import replace
+
+    from synelia_fournisseurs.proxmox import LbProxmox
+    from synelia_fournisseurs.reseau import PiloteLb, SpecLb
+
+    vms, faux = _proxmox()
+    spec = SpecLb(
+        "web",
+        (("https", 443), ("udp", 53)),
+        "https://api/v1/interne/lb/o/l/traefik",
+        "jeton",
+        reseau_id="evnet",
+        cidr="10.20.0.0/24",
+    )
+    lb = LbProxmox(vms.cfg, vms._http)
+    assert isinstance(lb, PiloteLb)
+    with pytest.raises(erreurs.AppError) as e:
+        lb.creer(replace(spec, adresse="196.201.10.3/28@196.201.10.1"))  # pas de pont public
+    assert e.value.statut == 422
+
+    sec = lb.creer(spec)  # interne : pas d'IP publique, écouteurs ouverts au seul réseau
+    vm = faux.vms[int(sec["lb_vm_id"].split("/")[1])]
+    assert sec["vip"] == sec["lb_ip_privee"] and "ipconfig1" not in vm["config"]
+    assert {(r["proto"], r["dport"], r["source"]) for r in vm["regles"]} == {
+        ("tcp", "443", "10.20.0.0/24"),
+        ("udp", "53", "10.20.0.0/24"),
+    }
+    script = faux.executions[-1][1]
+    statique = json.loads(script.split("<<'SYNELIA'\n")[1].split("\nSYNELIA")[0])
+    assert statique["providers"]["http"]["headers"]["Authorization"] == "Bearer jeton"
+    assert statique["entryPoints"]["udp-53"]["address"] == ":53/udp"
+    assert "le" in statique["certificatesResolvers"]
+
+    lb.ouvrir_membre(sec["lb_vm_id"], sec["lb_ip_privee"], 8080)
+    assert any(r["comment"] == "synelia:lb-membre" for r in vm["regles"])
+
+    lb.supprimer(sec)
+    assert int(sec["lb_vm_id"].split("/")[1]) not in faux.vms
+
+    vms, faux = _proxmox()
+    public = LbProxmox(replace(vms.cfg, pont_public="vmbr1"), vms._http)
+    sec = public.creer(replace(spec, adresse="196.201.10.3/28@196.201.10.1"))
+    vm = faux.vms[int(sec["lb_vm_id"].split("/")[1])]
+    assert sec["vip"] == "196.201.10.3" and vm["config"]["ipconfig1"].startswith("ip=196.201.10.3")
+    assert all("source" not in r for r in vm["regles"])  # public : ouvert à tous
+
+
+def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
+    from synelia_fournisseurs.proxmox import HoteProxmox
+    from synelia_fournisseurs.vm import Gabarit, PiloteHote
+
+    vms, faux = _proxmox()
+    hote = HoteProxmox(vms.cfg, vms._http)
+    assert isinstance(hote, PiloteHote)
+    h = hote.creer("paas-partage", Gabarit("p", "p", 4, 8, 80), "evnet", {"zone": "paas"})
+    vm = faux.vms[int(h["hote_id"].split("/")[1])]
+    assert h["ip_privee"] and str(vm["config"]["cores"]) == "4"
+    assert hote.executer(h["hote_id"], "docker ps").startswith("client")  # sortie du faux
+    hote.ouvrir(h["hote_id"], "10.0.0.9", 80)
+    assert vm["regles"][-1]["source"] == "10.0.0.9" and vm["regles"][-1]["dport"] == "80"
+    hote.supprimer(h["hote_id"])
+    assert int(h["hote_id"].split("/")[1]) not in faux.vms
+
+
+def test_proxmox_volume_est_un_disque_de_vm() -> None:
+    from synelia_fournisseurs.proxmox import VolumeProxmox
+    from synelia_fournisseurs.vm import PiloteVolume
+
+    vms, faux = _proxmox()
+    vm = vms.creer(v.SpecVm("web", "9000", GABARIT)).id
+    autre = vms.creer(v.SpecVm("db", "9000", GABARIT)).id
+    vol = VolumeProxmox(vms.cfg, vms._http)
+    assert isinstance(vol, PiloteVolume)
+
+    neuf = vol.creer_volume(nom="data", taille_go=20)["id"]
+    assert vol.statut_volume(neuf) == "available"
+    volid = vol.attacher(neuf, vm)  # le disque naît à l'attachement
+    conf = faux.vms[int(vm.split("/")[1])]["config"]
+    assert volid.startswith("local-lvm:vm-") and conf["scsi1"].startswith(volid)
+    assert vol.statut_volume(volid) == "in-use"
+
+    vol.etendre(volid, 30)
+    vol.detacher(volid, vm)
+    assert vol.statut_volume(volid) == "available" and "scsi1" not in conf
+    with pytest.raises(erreurs.AppError) as e:
+        vol.attacher(volid, autre)  # pas de déplacement vers une autre VM
+    assert e.value.statut == 422
+    assert vol.attacher(volid, vm) == volid and vol.statut_volume(volid) == "in-use"
+    vol.detacher(volid, vm)
+    vol.supprimer(volid)
+    assert not any(str(x).startswith(volid) for x in conf.values())

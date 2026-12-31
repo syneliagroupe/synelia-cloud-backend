@@ -229,6 +229,49 @@ async def retirer_une_cle_ssh(ctx: Ctx, cleId: str) -> Response:
     return Response(status_code=204)
 
 
+# ── appareils mobiles : jetons push Expo, dans `Utilisateur.preferences["appareils"]` ──
+def _appareils(u: Utilisateur) -> list[dict[str, Any]]:
+    return [dict(a) for a in (u.preferences or {}).get("appareils") or []]
+
+
+def _sans_jeton(a: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in a.items() if k != "jeton"}
+
+
+@router.post(
+    "/appareils",
+    response_model=m.MoiAppareilsPostResponse,
+    status_code=status.HTTP_201_CREATED,
+    response_model_exclude_none=True,
+)
+async def enregistrer_un_appareil(ctx: Ctx, corps: m.MoiAppareilsPostRequest) -> Any:
+    """Idempotent sur le jeton : un appareil qui se réenregistre garde son identifiant.
+    ponytail: le même jeton reste chez un autre compte qui s'est connecté sur l'appareil avant ;
+    Expo le signale `DeviceNotRegistered` seulement à la désinstallation."""
+    u = await _moi(ctx)
+    appareils = _appareils(u)
+    a = next((x for x in appareils if x["jeton"] == corps.jeton), None)
+    if a is None:
+        a = {"id": nouvel_id(), "jeton": corps.jeton, "enregistreLe": maintenant().isoformat()}
+        appareils.append(a)
+    a.update(plateforme=corps.plateforme, nom=corps.nom)
+    u.preferences = {**(u.preferences or {}), "appareils": appareils}
+    return _sans_jeton(a)
+
+
+@router.delete("/appareils/{appareilId}", status_code=status.HTTP_204_NO_CONTENT)
+async def retirer_un_appareil(ctx: Ctx, appareilId: str) -> Response:  # noqa: N803
+    u = await _moi(ctx)
+    appareils = _appareils(u)
+    if not any(a["id"] == appareilId for a in appareils):
+        raise erreurs.introuvable("Appareil", appareilId)
+    u.preferences = {
+        **(u.preferences or {}),
+        "appareils": [a for a in appareils if a["id"] != appareilId],
+    }
+    return Response(status_code=204)
+
+
 def session_contrat(s: SessionAuth, u: Utilisateur | None, courante: str | None) -> dict[str, Any]:
     return {
         "id": s.id,

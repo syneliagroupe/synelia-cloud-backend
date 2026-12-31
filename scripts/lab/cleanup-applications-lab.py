@@ -27,7 +27,9 @@ MDP = os.environ.get("PROBE_MDP", "Synelia!2026")
 KEEP_NOMS: set[str] = set()
 
 
-def _req(method: str, path: str, token: str, body: dict | None = None) -> tuple[int, dict | list | None]:
+def _req(
+    method: str, path: str, token: str, body: dict | None = None
+) -> tuple[int, dict | list | None]:
     url = f"{API}{path}" if path.startswith("/") else f"{API}/{path}"
     data = json.dumps(body).encode() if body else None
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
@@ -56,13 +58,15 @@ def login() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--keep-running", action="store_true", help="Garde le projet qui a un service running")
+    parser.add_argument(
+        "--keep-running", action="store_true", help="Garde le projet qui a un service running"
+    )
     args = parser.parse_args()
     token = login()
 
     code, doms = _req("GET", "/domaines-applicatifs?parPage=100", token)
     if code == 200 and doms:
-        for d in (doms.get("donnees") or []):  # type: ignore[union-attr]
+        for d in doms.get("donnees") or []:  # type: ignore[union-attr]
             h = d["hote"]
             if args.dry_run:
                 print("dry-run delete domaine", h)
@@ -95,7 +99,7 @@ def main() -> int:
         pid = p["id"]
         nom = p["nom"]
         c2, svcs = _req("GET", f"/projets/{pid}/services", token)
-        for s in (svcs or []):
+        for s in svcs or []:
             sn = s["nom"]
             if args.dry_run:
                 print("dry-run delete service", sn, "from", nom)

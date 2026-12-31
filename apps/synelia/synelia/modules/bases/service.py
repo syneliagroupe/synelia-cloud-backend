@@ -5,6 +5,7 @@ import json
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
+from synelia_fournisseurs import Gabarit, PiloteHote
 from synelia_kernel.ids import jeton_opaque
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
@@ -113,13 +114,10 @@ def nouveau_mot_de_passe() -> str:
     return jeton_opaque(16)
 
 
-def construire_cloud_init(
-    moteur: str, version: str, port: int, mot_de_passe: str, nom_base: str
-) -> str:
-    """`#cloud-config` minimal : Docker + le moteur demandé, exposé sur toutes les interfaces
-    de la VM. La VM ne reçoit volontairement aucune IP flottante (cf. `BaseManageeCreation.
-    sourcesAutorisees`, un filtrage par CIDR côté réseau privé, pas un accès public) : le port
-    n'est donc atteignable que depuis le réseau privé de l'Espace Cloud qui l'héberge."""
+def commande_docker(moteur: str, version: str, port: int, mot_de_passe: str, nom_base: str) -> str:
+    """Le `docker run` du moteur demandé, exposé sur toutes les interfaces de la VM. La VM ne
+    reçoit volontairement aucune IP publique : le port n'est atteignable que depuis le réseau
+    privé de l'Espace Cloud (OpenStack : groupe de sécurité ; Proxmox : `sourcesAutorisees`)."""
     spec = _MOTEUR_DOCKER.get(moteur, _MOTEUR_DOCKER["postgresql"])
     image = f"{spec['image']}:{version}" if version else spec["image"]
     utilisateur = utilisateur_pour_moteur(moteur)
@@ -133,7 +131,7 @@ def construire_cloud_init(
     if spec.get("env_db"):
         variables.append(f"-e {spec['env_db']}={nom_base}")
     commande = f"redis-server --requirepass {mot_de_passe}" if moteur == "redis" else ""
-    docker_run = " ".join(
+    return " ".join(
         part
         for part in (
             "docker run -d --restart unless-stopped --name base-managee",
@@ -144,6 +142,12 @@ def construire_cloud_init(
         )
         if part
     )
+
+
+def construire_cloud_init(
+    moteur: str, version: str, port: int, mot_de_passe: str, nom_base: str
+) -> str:
+    """`#cloud-config` minimal (OpenStack) : Docker, puis le moteur."""
     return (
         "#cloud-config\n"
         "package_update: true\n"
@@ -151,8 +155,86 @@ def construire_cloud_init(
         "  - docker.io\n"
         "runcmd:\n"
         "  - systemctl enable --now docker\n"
-        f"  - {docker_run}\n"
+        f"  - {commande_docker(moteur, version, port, mot_de_passe, nom_base)}\n"
     )
+
+
+def script_moteur(docker_run: str) -> str:
+    """Même installation que le cloud-init, jouée par l'agent invité (Proxmox)."""
+    return f"""set -eu
+if ! command -v docker >/dev/null; then
+  apt-get update -q
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io
+fi
+systemctl enable --now docker
+{docker_run}
+"""
+
+
+# (vCPU, RAM Go) des paliers sur une VM clonée ; OpenStack les tient de ses gabarits Nova.
+_PALIERS_PVE = {
+    "s1": (1, 2),
+    "s2": (2, 4),
+    "m1": (2, 8),
+    "m2": (4, 16),
+    "l1": (8, 32),
+    "xl1": (16, 64),
+}
+
+
+async def hote(ctx: Contexte, espace_id: str):
+    """Le pilote d'hôte du socle de l'Espace (Proxmox), sinon `None` : chemin Nova."""
+    from synelia.cibles import pilote_espace_si
+
+    return await pilote_espace_si(ctx, espace_id, PiloteHote)
+
+
+async def creer_instance(
+    ctx: Contexte, base: m.BaseManagee, nom: str, entree: dict, mot_de_passe: str
+) -> dict[str, str]:
+    """La VM de la base et son moteur : `{id, ip_privee}`."""
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    secrets_espace = await depot_espaces.secrets(ctx, base.espaceId)
+    reseau_id = entree.get("reseauId") or secrets_espace.get("reseau_id")
+    port = PORTS.get(base.moteur, 5432)
+    p = await hote(ctx, base.espaceId)
+    if p is not None:
+        vcpu, ram = _PALIERS_PVE.get(base.palier, (2, 8))
+        g = Gabarit(base.palier, base.palier, vcpu, ram, base.tailleGo or 20)
+        h = await p.creer(nom, g, reseau_id, {"org": ctx.org_id_ou_none or "", "base": base.id})
+        try:
+            docker_run = commande_docker(base.moteur, base.version, port, mot_de_passe, base.nom)
+            await p.executer(h["hote_id"], script_moteur(docker_run))
+            sources = entree.get("sourcesAutorisees") or [
+                (await depot_espaces.obtenir(ctx, base.espaceId)).cidr
+            ]
+            for source in sources:
+                await p.ouvrir(h["hote_id"], source, port)
+        except Exception:
+            await p.supprimer(h["hote_id"])
+            raise
+        return {"id": h["hote_id"], "ip_privee": h["ip_privee"]}
+    srv = await asyncio.to_thread(
+        amont().creer_serveur,
+        nom=nom,
+        image_id=await image_ubuntu(),
+        gabarit_id=entree.get("gabarit") or await gabarit_pour_palier(base.palier),
+        reseau_id=reseau_id,
+        identifiants=secrets_espace,
+        org_id=ctx.org_id_ou_none,
+        espace_id=base.espaceId,
+        cloud_init=construire_cloud_init(base.moteur, base.version, port, mot_de_passe, base.nom),
+    )
+    return {"id": srv["id"], "ip_privee": srv.get("ip_privee") or ""}
+
+
+async def supprimer_instance(ctx: Contexte, espace_id: str, sid: str) -> None:
+    p = await hote(ctx, espace_id)
+    if p is not None:
+        await p.supprimer(sid)
+    else:
+        await asyncio.to_thread(amont().supprimer_serveur, sid)
 
 
 def ip_privee(base_id: str) -> str:
@@ -188,26 +270,13 @@ class ExecuteurBaseCreate(Executeur):
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 0:
             base = await depot.obtenir(ctx, travail.cible_id or "")
-            entre = travail.entree or {}
-            from synelia.modules.espaces.service import depot as depot_espaces
-
-            secrets_espace = await depot_espaces.secrets(ctx, base.espaceId)
             secrets_base = await depot.secrets(ctx, base.id)
-            port = PORTS.get(base.moteur, 5432)
-            image_id = await image_ubuntu()
-            gabarit_id = entre.get("gabarit") or await gabarit_pour_palier(base.palier)
-            srv = await asyncio.to_thread(
-                amont().creer_serveur,
-                nom=f"db-{base.id[:8]}",
-                image_id=image_id,
-                gabarit_id=gabarit_id,
-                reseau_id=entre.get("reseauId") or secrets_espace.get("reseau_id"),
-                identifiants=secrets_espace,
-                org_id=ctx.org_id_ou_none,
-                espace_id=base.espaceId,
-                cloud_init=construire_cloud_init(
-                    base.moteur, base.version, port, secrets_base.get("mot_de_passe", ""), base.nom
-                ),
+            srv = await creer_instance(
+                ctx,
+                base,
+                f"db-{base.id[:8]}",
+                travail.entree or {},
+                secrets_base.get("mot_de_passe", ""),
             )
             c = dict(travail.contexte)
             c["serveur_id"] = srv["id"]
@@ -224,7 +293,8 @@ class ExecuteurBaseCreate(Executeur):
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
-            await asyncio.to_thread(amont().supprimer_serveur, sid)
+            base = await depot.obtenir(ctx, travail.cible_id or "")
+            await supprimer_instance(ctx, base.espaceId, sid)
         await depot.definir_statut(ctx, travail.cible_id or "", "degraded")
 
 
@@ -242,25 +312,13 @@ class ExecuteurBaseReplica(Executeur):
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 0:
             base = await depot.obtenir(ctx, travail.cible_id or "")
-            from synelia.modules.espaces.service import depot as depot_espaces
-
-            secrets_espace = await depot_espaces.secrets(ctx, base.espaceId)
             secrets_base = await depot.secrets(ctx, base.id)
-            port = PORTS.get(base.moteur, 5432)
-            image_id = await image_ubuntu()
-            gabarit_id = await gabarit_pour_palier(base.palier)
-            srv = await asyncio.to_thread(
-                amont().creer_serveur,
-                nom=f"db-{base.id[:8]}-rl-{travail.id[:8]}",
-                image_id=image_id,
-                gabarit_id=gabarit_id,
-                reseau_id=secrets_espace.get("reseau_id"),
-                identifiants=secrets_espace,
-                org_id=ctx.org_id_ou_none,
-                espace_id=base.espaceId,
-                cloud_init=construire_cloud_init(
-                    base.moteur, base.version, port, secrets_base.get("mot_de_passe", ""), base.nom
-                ),
+            srv = await creer_instance(
+                ctx,
+                base,
+                f"db-{base.id[:8]}-rl-{travail.id[:8]}",
+                {},
+                secrets_base.get("mot_de_passe", ""),
             )
             c = dict(travail.contexte)
             c["serveur_id"] = srv["id"]
@@ -290,7 +348,8 @@ class ExecuteurBaseReplica(Executeur):
         # fraîchement créé (s'il existe) doit être nettoyé, pas le statut de la base.
         sid = travail.contexte.get("serveur_id")
         if sid:
-            await asyncio.to_thread(amont().supprimer_serveur, str(sid))
+            base = await depot.obtenir(ctx, travail.cible_id or "")
+            await supprimer_instance(ctx, base.espaceId, str(sid))
 
 
 @executeur("base.restore")
@@ -299,7 +358,11 @@ class ExecuteurBaseRestore(Executeur):
         if index == 0:
             sid = await serveur_id(ctx, travail.cible_id or "", travail)
             if sid and sid != (travail.cible_id or ""):
-                await asyncio.to_thread(amont().action, sid, "redemarrage")
+                base = await depot.obtenir(ctx, travail.cible_id or "")
+                if (p := await hote(ctx, base.espaceId)) is not None:
+                    await p.executer(sid, "docker restart base-managee")
+                else:
+                    await asyncio.to_thread(amont().action, sid, "redemarrage")
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -309,12 +372,13 @@ class ExecuteurBaseRestore(Executeur):
 @executeur("base.delete")
 class ExecuteurBaseDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        sid = await serveur_id(ctx, travail.cible_id or "", travail)
-        if sid and sid != (travail.cible_id or ""):
-            await asyncio.to_thread(amont().supprimer_serveur, sid)
+        base = await depot.obtenir(ctx, travail.cible_id or "")
+        sid = await serveur_id(ctx, base.id, travail)
+        if sid and sid != base.id:
+            await supprimer_instance(ctx, base.espaceId, sid)
         # Sans ce nettoyage, les réplicas réels posés par `ExecuteurBaseReplica` survivraient à
         # la suppression de la base — orphelins pour toujours, jamais facturés ni retrouvables
         # (même angle mort que `supprimer_snapshots_reels` en sauvegarde).
         for rid in await replica_serveur_ids(ctx, travail.cible_id or ""):
-            await asyncio.to_thread(amont().supprimer_serveur, rid)
+            await supprimer_instance(ctx, base.espaceId, rid)
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)

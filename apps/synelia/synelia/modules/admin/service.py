@@ -11,10 +11,10 @@ from synelia_contract import modeles as m
 from synelia_db.modeles import Audit, Ressource, Travail, Utilisateur
 from synelia_kernel import erreurs
 from synelia_kernel.dates import depuis_iso, maintenant
-from synelia_kernel.ids import nouvel_id
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
+from synelia.cibles import depot_backend
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, executeur
@@ -31,8 +31,6 @@ def amont() -> ComputeSimule:
     return fournisseur(ComputeSimule, ComputeOpenStack)
 
 
-depot_backend = Depot("backend", m.Backend, plateforme=True, libelle="Backend", champ_nom="code")
-depot_placement = Depot("placement", m.Placement, plateforme=True, libelle="Placement")
 depot_fenetre = Depot(
     "fenetre_patching",
     m.FenetrePatching,
@@ -399,28 +397,3 @@ class ExecuteurTestsRestauration(Executeur):
             details={"travailId": travail.id, "resultat": "simulation_lab"},
             org_id=None,
         )
-
-
-@executeur("capacite.rebalance")
-class ExecuteurRebalance(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        entree = travail.entree or {}
-        espace_id = entree.get("espaceId")
-        if espace_id:
-            placements = entree.get("placements")
-            if placements is not None:
-                existants = await depot_placement.tous(
-                    ctx, filtre=lambda p: p.espaceId == espace_id
-                )
-                for p in existants:
-                    await depot_placement.supprimer(ctx, p.id)
-                for pl in placements:
-                    await depot_placement.creer(
-                        ctx,
-                        m.Placement(
-                            id=nouvel_id(),
-                            espaceId=espace_id,
-                            backendId=pl["backendId"],
-                            percent=pl["percent"],
-                        ),
-                    )

@@ -1,17 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+from secrets import token_urlsafe
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
+from synelia_fournisseurs import PiloteReseau, RegleFlux
+from synelia_fournisseurs.reseau import IP_DEDIEE
 from synelia_kernel import erreurs
+from synelia_kernel.ids import nouvel_id
 from synelia_openstack import fournisseur
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 
+from synelia.cibles import adresse_libre, pilote_espace
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.reseau import traefik
 from synelia.travaux import Executeur, executeur
 
 depot_reseau = Depot("reseau", m.Reseau, libelle="Réseau")
@@ -50,35 +57,104 @@ async def _projet_id(ctx: Contexte, espace_id: str) -> str | None:
     return secrets_espace.get("projet_id")
 
 
+async def pilote_reseau(ctx: Contexte, espace_id: str | None):
+    return await pilote_espace(ctx, espace_id, PiloteReseau)
+
+
+async def pilote_lb(ctx: Contexte, espace_id: str | None):
+    """Le pilote de répartiteur du socle quand il en a un (Proxmox : Traefik), sinon `None` :
+    Octavia passe encore par `amont()`, plus bas."""
+    from synelia_fournisseurs import PiloteLb, pilote
+    from synelia_fournisseurs.registre import PILOTES
+
+    from synelia.cibles import cible_espace
+
+    if not espace_id:
+        return None
+    cible = await cible_espace(ctx, espace_id)
+    return pilote(cible, PiloteLb) if (cible.type, PiloteLb) in PILOTES else None
+
+
+async def spec_traefik(ctx: Contexte, lb: m.LoadBalancer, secrets_lb: dict[str, str]):
+    """Ce que la VM Traefik doit savoir : ses points d'entrée et où relire le reste."""
+    from synelia_fournisseurs import SpecLb
+
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    espace = await depot_espaces.obtenir(ctx, lb.espaceId)
+    r = ctx.reglages
+    return SpecLb(
+        nom=lb.nom,
+        ecouteurs=tuple((ln.protocole, ln.port) for ln in lb.listeners),
+        url_config=f"{r.url_publique}{r.prefixe_api}/interne/lb/{ctx.org_id}/{lb.id}/traefik",
+        jeton=secrets_lb["traefik_jeton"],
+        reseau_id=(await depot_espaces.secrets(ctx, lb.espaceId)).get("reseau_id"),
+        cidr=espace.cidr,
+        adresse=secrets_lb.get("lb_adresse") or None,
+        etiquettes={"org": ctx.org_id, "espace": lb.espaceId},
+    )
+
+
+async def configuration_traefik(
+    ctx: Contexte, org_id: str, lb_id: str, autorisation: str | None
+) -> dict:
+    """Lue par le répartiteur toutes les 5 s : jeton du répartiteur exigé, comparé en temps
+    constant. Les cibles sont relues ici, une VM qui change d'adresse suit sans action."""
+    lb = await depot_lb.trouver(ctx, lb_id, org_id=org_id)
+    jeton = (await depot_lb.secrets(ctx, lb_id, org_id=org_id)).get("traefik_jeton") if lb else None
+    recu = (autorisation or "").removeprefix("Bearer ")
+    if lb is None or not jeton or not hmac.compare_digest(recu.encode(), jeton.encode()):
+        raise erreurs.non_authentifie("Jeton de répartiteur invalide.")
+    vms = Depot("vm", m.Vm)
+    adresses: dict[str, str] = {}
+    for p in lb.pool:
+        vm = await vms.trouver(ctx, p.targetId, org_id=org_id)
+        if vm and (ip := _ip_privee(vm)):
+            adresses[p.targetId] = ip
+    return traefik.configuration(lb, adresses)
+
+
+async def _secrets_espace(ctx: Contexte, espace_id: str) -> dict[str, str]:
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    return await depot_espaces.secrets(ctx, espace_id)
+
+
 async def creer_reseau_amont(ctx: Contexte, espace_id: str, nom: str, cidr: str) -> dict[str, str]:
-    """Crée le réseau/sous-réseau amont (sans routeur : c'est un réseau interne de plus dans un
-    projet qui en a déjà un) et renvoie les identifiants à poser en secrets sur la ressource."""
-    projet_id = await _projet_id(ctx, espace_id)
-    r = await asyncio.to_thread(amont_identite().creer_reseau_secondaire, projet_id, nom, cidr)
-    return {"reseau_id": r["reseau_id"], "sous_reseau_id": r.get("sous_reseau_id") or ""}
+    """Crée le réseau amont (un réseau interne de plus dans la tenance de l'Espace) et renvoie
+    les identifiants à poser en secrets sur la ressource."""
+    p = await pilote_reseau(ctx, espace_id)
+    return await p.creer_reseau(await _secrets_espace(ctx, espace_id), nom, cidr)
 
 
 async def supprimer_reseau_amont(ctx: Contexte, reseau_id_local: str) -> None:
     secrets = await depot_reseau.secrets(ctx, reseau_id_local)
     rid = secrets.get("reseau_id")
     if rid:
-        await asyncio.to_thread(amont_identite().supprimer_reseau_secondaire, rid)
+        r = await depot_reseau.obtenir(ctx, reseau_id_local)
+        await (await pilote_reseau(ctx, r.espaceId)).supprimer_reseau(rid)
 
 
 async def reserver_ip_amont(ctx: Contexte, espace_id: str) -> dict[str, str]:
     """Alloue une IP flottante amont ; le simulé ne renvoie pas d'adresse plausible-mais-stable
     (pas d'accès à la base), on retombe alors sur l'allocation séquentielle locale."""
-    projet_id = await _projet_id(ctx, espace_id)
-    fip = await asyncio.to_thread(amont_identite().creer_ip_flottante, projet_id)
-    adresse = fip.get("adresse") or await prochaine_ip(ctx, espace_id)
-    return {"id": fip["id"], "adresse": adresse}
+    p = await pilote_reseau(ctx, espace_id)
+    p.exiger(IP_DEDIEE, "IP publique dédiée")
+    tiree = await adresse_libre(ctx, espace_id) if p.ip_depuis_plages else None
+    ip = await p.reserver_ip(await _secrets_espace(ctx, espace_id), tiree)
+    return {"id": ip["id"], "adresse": ip.get("adresse") or await prochaine_ip(ctx, espace_id)}
+
+
+async def _ip_amont(ctx: Contexte, ip_id_local: str):
+    secrets = await depot_ip.secrets(ctx, ip_id_local)
+    ip = await depot_ip.obtenir(ctx, ip_id_local)
+    return await pilote_reseau(ctx, ip.espaceId), secrets.get("ip_flottante_id"), ip
 
 
 async def liberer_ip_amont(ctx: Contexte, ip_id_local: str) -> None:
-    secrets = await depot_ip.secrets(ctx, ip_id_local)
-    fid = secrets.get("ip_flottante_id")
+    p, fid, _ = await _ip_amont(ctx, ip_id_local)
     if fid:
-        await asyncio.to_thread(amont_identite().supprimer_ip_flottante, fid)
+        await p.liberer_ip(fid)
 
 
 async def resoudre_cible_attachement_ip(ctx: Contexte, cible_id: str) -> tuple[str, str]:
@@ -120,8 +196,7 @@ async def associer_ip_amont(
     vivait que côté DB (constaté en direct : `openstack floating ip show` restait sans port
     associé après un `PUT .../attachement` réussi sur une VM ; un load balancer, lui,
     échouait carrément avec un 404 avant même d'atteindre ce point)."""
-    secrets = await depot_ip.secrets(ctx, ip_id_local)
-    fid = secrets.get("ip_flottante_id")
+    p, fid, _ = await _ip_amont(ctx, ip_id_local)
     if not fid:
         return None
     if cible_type == "load_balancer":
@@ -132,15 +207,17 @@ async def associer_ip_amont(
         return await asyncio.to_thread(amont().associer_ip_flottante_lb_existante, fid, lb_id)
     from synelia.modules.vms.service import serveur_id
 
-    sid = await serveur_id(ctx, cible_id)
-    return await asyncio.to_thread(amont_identite().associer_ip_flottante, fid, sid)
+    await p.associer_ip(fid, await serveur_id(ctx, cible_id))
+    return None
 
 
 async def dissocier_ip_amont(ctx: Contexte, ip_id_local: str) -> None:
-    secrets = await depot_ip.secrets(ctx, ip_id_local)
-    fid = secrets.get("ip_flottante_id")
+    from synelia.modules.vms.service import serveur_id
+
+    p, fid, ip = await _ip_amont(ctx, ip_id_local)
     if fid:
-        await asyncio.to_thread(amont_identite().dissocier_ip_flottante, fid)
+        vm = await Depot("vm", m.Vm).trouver(ctx, ip.attachedTo) if ip.attachedTo else None
+        await p.dissocier_ip(fid, await serveur_id(ctx, vm.id) if vm else None)
 
 
 # ── Réconciliation à la lecture ──────────────────────────────────────────
@@ -156,14 +233,11 @@ async def dissocier_ip_amont(ctx: Contexte, ip_id_local: str) -> None:
 async def reconcilier_reseau(ctx: Contexte, reseau: m.Reseau) -> m.Reseau:
     """404 si Neutron ne connaît plus ce réseau ; sinon la ligne DB (aucun champ
     dynamique exposé au contrat pour un réseau)."""
-    if not isinstance(amont_identite(), IdentiteOpenStack):
-        return reseau
     secrets = await depot_reseau.secrets(ctx, reseau.id)
     rid = secrets.get("reseau_id")
     if not rid:
         return reseau
-    details = await asyncio.to_thread(amont_identite().details_reseau_secondaire, rid)
-    if details is None:
+    if await (await pilote_reseau(ctx, reseau.espaceId)).reseau_existe(rid) is False:
         raise erreurs.introuvable("Réseau", reseau.nom)
     return reseau
 
@@ -171,14 +245,11 @@ async def reconcilier_reseau(ctx: Contexte, reseau: m.Reseau) -> m.Reseau:
 async def reconcilier_groupe(ctx: Contexte, groupe: m.GroupeSecurite) -> m.GroupeSecurite:
     """404 si Neutron ne connaît plus ce groupe. Les règles restent pilotées par
     l'application (chaque mutation les pose déjà côté Neutron de façon synchrone)."""
-    if not isinstance(amont(), NetworkOpenStack):
-        return groupe
     secrets = await depot_groupe.secrets(ctx, groupe.id)
     gid = secrets.get("groupe_id")
     if not gid:
         return groupe
-    details = await asyncio.to_thread(amont().details_groupe, gid)
-    if details is None:
+    if await (await pilote_reseau(ctx, groupe.espaceId)).groupe_existe(gid) is False:
         raise erreurs.introuvable("Groupe de sécurité", groupe.nom)
     return groupe
 
@@ -221,88 +292,57 @@ async def reconcilier_lb(ctx: Contexte, lb: m.LoadBalancer) -> m.LoadBalancer:
     return lb
 
 
-def _regle_neutron(regle: m.RegleSecurite) -> dict[str, object]:
-    """Traduit une `RegleSecurite` applicative en attributs Neutron. Sans cette traduction (et
-    sans qu'aucune règle ne soit jamais posée côté amont, cf. `ajouter_regle_amont`), un groupe
-    de sécurité créé par l'API n'avait strictement aucun effet réel : il ne vivait qu'en base,
-    n'était jamais attaché à un port Neutron ni doté de la moindre règle (constaté en direct —
-    un port bloqué par une règle « deny » restait joignable après création de la règle)."""
-    port_min = port_max = None
-    protocole = None if regle.protocole == "any" else regle.protocole
-    if regle.ports and protocole in ("tcp", "udp"):
-        if "-" in regle.ports:
-            lo, hi = regle.ports.split("-", 1)
-            port_min, port_max = int(lo), int(hi)
-        else:
-            port_min = port_max = int(regle.ports)
-    attrs: dict[str, object] = {
-        "direction": "ingress" if regle.direction == "in" else "egress",
-        "protocol": protocole,
-        "port_range_min": port_min,
-        "port_range_max": port_max,
-        "ethertype": "IPv4",
-    }
-    try:
-        import ipaddress
-
-        ipaddress.ip_network(regle.cible, strict=False)
-        attrs["remote_ip_prefix"] = regle.cible
-    except ValueError:
-        # Pas un CIDR : `cible` est l'identifiant (local) d'un autre groupe de sécurité —
-        # on ne peut le référencer côté amont qu'en résolvant son identifiant Neutron réel.
-        attrs["remote_group_id"] = regle.cible
-    return attrs
-
-
 async def creer_groupe_amont(
     ctx: Contexte, espace_id: str, nom: str, description: str | None
 ) -> str:
-    projet_id = await _projet_id(ctx, espace_id)
-    return await asyncio.to_thread(amont().creer_groupe, nom, description, projet_id)
+    p = await pilote_reseau(ctx, espace_id)
+    return await p.creer_groupe(await _secrets_espace(ctx, espace_id), nom, description)
+
+
+async def _groupe_amont(ctx: Contexte, groupe_id_local: str):
+    """(pilote, id amont, secrets) d'un groupe local ; id `None` s'il n'a jamais été posé."""
+    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
+    g = await depot_groupe.obtenir(ctx, groupe_id_local)
+    return await pilote_reseau(ctx, g.espaceId), secrets.get("groupe_id"), secrets
 
 
 async def supprimer_groupe_amont(ctx: Contexte, groupe_id_local: str) -> None:
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
-    gid = secrets.get("groupe_id")
+    p, gid, _ = await _groupe_amont(ctx, groupe_id_local)
     if gid:
-        await asyncio.to_thread(amont().supprimer_groupe, gid)
+        await p.supprimer_groupe(gid)
 
 
 async def ajouter_regle_amont(ctx: Contexte, groupe_id_local: str, regle: m.RegleSecurite) -> None:
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
-    gid = secrets.get("groupe_id")
+    p, gid, _ = await _groupe_amont(ctx, groupe_id_local)
     if not gid:
         return
-    rid = await asyncio.to_thread(amont().ajouter_regle_securite, gid, **_regle_neutron(regle))
+    flux = RegleFlux(regle.id, regle.direction, regle.protocole, regle.ports, regle.cible)
+    rid = await p.ajouter_regle(gid, flux)
     await depot_groupe.definir_secrets(ctx, groupe_id_local, {f"regle_{regle.id}": rid})
 
 
 async def supprimer_regle_amont(ctx: Contexte, groupe_id_local: str, regle_id: str) -> None:
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
+    p, gid, secrets = await _groupe_amont(ctx, groupe_id_local)
     rid = secrets.get(f"regle_{regle_id}")
-    if rid:
-        await asyncio.to_thread(amont().supprimer_regle_securite, rid)
+    if gid and rid:
+        await p.supprimer_regle(gid, rid)
 
 
 async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: list[str]) -> None:
-    """Reflète l'ensemble des cibles demandées sur le port Neutron de chaque VM concernée :
-    attache le groupe aux VM nouvellement listées, le détache de celles retirées."""
+    """Reflète l'ensemble des cibles demandées sur chaque VM concernée : attache le groupe aux
+    VM nouvellement listées, le détache de celles retirées."""
     from synelia.modules.vms.service import serveur_id
 
-    secrets = await depot_groupe.secrets(ctx, groupe_id_local)
-    gid = secrets.get("groupe_id")
+    p, gid, secrets = await _groupe_amont(ctx, groupe_id_local)
     if not gid:
         return
-    anciennes = {c for c in secrets if c.startswith("attache_")}
-    anciens_ids = {c.removeprefix("attache_") for c in anciennes}
+    anciens_ids = {c.removeprefix("attache_") for c in secrets if c.startswith("attache_")}
     nouveaux_ids = set(cibles)
     for retire in anciens_ids - nouveaux_ids:
-        sid = await serveur_id(ctx, retire)
-        await asyncio.to_thread(amont().detacher_groupe_serveur, gid, sid)
+        await p.detacher_groupe(gid, await serveur_id(ctx, retire))
     nouveaux_secrets: dict[str, str] = {}
     for ajoute in nouveaux_ids - anciens_ids:
-        sid = await serveur_id(ctx, ajoute)
-        await asyncio.to_thread(amont().attacher_groupe_serveur, gid, sid)
+        await p.attacher_groupe(gid, await serveur_id(ctx, ajoute))
         nouveaux_secrets[f"attache_{ajoute}"] = "1"
     if nouveaux_secrets:
         await depot_groupe.definir_secrets(ctx, groupe_id_local, nouveaux_secrets)
@@ -310,6 +350,16 @@ async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: lis
 
 async def supprimer_lb_amont(ctx: Contexte, lb_id_local: str) -> None:
     secrets = await depot_lb.secrets(ctx, lb_id_local)
+    if secrets.get("traefik_jeton"):
+        lb = await depot_lb.obtenir(ctx, lb_id_local)
+        if p := await pilote_lb(ctx, lb.espaceId):
+            await p.supprimer(secrets)
+        if ip_id := secrets.get("lb_ip_id"):
+            try:
+                await depot_ip.supprimer(ctx, ip_id)
+            except erreurs.AppError:
+                pass
+        return
     oid = secrets.get("octavia_lb_id")
     if oid:
         # `cascade=True` (côté NetworkOpenStack.supprimer_load_balancer) fait tomber avec lui
@@ -357,10 +407,18 @@ async def synchroniser_pool_amont(
                 # recréerait jamais de membre Octavia réel.
                 nouveaux_secrets[f"membre_{retire}"] = ""
 
+    p_lb = await pilote_lb(ctx, lb.espaceId) if secrets.get("lb_ip_privee") else None
+    proto = "udp" if lb.listeners and lb.listeners[0].protocole == "udp" else "tcp"
     items: list[m.PoolItem] = []
     for c in cibles:
         vm = await Depot("vm", m.Vm).trouver(ctx, c.targetId)
         label = vm.nom if vm else c.targetId
+        if p_lb and vm is not None and c.targetId not in anciens_ids:
+            # Traefik relit le pool sur le portail ; reste à l'admettre sur la cible.
+            from synelia.modules.vms.service import serveur_id
+
+            sid = await serveur_id(ctx, c.targetId)
+            await p_lb.ouvrir_membre(sid, secrets["lb_ip_privee"], port, proto)
         membre_id = secrets.get(f"membre_{c.targetId}")
         if pool_id and not membre_id and vm is not None:
             adresse = _ip_privee(vm)
@@ -405,6 +463,20 @@ def metriques_vides() -> m.Metriques:
     return m.Metriques(rps=0, p50=0, p95=0, p99=0, taux4xx=0, taux5xx=0, connexions=0)
 
 
+async def _cibles_initiales(ctx: Contexte, travail: Travail) -> None:
+    """Les cibles données à la création rejoignent le pool une fois le répartiteur posé."""
+    cibles_entree = (travail.entree or {}).get("cibles")
+    if not cibles_entree:
+        return
+    cibles = [
+        m.Cible2(targetId=c.get("targetId"), poids=c.get("poids"), drain=False)
+        for c in cibles_entree
+    ]
+    lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
+    pool = await synchroniser_pool_amont(ctx, lb, cibles)
+    await depot_lb.modifier(ctx, lb.id, {"pool": [p.model_dump() for p in pool]})
+
+
 @executeur("lb.create")
 class ExecuteurLbCreate(Executeur):
     compensable = True
@@ -413,6 +485,8 @@ class ExecuteurLbCreate(Executeur):
         if index == 1:
             lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
             entree = travail.entree or {}
+            if p := await pilote_lb(ctx, lb.espaceId):
+                return await self._traefik(ctx, travail, lb, p)
             from synelia.modules.espaces.service import depot as depot_espaces
 
             secrets_espace = await depot_espaces.secrets(ctx, lb.espaceId)
@@ -455,26 +529,42 @@ class ExecuteurLbCreate(Executeur):
                 await depot_lb.definir_secrets(ctx, lb.id, {"octavia_moniteur_id": mon["id"]})
                 # Si des cibles ont été fournies à la création, les ajouter au pool maintenant
                 # que le pool Octavia existe (sinon elles seraient ignorées).
-                cibles_entree = entree.get("cibles")
-                if cibles_entree:
-                    # Convertir les Cible en Cible2 (ajouter le champ drain par défaut)
-                    cibles = [
-                        m.Cible2(
-                            targetId=c.get("targetId"),
-                            poids=c.get("poids"),
-                            drain=False,
-                        )
-                        for c in cibles_entree
-                    ]
-                    # Actualiser le LB en base avec le pool synchronisé
-                    lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
-                    pool = await synchroniser_pool_amont(ctx, lb, cibles)
-                    await depot_lb.modifier(ctx, lb.id, {"pool": [p.model_dump() for p in pool]})
+                await _cibles_initiales(ctx, travail)
             c = dict(travail.contexte)
             c["vip"] = res["vip"]
             travail.contexte = c
             return f"Load balancer amont {res['id']} créé ({res['statut']})"
         return None
+
+    async def _traefik(self, ctx: Contexte, travail: Travail, lb: m.LoadBalancer, p) -> str:
+        """Proxmox : une VM Traefik qui relit routeurs et membres sur le portail. L'adresse
+        publique est inscrite avant la création (longue) pour qu'aucune autre réservation
+        ne la tire entre-temps."""
+        from synelia.cibles import adresse_libre
+
+        sec = {"traefik_jeton": token_urlsafe(32), "lb_adresse": ""}
+        if lb.exposure == "public":
+            adresse = await adresse_libre(ctx, lb.espaceId)
+            if adresse is None:
+                raise erreurs.conflit(
+                    "Plus aucune adresse libre dans les plages de ce socle pour le load balancer.",
+                    "plages_epuisees",
+                )
+            ip = m.IpPublique(
+                id=nouvel_id(),
+                espaceId=lb.espaceId,
+                adresse=adresse.partition("/")[0],
+                attachedTo=lb.id,
+                attachedLabel="Load balancer",
+            )
+            await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": adresse})
+            sec |= {"lb_adresse": adresse, "lb_ip_id": ip.id}
+        await depot_lb.definir_secrets(ctx, lb.id, sec)
+        res = await p.creer(await spec_traefik(ctx, lb, sec))
+        await depot_lb.definir_secrets(ctx, lb.id, res)
+        await _cibles_initiales(ctx, travail)
+        travail.contexte = {**travail.contexte, "vip": res["vip"]}
+        return f"Répartiteur Traefik {res['lb_vm_id']} créé"
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         lb = await depot_lb.obtenir(ctx, travail.cible_id or "")

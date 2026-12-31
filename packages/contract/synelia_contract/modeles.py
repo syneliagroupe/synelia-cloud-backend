@@ -26,6 +26,17 @@ class ActionRbac(BaseModel):
     ]
 
 
+class AffectationBackend(BaseModel):
+    mode: Annotated[
+        Literal["toutes", "choisies"],
+        Field(description="`toutes` : ouvert par défaut à chaque organisation."),
+    ]
+    orgIds: Annotated[
+        list[str] | None,
+        Field(description="Organisations autorisées quand `mode` vaut `choisies`."),
+    ] = None
+
+
 class AgentIA(BaseModel):
     id: str
     nom: str
@@ -659,6 +670,21 @@ class CleSmtpSecret(BaseModel):
     motDePasse: Annotated[str, Field(description="Renvoyé une seule fois.")]
 
 
+class CleSshCompte(BaseModel):
+    """
+    Clé SSH publique du compte, injectée dans le cloud-init des nouvelles machines.
+    """
+
+    id: str
+    nom: str
+    publique: Annotated[str, Field(description="Clé publique OpenSSH, une ligne.")]
+    empreinte: Annotated[
+        str, Field(description="Empreinte SHA256, comme l’affiche `ssh-keygen -lf`.")
+    ]
+    type: str | None = None
+    ajouteeLe: AwareDatetime | None = None
+
+
 class ControlPlane(BaseModel):
     mode: Literal["single", "ha"]
     nodes: int
@@ -812,6 +838,57 @@ class ConnaissanceRechercheRequest(BaseModel):
     topK: Annotated[
         int | None, Field(description="Nombre de fragments renvoyés, du plus au moins pertinent.")
     ] = 5
+
+
+class ConnexionBackend(BaseModel):
+    url: str
+    jetonId: Annotated[
+        str | None,
+        Field(
+            description="Identifiant du jeton d’API (Proxmox) ou de l’application credential (OpenStack)."
+        ),
+    ] = None
+    definiLe: Annotated[AwareDatetime | None, Field(description="Date de dépôt du secret.")] = None
+    noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
+    stockage: str | None = None
+    stockageSauvegarde: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : stockage PBS ou de sauvegarde où écrit vzdump. Absent, une sauvegarde reste un instantané sur le même disque."
+        ),
+    ] = None
+    pont: str | None = None
+    pontPublic: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : pont relié à l’uplink qui porte les plages publiques. Absent, le socle ne distribue aucune IP publique."
+        ),
+    ] = None
+    pool: str | None = None
+    verifierTls: bool | None = None
+
+
+class ConnexionBackendSaisie(BaseModel):
+    url: str
+    jetonId: str
+    jetonSecret: Annotated[str, Field(description="Accepté en écriture, chiffré, jamais renvoyé.")]
+    noeud: str | None = None
+    stockage: str | None = None
+    stockageSauvegarde: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : stockage PBS ou de sauvegarde où écrit vzdump. Absent, une sauvegarde reste un instantané sur le même disque."
+        ),
+    ] = None
+    pont: str | None = None
+    pontPublic: Annotated[
+        str | None,
+        Field(
+            description="Proxmox : pont relié à l’uplink qui porte les plages publiques. Absent, le socle ne distribue aucune IP publique."
+        ),
+    ] = None
+    pool: str | None = None
+    verifierTls: bool | None = None
 
 
 class ConsoleVm(BaseModel):
@@ -1369,6 +1446,33 @@ class EnvironnementCreation(BaseModel):
     ] = None
 
 
+class Details(BaseModel):
+    """
+    Précisions exploitables par l’interface, selon le code.
+    """
+
+    capacite: Annotated[
+        Literal[
+            "k8s",
+            "lb",
+            "lb.algo_avance",
+            "ip_dediee",
+            "ip_a_chaud",
+            "publication_ports",
+            "volume_detache",
+            "taille_libre",
+            "vpn",
+            "vm.instantane",
+            "vm.redimensionner",
+            "vm.migrer",
+            "vm.console",
+            "vm.journaux",
+        ]
+        | None,
+        Field(description="Fonction absente du socle, sur un `422 non_porte`."),
+    ] = None
+
+
 class Erreur(BaseModel):
     """
     Forme unique de toutes les erreurs de l’API.
@@ -1393,6 +1497,9 @@ class Erreur(BaseModel):
         ),
     ]
     documentationUrl: str | None = None
+    details: Annotated[
+        Details | None, Field(description="Précisions exploitables par l’interface, selon le code.")
+    ] = None
 
 
 class Ligne(BaseModel):
@@ -1754,11 +1861,10 @@ class Acces(BaseModel):
     ssh: bool
     portSsh: int
     portSftp: Annotated[
-        int | None,
-        Field(description="Port public SFTP (entrée edge dev01, DNAT vers le conteneur)."),
+        int | None, Field(description="Port public SFTP (edge dev01 → conteneur).")
     ] = None
     hoteTransfert: Annotated[
-        str | None, Field(description="Hôte à indiquer au client SFTP (souvent l'IP edge du lab).")
+        str | None, Field(description="Hôte SFTP côté client (souvent l’IP edge du lab).")
     ] = None
 
 
@@ -1857,6 +1963,32 @@ class Incident(BaseModel):
     services: list[str]
     sites: list[Literal["ABJ", "GBM"]]
     mises_a_jour: list[MisesAJourItem]
+
+
+class InitiationPaystack(BaseModel):
+    """
+    De quoi ouvrir la fenêtre de paiement Paystack côté client.
+    """
+
+    reference: Annotated[
+        str, Field(description="Référence propre à Synelia, à repasser à la vérification.")
+    ]
+    clePublique: Annotated[
+        str, Field(description="Clé publique Paystack ; vide quand Paystack n’est pas configuré.")
+    ]
+    montant: int
+    montantMineur: Annotated[
+        int, Field(description="Montant × 100 : ce que l’API Paystack attend, même en XOF.")
+    ]
+    devise: Literal["XOF", "EUR", "USD"]
+    email: str
+    canaux: Annotated[list[str], Field(description="`card`, `mobile_money`.")]
+    simule: Annotated[
+        bool | None,
+        Field(
+            description="Amont simulé, sans clé : pas de fenêtre de paiement, la vérification suffit."
+        ),
+    ] = None
 
 
 class InstanceParc(BaseModel):
@@ -2531,19 +2663,6 @@ class OrganisationModification(BaseModel):
     tenantPlan: str | None = None
 
 
-class WebDriveDriveIdIdentifiantsAdminGetResponse(BaseModel):
-    """
-    Compte administrateur Nextcloud provisionné à l'activation du drive.
-    """
-
-    utilisateur: Annotated[str, Field(examples=["admin"])]
-    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l'activation.")]
-    url: Annotated[
-        AnyUrl,
-        Field(description="URL de connexion Nextcloud (écran de login, pas de SSO portail)."),
-    ]
-
-
 class OuvertureService(BaseModel):
     """
     Le portail ouvre la porte du produit ; il ne réimplémente pas son écran principal.
@@ -2612,6 +2731,14 @@ class Placement(BaseModel):
     espaceId: str
     backendId: str
     percent: Annotated[float, Field(ge=0.0, le=100.0)]
+
+
+class PlageIp(BaseModel):
+    id: str
+    backendId: str
+    cidr: str
+    total: int
+    attribuees: int
 
 
 class Groupe(BaseModel):
@@ -2862,9 +2989,9 @@ class Projet(BaseModel):
         ),
     ] = None
     cible: Annotated[
-        Literal["vm", "k8s"] | None,
+        Literal["vm", "k8s", "vm_partagee"] | None,
         Field(
-            description="Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut) ou `vm` (une VM Nova dédiée, ses services en conteneurs Docker Compose). Fixée à la création."
+            description="Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut), `vm` (une VM Docker dédiée, ses services en conteneurs Docker Compose) ou `vm_partagee` : conteneurs Docker Compose sur l’hôte Docker partagé de la plateforme (réseau Docker propre au projet) ; moins cher, noyau partagé. Fixée à la création."
         ),
     ] = "k8s"
     variables: Annotated[
@@ -2890,7 +3017,7 @@ class ProjetCreation(BaseModel):
         Field(description="Cluster Kubernetes à rattacher, existant ou en cours de provisioning."),
     ] = None
     cible: Annotated[
-        Literal["vm", "k8s"] | None,
+        Literal["vm", "k8s", "vm_partagee"] | None,
         Field(
             description="Par défaut `k8s`. Ignoré en modification (non modifiable après création)."
         ),
@@ -2999,11 +3126,10 @@ class ReglagesAcces(BaseModel):
     ssh: bool | None = None
     portSsh: int | None = None
     portSftp: Annotated[
-        int | None,
-        Field(description="Port public SFTP (entrée edge dev01, DNAT vers le conteneur)."),
+        int | None, Field(description="Port public SFTP (edge dev01 → conteneur).")
     ] = None
     hoteTransfert: Annotated[
-        str | None, Field(description="Hôte à indiquer au client SFTP (souvent l'IP edge du lab).")
+        str | None, Field(description="Hôte SFTP côté client (souvent l’IP edge du lab).")
     ] = None
 
 
@@ -3644,6 +3770,36 @@ class SiteWebCreation(BaseModel):
     ssl: bool | None = None
 
 
+class SocleDisponible(BaseModel):
+    id: str
+    code: str
+    type: Literal["openstack", "proxmox", "cloudstack", "vsphere", "hyperv"]
+    site: Literal["ABJ", "GBM"]
+    isolation: Literal["dure", "applicative"]
+    capacites: list[
+        Literal[
+            "k8s",
+            "lb",
+            "lb.algo_avance",
+            "ip_dediee",
+            "ip_a_chaud",
+            "publication_ports",
+            "volume_detache",
+            "taille_libre",
+            "vpn",
+            "vm.instantane",
+            "vm.redimensionner",
+            "vm.migrer",
+            "vm.console",
+            "vm.journaux",
+        ]
+    ]
+    ipPubliquesLibres: Annotated[
+        int, Field(description="Adresses encore libres dans le pool du socle ; 0 s’il n’en a pas.")
+    ]
+    parDefaut: bool | None = None
+
+
 class SourceConnaissance(BaseModel):
     type: Literal["s3", "drive", "web", "git"]
     libelle: str
@@ -4030,26 +4186,6 @@ class Vm(BaseModel):
     flavor: str | None = None
 
 
-class CleSshCompte(BaseModel):
-    """
-    Clé SSH publique du compte, injectée dans le cloud-init des nouvelles machines.
-    """
-
-    id: str
-    nom: str
-    publique: Annotated[str, Field(description="Clé publique OpenSSH, une ligne.")]
-    empreinte: Annotated[
-        str, Field(description="Empreinte SHA256, comme l’affiche `ssh-keygen -lf`.")
-    ]
-    type: str | None = None
-    ajouteeLe: AwareDatetime | None = None
-
-
-class MoiClesSshPostRequest(BaseModel):
-    nom: str
-    publique: str
-
-
 class VmCreation(BaseModel):
     espaceId: str
     nom: str
@@ -4166,7 +4302,10 @@ class Volume(BaseModel):
     ephemere: bool
     iops: int
     montage: str | None = None
-    statut: Literal["creation", "disponible", "erreur"] | None = None
+    statut: Annotated[
+        Literal["creation", "disponible", "erreur"] | None,
+        Field(description="Absent : disponible."),
+    ] = None
 
 
 class VolumeCreation(BaseModel):
@@ -4229,6 +4368,12 @@ class ZoneApplicative(BaseModel):
     ]
     certificat: Certificat3
     quotaDomaines: QuotaDomaines
+    ciblesDisponibles: Annotated[
+        list[Literal["vm", "k8s", "vm_partagee"]] | None,
+        Field(
+            description="Cibles de calcul qu’un nouveau projet peut choisir (`ProjetCreation.cible`) : elles dépendent du socle de la zone applicative de la plateforme, pas de l’Espace du client. Absent : inconnu, tout est proposé et le `422` tranche."
+        ),
+    ] = None
 
 
 class ZoneDns(BaseModel):
@@ -4255,6 +4400,42 @@ class AdminBackendsBackendIdPatchRequest(BaseModel):
     capacite: Quota | None = None
     hosts: int | None = None
     enSortie: EnSortie1 | None = None
+    capacitesDesactivees: (
+        list[
+            Literal[
+                "k8s",
+                "lb",
+                "lb.algo_avance",
+                "ip_dediee",
+                "ip_a_chaud",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux",
+            ]
+        ]
+        | None
+    ) = None
+    connexion: ConnexionBackendSaisie | None = None
+
+
+class AdminBackendsBackendIdPlagesIpGetResponse(RootModel[list[PlageIp]]):
+    root: list[PlageIp]
+
+
+class AdminBackendsBackendIdPlagesIpPostRequest(BaseModel):
+    cidr: str
+
+
+class AdminBackendsBackendIdTestPostResponse(BaseModel):
+    ok: bool
+    message: str | None = None
+    version: str | None = None
 
 
 class AdminCatalogueFamillesGetResponseItem(BaseModel):
@@ -4487,6 +4668,10 @@ class AdminOrganisationsOrgIdNotificationPostResponse(BaseModel):
     destinataires: int
 
 
+class AdminPlacementsGetResponse(RootModel[list[Placement]]):
+    root: list[Placement]
+
+
 class AdminPlacementsPutRequest(BaseModel):
     placements: list[Placement]
 
@@ -4517,6 +4702,10 @@ class AdminStatutIncidentsIncidentIdPostRequest(BaseModel):
     texte: str
     statut: Literal["en_cours", "surveille", "resolu"] | None = None
     notifierClients: bool | None = None
+
+
+class AdminStatutServicesGetResponse(RootModel[list[StatutService]]):
+    root: list[StatutService]
 
 
 class AdminStatutServicesPutRequest(BaseModel):
@@ -4713,6 +4902,10 @@ class CatalogueServicesPartagesGetResponse(RootModel[list[FicheCatalogue]]):
     root: list[FicheCatalogue]
 
 
+class CatalogueSoclesGetResponse(RootModel[list[SocleDisponible]]):
+    root: list[SocleDisponible]
+
+
 class ClesS3GetResponse(BaseModel):
     donnees: list[CleS3]
     pagination: Pagination
@@ -4858,6 +5051,16 @@ class FacturationMoyensPaiementGetResponse(RootModel[list[MoyenPaiement]]):
 class FacturationMoyensPaiementMoyenIdPatchRequest(BaseModel):
     defaut: bool | None = None
     libelle: str | None = None
+
+
+class FacturationPaystackPrepayerPostRequest(BaseModel):
+    montant: Annotated[int, Field(description="En XOF, supérieur à zéro.")]
+    libelle: str | None = None
+
+
+class FacturationPaystackVerifierReferenceGetResponse(BaseModel):
+    reference: str
+    statut: Literal["payee", "en_attente"]
 
 
 class FacturationPrepayeRechargementPostResponse(BaseModel):
@@ -5078,6 +5281,28 @@ class MoiPatchRequest(BaseModel):
     nom: str | None = None
     fonction: str | None = None
     telephone: str | None = None
+
+
+class MoiAppareilsPostRequest(BaseModel):
+    jeton: Annotated[str, Field(description="Jeton push Expo.")]
+    plateforme: Literal["ios", "android"]
+    nom: Annotated[str | None, Field(description="Nom lisible, « Pixel 9 de Awa ».")] = None
+
+
+class MoiAppareilsPostResponse(BaseModel):
+    id: str
+    plateforme: Literal["ios", "android"]
+    nom: str | None = None
+    enregistreLe: AwareDatetime
+
+
+class MoiClesSshGetResponse(RootModel[list[CleSshCompte]]):
+    root: list[CleSshCompte]
+
+
+class MoiClesSshPostRequest(BaseModel):
+    nom: str
+    publique: str
 
 
 class MoiMfaPostRequest(BaseModel):
@@ -5738,6 +5963,19 @@ class WebDriveDriveIdPatchRequest(BaseModel):
     corbeille: Corbeille1 | None = None
 
 
+class WebDriveDriveIdIdentifiantsAdminGetResponse(BaseModel):
+    """
+    Compte administrateur Nextcloud provisionné à l'activation du drive.
+    """
+
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l'activation.")]
+    url: Annotated[
+        AnyUrl,
+        Field(description="URL de connexion Nextcloud (écran de login, pas de SSO portail)."),
+    ]
+
+
 class WebEmailsGetResponse(BaseModel):
     donnees: list[Messagerie]
     pagination: Pagination
@@ -5990,6 +6228,64 @@ class Backend(BaseModel):
     enSortie: EnSortie | None = None
     souverain: bool
     saturation: Saturation | None = None
+    isolation: Literal["dure", "applicative"] | None = None
+    capacites: Annotated[
+        list[
+            Literal[
+                "k8s",
+                "lb",
+                "lb.algo_avance",
+                "ip_dediee",
+                "ip_a_chaud",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux",
+            ]
+        ]
+        | None,
+        Field(description="Ce que le pilote sait faire. Lecture seule."),
+    ] = None
+    capacitesDesactivees: Annotated[
+        list[
+            Literal[
+                "k8s",
+                "lb",
+                "lb.algo_avance",
+                "ip_dediee",
+                "ip_a_chaud",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux",
+            ]
+        ]
+        | None,
+        Field(description="Coupées par le super admin sur ce socle (un OpenStack sans Octavia)."),
+    ] = None
+    connexion: ConnexionBackend | None = None
+    affectation: AffectationBackend | None = None
+
+
+class BackendCreation(BaseModel):
+    code: str
+    type: Annotated[
+        Literal["openstack", "proxmox"],
+        Field(description="Seuls socles qu’un pilote sait conduire."),
+    ]
+    site: Literal["ABJ", "GBM"]
+    connexion: ConnexionBackendSaisie
+    affectation: AffectationBackend | None = None
 
 
 class BaseConnaissance(BaseModel):
@@ -6127,6 +6423,40 @@ class EspaceCloud(BaseModel):
     statut: Literal["active", "suspendue", "provisioning"]
     createdAt: AwareDatetime
     dnsInterne: str | None = None
+    backendId: Annotated[str | None, Field(description="Socle unique sur lequel vit l’espace.")] = (
+        None
+    )
+    backendType: Literal["openstack", "proxmox", "cloudstack", "vsphere", "hyperv"] | None = None
+    isolation: Annotated[
+        Literal["dure", "applicative"] | None,
+        Field(
+            description="`dure` : frontière du socle lui-même. `applicative` : cloisonnement par droits et réseau sur un socle partagé."
+        ),
+    ] = None
+    capacites: Annotated[
+        list[
+            Literal[
+                "k8s",
+                "lb",
+                "lb.algo_avance",
+                "ip_dediee",
+                "ip_a_chaud",
+                "publication_ports",
+                "volume_detache",
+                "taille_libre",
+                "vpn",
+                "vm.instantane",
+                "vm.redimensionner",
+                "vm.migrer",
+                "vm.console",
+                "vm.journaux",
+            ]
+        ]
+        | None,
+        Field(
+            description="Fonctions offertes à cet espace : celles du pilote, moins celles que le super admin a coupées sur le socle."
+        ),
+    ] = None
 
 
 class EspaceCloudCreation(BaseModel):
@@ -6136,8 +6466,11 @@ class EspaceCloudCreation(BaseModel):
     cidr: Annotated[str, Field(description="Plage privée de l’espace, en notation CIDR.")]
     quota: Quota
     dnsInterne: str | None = None
-    backendPrefere: Annotated[
-        str | None, Field(description="Laisser vide pour laisser le placement décider.")
+    backendId: Annotated[
+        str | None,
+        Field(
+            description="Un des socles de `GET /catalogue/socles`. Absent : le socle par défaut de l’organisation."
+        ),
     ] = None
 
 

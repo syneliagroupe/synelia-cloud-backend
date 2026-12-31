@@ -45,11 +45,7 @@ def _req(
 def _connexion() -> tuple[str, str]:
     org = os.environ["DEMO_WEB_ORG_ID"]
     admin = os.environ.get("PROBE_EMAIL", "admin@synelia.cloud")
-    mdp = (
-        os.environ.get("PROBE_MDP")
-        or os.environ.get("SYNELIA_SEED_ADMIN_MOT_DE_PASSE")
-        or ""
-    )
+    mdp = os.environ.get("PROBE_MDP") or os.environ.get("SYNELIA_SEED_ADMIN_MOT_DE_PASSE") or ""
     if not mdp:
         sys.exit("PROBE_MDP ou SYNELIA_SEED_ADMIN_MOT_DE_PASSE requis")
     _, corps = _req("POST", "/auth/connexion", body={"email": admin, "motDePasse": mdp})
@@ -95,7 +91,7 @@ def main() -> int:
         org_id=org,
         body={"sftp": True, "ftp": False, "ftps": False},
     )
-    _, compte = _req(
+    _req(
         "POST",
         f"/web/hebergements/{hid}/comptes-fichiers",
         token=token,
@@ -109,7 +105,15 @@ def main() -> int:
 
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(host, port=port, username=user, password=mdp, timeout=30, allow_agent=False, look_for_keys=False)
+    client.connect(
+        host,
+        port=port,
+        username=user,
+        password=mdp,
+        timeout=30,
+        allow_agent=False,
+        look_for_keys=False,
+    )
     sftp = client.open_sftp()
     names = sftp.listdir(".")
     sftp.close()
