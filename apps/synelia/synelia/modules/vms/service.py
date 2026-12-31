@@ -635,11 +635,16 @@ class ExecuteurVmCompose(Executeur):
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         p = await pilote_vm(ctx, (travail.entree or {}).get("espaceId"))
+        restants, derniere = [], None
         for srv in travail.contexte.get("serveurs") or []:
             try:
                 await p.supprimer(srv["serveur_id"])
-            except Exception:  # noqa: BLE001, S110 — best effort, une machine du lot ne bloque pas les autres
-                pass
+            except Exception as exc:  # noqa: BLE001 — une machine du lot ne bloque pas les autres
+                restants.append(srv)
+                derniere = exc
+        travail.contexte = {**travail.contexte, "serveurs": restants}
+        if derniere is not None:
+            raise derniere
 
 
 @executeur("vm.power.start")
