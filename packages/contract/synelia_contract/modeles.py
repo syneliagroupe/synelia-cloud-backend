@@ -288,6 +288,16 @@ class BaseManagee(BaseModel):
     statut: Literal["running", "degraded", "maintenance"]
     pitr: bool
     host: str
+    adressesReplicas: Annotated[
+        list[str] | None,
+        Field(description="Adresses privées des réplicas de lecture, dans leur ordre de création."),
+    ] = None
+    restaurableDepuis: Annotated[
+        AwareDatetime | None,
+        Field(
+            description="Début de la fenêtre de restauration ; absent tant qu’aucune sauvegarde n’est prise."
+        ),
+    ] = None
 
 
 class BaseManageeCreation(BaseModel):
@@ -1764,6 +1774,12 @@ class FicheCatalogue(BaseModel):
     captures: list[str] | None = None
     parametresSpecifiques: list[ParametresSpecifique] | None = None
     granulariteRestauration: list[str] | None = None
+    commandeOuverte: Annotated[
+        bool | None,
+        Field(
+            description="Faux : la fiche se consulte, mais `souscrireService` refuse la commande (`422`, `non_porte`). Absent : inconnu."
+        ),
+    ] = None
 
 
 class Palier1(BaseModel):
@@ -2081,6 +2097,12 @@ class Invitation(BaseModel):
     invitePar: str | None = None
     expire: AwareDatetime
     statut: Literal["en_attente", "acceptee", "expiree", "revoquee"]
+    courrielEnvoye: Annotated[
+        bool | None,
+        Field(
+            description="Rendu à la création et à la relance : faux quand le message n’a pas pu partir."
+        ),
+    ] = None
 
 
 class InvitationCreation(BaseModel):
@@ -3717,6 +3739,16 @@ class File1(BaseModel):
     concurrence: int | None = None
 
 
+class EnrolementMfa(BaseModel):
+    """
+    Présent quand l’organisation impose un second facteur que le compte n’a pas : le premier code valide envoyé à `/auth/mfa` l’active.
+    """
+
+    secret: str
+    urlOtpauth: str
+    codesSecours: list[str]
+
+
 class SessionActive(BaseModel):
     id: str
     userId: str
@@ -3878,7 +3910,12 @@ class SouscriptionService(BaseModel):
     site: Literal["ABJ", "GBM"]
     palier: str
     version: str | None = None
-    domaine: str | None = None
+    domaine: Annotated[
+        str | None,
+        Field(
+            description="Domaine du client. Obligatoire pour WordPress, PrestaShop, l’analyse web et Drive, qui s’installent sur l’hébergement web de ce domaine ; `409` (`hebergement_requis`) s’il n’en a pas."
+        ),
+    ] = None
     sieges: int | None = None
     sso: bool | None = None
     backupPlanId: str | None = None
@@ -6286,6 +6323,12 @@ class WebSslOffresGetResponse(RootModel[list[WebSslOffresGetResponseItem]]):
     root: list[WebSslOffresGetResponseItem]
 
 
+class ServicesServiceManageIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
+
+
 class BacASable(BaseModel):
     """
     Environnement d’entraînement jetable, sans facturation, pour suivre un parcours sans risque.
@@ -6698,6 +6741,12 @@ class Session(BaseModel):
     ] = None
     defiMfa: Annotated[
         str | None, Field(description="Identifiant du défi à renvoyer à `/auth/mfa`.")
+    ] = None
+    enrolementMfa: Annotated[
+        EnrolementMfa | None,
+        Field(
+            description="Présent quand l’organisation impose un second facteur que le compte n’a pas : le premier code valide envoyé à `/auth/mfa` l’active."
+        ),
     ] = None
 
 
