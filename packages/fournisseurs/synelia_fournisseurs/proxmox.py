@@ -731,6 +731,49 @@ class SocleProxmox(_Pve):
             dit.append("Stockage de sauvegarde local : les copies partent avec leur nœud.")
         return " ".join(dit)
 
+    def noeuds_sans_modele(self, image_id: str) -> list[str]:
+        """Les nœuds allumés qui n'ont pas leur copie de ce gabarit : créer une VM y passe par le
+        nœud qui l'a, et devient impossible quand celui-ci est éteint."""
+        ont = {
+            x["node"]
+            for x in self._vms()
+            if x.get("template")
+            and (str(x["vmid"]) == image_id or f"{_COPIE_DE}{image_id}" in _etiquettes(x))
+        }
+        return sorted(n["node"] for n in self._noeuds() if n["node"] not in ont)
+
+    def attendre_copies(self, vm_id: str, delai_s: float = 1200) -> str:
+        """Attend que le disque de cette VM soit sur tous les autres nœuds : avant, elle ne
+        survivrait pas à la perte du sien."""
+        if not self.grappe:
+            raise erreurs.non_porte("Un seul serveur : rien où copier les disques.")
+        if self._stockage.get("shared"):
+            return f"Stockage {self.cfg.stockage} partagé : chaque serveur voit déjà les disques."
+        if self._stockage.get("plugintype") != "zfspool":
+            raise erreurs.non_porte(
+                f"Stockage {self.cfg.stockage} local et sans copie : si un serveur tombe, ses "
+                "machines ne repartent pas ailleurs."
+            )
+        vmid = vm_id.partition("/")[2]
+        fin = time.monotonic() + delai_s
+        while True:
+            ici = self._position(vmid)
+            jobs = [
+                j
+                for j in self._api("GET", f"/nodes/{ici}/replication") or []
+                if str(j.get("guest")) == vmid
+            ]
+            if jobs and all(int(j.get("last_sync") or 0) for j in jobs):
+                return f"Disque copié sur {', '.join(sorted(j['target'] for j in jobs))}."
+            if time.monotonic() > fin:
+                dit = next((str(j["error"]).strip() for j in jobs if j.get("error")), "")
+                raise erreurs.amont_indisponible(
+                    "proxmox",
+                    "Le disque n'a pas été copié sur les autres serveurs."
+                    + (f" Proxmox dit : {dit.splitlines()[-1][:200]}" if dit else ""),
+                )
+            time.sleep(10)
+
     def incidents(self) -> dict[str, str]:
         """Ce qui ferait perdre des données ou des machines sans que rien ne le montre : un nœud
         éteint, une copie ZFS qui échoue ou prend du retard. Par sujet, une phrase stable : elle ne
@@ -1325,6 +1368,34 @@ class EspaceProxmox(_Pve):
             zone = secrets.get("proxmox_zone")
             propre = zone if zone != self.cfg.zone_sdn else None
             self._defaire(pool, vnet, ["pool", "groupe", "vnet"], propre, strict=True)
+
+    def vider(self, code: str) -> None:
+        """Les clones encore en cours ne sont dans aucun pool : `supprimer_marquees` passe avant."""
+        if not code.startswith("essai-"):  # un code vide désignerait les sauvegardes de tous
+            raise ValueError(f"« {code} » n'est pas un essai")
+        pool = f"espace-{_nom_dns(code)}"[:40]
+        vms = VmProxmox(self.cfg, self._http)
+        for x in self._ressources("vm"):
+            if x.get("pool") == pool:
+                vms.supprimer(f"{x['node']}/{x['vmid']}")
+        if archives := self.cfg.stockage_sauvegarde:
+            # Par la note, jamais par le numéro de VM : il a pu être celui d'une autre.
+            for n in self._noeuds():
+                contenu = f"/nodes/{n['node']}/storage/{archives}/content"
+                for a in self._api("GET", contenu, content="backup") or []:
+                    if str(a.get("notes") or "").startswith(code):
+                        self._tolerer_404(
+                            lambda u=f"{contenu}/{quote(a['volid'], safe='')}": self._tache(
+                                "DELETE", u
+                            )
+                        )
+        reseau = ReseauProxmox(self.cfg, self._http)
+        for g in self._api("GET", "/cluster/firewall/groups") or []:
+            if str(g.get("comment") or "").startswith(f"{pool} "):
+                reseau.supprimer_groupe(g["group"])
+        vnet = _nom_vnet(code)
+        zone = "z" + vnet[1:] if self.grappe else None
+        self._defaire(pool, vnet, ["pool", "groupe", "vnet"], zone, strict=True)
 
     def _defaire(
         self, pool: str, vnet: str, fait: list[str], zone: str | None = None, strict: bool = False

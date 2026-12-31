@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Joue `portail.py` : API réelle, socle Proxmox réel ; OpenStack reste simulé.
 # `./portail.sh api` lance l'API sur :4000 au lieu de l'essai (admin@synelia.cloud / Synelia!2026).
+# `./portail.sh socle` : l'essai de mise en service seul, étape par étape.
 # `./portail.sh k8s [ha|modules]` : un cluster Kubernetes, de la création à la suppression.
 # `./portail.sh bases postgresql 16 17` : bases managées, de la création à la montée de version.
 # `./portail.sh reprise` : sauvegarde planifiée, exercice de reprise, restauration, expiration.
@@ -18,5 +19,6 @@ export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
 [ "${1:-}" = k8s ] && SYNELIA_TRAVAUX_EN_LIGNE=0 exec uv run python -u tools/lab/proxmox/k8s.py "${@:2}"
 [ "${1:-}" = bases ] && exec uv run python -u tools/lab/proxmox/bases.py "${@:2}"
 [ "${1:-}" = reprise ] && exec uv run python -u tools/lab/proxmox/reprise.py
+[ "${1:-}" = socle ] && exec uv run python -u tools/lab/proxmox/socle.py
 [ "${1:-}" = reseau ] && exec uv run python -u tools/lab/proxmox/reseau.py
 exec uv run python -u tools/lab/proxmox/portail.py

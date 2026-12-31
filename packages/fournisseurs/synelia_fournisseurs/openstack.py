@@ -172,6 +172,11 @@ class EspaceOpenStack:
             self._id.supprimer_reseau(rid, rtid)
         self._id.supprimer_projet(pid)
 
+    def vider(self, code: str) -> None:
+        from synelia_openstack.vidage import vider
+
+        vider(code)
+
 
 class ReseauOpenStack:
     type = "openstack"

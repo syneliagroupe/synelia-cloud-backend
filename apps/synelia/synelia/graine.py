@@ -112,7 +112,12 @@ async def socle_proxmox(c: Any, socles: list[Any], code: str, site: str) -> Any:
         },
     )
     r.raise_for_status()
-    return r.json()
+    socle = r.json()
+    # Comme un administrateur : un socle neuf ne sert qu'une fois son essai passé.
+    r = await c.post(f"/admin/backends/{socle['id']}/essais")
+    r.raise_for_status()
+    await attendre_travail(c, r.json())
+    return socle
 
 
 async def semer(app: Any) -> None:

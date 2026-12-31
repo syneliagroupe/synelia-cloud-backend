@@ -225,12 +225,15 @@ async def demarrer_travail(
     etapes: list[dict[str, Any]] | None = None,
     contexte: dict[str, Any] | None = None,
     org_id: str | None = None,
+    plateforme: bool = False,
 ) -> dict[str, Any]:
-    """Ouvre le travail, l'exécute (en ligne ou en fond) et renvoie le `TravailProvisioning` du contrat."""
+    """Ouvre le travail, l'exécute (en ligne ou en fond) et renvoie le `TravailProvisioning` du
+    contrat. `plateforme` : il n'appartient à aucune organisation, pas même à celle où
+    l'administrateur est connecté, dont les membres le verraient."""
     defs = etapes or workflows.etapes(type_travail) or ETAPES_GENERIQUES
     travail = Travail(
         id=nouvel_id(),
-        org_id=org_id or ctx.org_id_ou_none,
+        org_id=None if plateforme else org_id or ctx.org_id_ou_none,
         type=type_travail,
         label=workflows.libelle(type_travail, cible),
         statut="queued",

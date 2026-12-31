@@ -761,6 +761,204 @@
         }
       }
     },
+    "/admin/backends/{backendId}/essais": {
+      "get": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "listerEssaisBackend",
+        "summary": "Lister les essais de mise en service d’un socle",
+        "description": "Du plus récent au plus ancien, vingt au plus, avec le résultat de chaque étape.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EssaiSocle"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "essayerBackend",
+        "summary": "Lancer l’essai de mise en service d’un socle",
+        "description": "Crée de vraies ressources sur le socle (réseau, machines, volume, sauvegarde…), les vérifie puis les supprime, même après un échec. Réussi, il ouvre un socle neuf aux clients ; en échec, il ne ferme pas un socle déjà ouvert. `409` si un essai est en cours.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepté — travail de provisioning créé.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TravailProvisioning"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/backends/{backendId}/ouverture": {
+      "post": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "ouvrirBackend",
+        "summary": "Ouvrir aux clients un socle dont l’essai a échoué",
+        "description": "`409` tant qu’aucun essai n’est allé à son terme, ou si le socle est déjà ouvert.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "backendId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du socle.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "motif": {
+                    "type": "string"
+                  },
+                  "confirmation": {
+                    "type": "string",
+                    "description": "Code exact du socle."
+                  }
+                },
+                "required": [
+                  "motif",
+                  "confirmation"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backend"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/admin/backends/{backendId}/plages-ip": {
       "get": {
         "tags": [
@@ -43899,6 +44097,9 @@
           },
           "affectation": {
             "$ref": "#/components/schemas/AffectationBackend"
+          },
+          "miseEnService": {
+            "$ref": "#/components/schemas/MiseEnService"
           }
         },
         "required": [
@@ -48522,6 +48723,94 @@
           }
         }
       },
+      "EssaiSocle": {
+        "type": "object",
+        "description": "Essai de mise en service : un échantillon de vraies ressources créées, vérifiées puis supprimées sur le socle.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant du travail `socle.essai`."
+          },
+          "backendId": {
+            "type": "string"
+          },
+          "statut": {
+            "type": "string",
+            "enum": [
+              "en_cours",
+              "reussi",
+              "echoue",
+              "interrompu"
+            ]
+          },
+          "lanceLe": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "termineLe": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dureeS": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "message": {
+            "type": "string",
+            "description": "Ce qui a échoué ou interrompu l’essai."
+          },
+          "resteANettoyer": {
+            "type": "boolean",
+            "description": "Des ressources d’essai n’ont pas pu être retirées ; la suppression est retentée."
+          },
+          "etapes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "cle": {
+                  "type": "string"
+                },
+                "nom": {
+                  "type": "string"
+                },
+                "statut": {
+                  "type": "string",
+                  "enum": [
+                    "a_venir",
+                    "en_cours",
+                    "reussi",
+                    "echoue",
+                    "absent",
+                    "non_execute"
+                  ],
+                  "description": "`absent` : ce socle n’a pas cette fonction, elle n’est pas vendue. `non_execute` : une étape dont elle dépend a échoué."
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "dureeS": {
+                  "type": "integer",
+                  "format": "int32"
+                }
+              },
+              "required": [
+                "cle",
+                "nom",
+                "statut"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "backendId",
+          "statut",
+          "lanceLe",
+          "resteANettoyer",
+          "etapes"
+        ]
+      },
       "EstimationCout": {
         "type": "object",
         "description": "Aperçu de coût exigé avant toute action facturable (`CostPreview`). Le corps de la demande est celui de la ressource à créer : on estime ce qu'on s'apprête à commander.",
@@ -51948,6 +52237,36 @@
           "versionInstallee",
           "versionDisponible",
           "securite"
+        ]
+      },
+      "MiseEnService": {
+        "type": "object",
+        "description": "Absente, le socle servait déjà avant l’essai de mise en service : il reste ouvert.",
+        "properties": {
+          "statut": {
+            "type": "string",
+            "enum": [
+              "a_tester",
+              "ouverte",
+              "forcee"
+            ],
+            "description": "`a_tester` : aucun client ne voit ce socle. `ouverte` : l’essai a réussi. `forcee` : ouvert malgré un essai en échec."
+          },
+          "le": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "par": {
+            "type": "string",
+            "description": "E-mail de qui a lancé l’essai ou forcé l’ouverture."
+          },
+          "motif": {
+            "type": "string",
+            "description": "Pourquoi le socle a été ouvert malgré l’échec."
+          }
+        },
+        "required": [
+          "statut"
         ]
       },
       "ModeleApplicatif": {

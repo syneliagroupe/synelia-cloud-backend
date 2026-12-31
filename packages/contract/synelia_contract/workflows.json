@@ -1033,5 +1033,83 @@
         "dureeS": 18
       }
     ]
+  },
+  {
+    "id": "socle.essai",
+    "portee": "fournisseur",
+    "libelle": "Essai de mise en service · {cible}",
+    "lancement": "De vraies ressources sont créées sur le socle, vérifiées, puis supprimées.",
+    "fin": "Essai terminé : le résultat de chaque étape est sur la fiche du socle.",
+    "href": "/admin/capacite",
+    "etapes": [
+      {
+        "nom": "Connexion et services installés",
+        "dureeS": 10
+      },
+      {
+        "nom": "Systèmes et tailles proposés",
+        "dureeS": 5
+      },
+      {
+        "nom": "Espace isolé : réseau et droits",
+        "dureeS": 30
+      },
+      {
+        "nom": "Machine virtuelle créée et démarrée",
+        "dureeS": 120
+      },
+      {
+        "nom": "Arrêt et démarrage",
+        "dureeS": 60
+      },
+      {
+        "nom": "Changement de taille",
+        "dureeS": 90
+      },
+      {
+        "nom": "Volume : créé, attaché, agrandi, retiré",
+        "dureeS": 60
+      },
+      {
+        "nom": "Instantané et retour en arrière",
+        "dureeS": 90
+      },
+      {
+        "nom": "Sauvegarde et restauration d’essai",
+        "dureeS": 180
+      },
+      {
+        "nom": "Adresse IP publique",
+        "dureeS": 60
+      },
+      {
+        "nom": "Pare-feu et trafic entre machines",
+        "dureeS": 180
+      },
+      {
+        "nom": "Répartiteur de charge",
+        "dureeS": 180
+      },
+      {
+        "nom": "Accès VPN",
+        "dureeS": 240
+      },
+      {
+        "nom": "Cluster Kubernetes",
+        "dureeS": 600
+      },
+      {
+        "nom": "Copies des disques entre serveurs",
+        "dureeS": 300
+      },
+      {
+        "nom": "Déplacement à chaud vers un autre serveur",
+        "dureeS": 120
+      },
+      {
+        "nom": "Suppression des ressources d’essai",
+        "dureeS": 120
+      }
+    ]
   }
 ]
