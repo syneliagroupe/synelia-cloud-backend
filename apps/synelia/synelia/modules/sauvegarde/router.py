@@ -12,6 +12,7 @@ from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.sauvegarde import service
 from synelia.modules.sauvegarde.service import depot, points, restaurations
+from synelia.modules.vms.service import depot as depot_vms
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/sauvegarde", tags=["Sauvegarde & PRA"])
@@ -25,16 +26,23 @@ async def lister_plans_sauvegarde(
     ressourceId: str | None = None,  # noqa: N803
     ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True)),
 ) -> Any:
-    return await depot.lister(
+    vm = await depot_vms.trouver(ctx, ressourceId) if ressourceId else None
+    resultat = await depot.lister(
         ctx,
         page,
         filtre=lambda p: (
             (not frequence or p.frequence == frequence)
             and (not dernierResultat or p.dernierResultat == dernierResultat)
-            and (not ressourceId or p.scope.valeur == ressourceId)
+            and (
+                not ressourceId
+                or p.scope.valeur == ressourceId
+                or (vm is not None and bool(service.vms_du_plan(p.scope, p.id, [vm])))
+            )
         ),
         tri_defaut="nom",
     )
+    resultat["donnees"] = await service.avec_couverture(ctx, resultat["donnees"])
+    return resultat
 
 
 @router.post(
@@ -47,7 +55,8 @@ async def creer_plan_sauvegarde(
     corps: m.PlanSauvegardeCreation, ctx: Contexte = Depends(exige("backup.plan.write"))
 ) -> Any:
     await depot.exiger_nom_libre(ctx, corps.nom)
-    plan = service.plan_vers_modele(corps, ctx, await service.valider_plan(ctx, corps))
+    await service.valider_plan(ctx, corps)
+    plan = service.plan_vers_modele(corps, ctx)
     await depot.creer(ctx, plan)
     await journaliser(
         ctx,
@@ -56,14 +65,14 @@ async def creer_plan_sauvegarde(
         cible_id=plan.id,
         cible=plan.nom,
     )
-    return plan
+    return (await service.avec_couverture(ctx, [plan]))[0]
 
 
 @router.get("/plans/{planId}", response_model=m.PlanSauvegarde, response_model_exclude_none=True)
 async def obtenir_plan_sauvegarde(
     planId: str, ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True))
 ) -> Any:  # noqa: N803
-    return await depot.obtenir(ctx, planId)
+    return (await service.avec_couverture(ctx, [await depot.obtenir(ctx, planId)]))[0]
 
 
 @router.patch("/plans/{planId}", response_model=m.PlanSauvegarde, response_model_exclude_none=True)
@@ -75,8 +84,8 @@ async def modifier_plan_sauvegarde(
     plan = await depot.obtenir(ctx, planId)
     if corps.nom != plan.nom:
         await depot.exiger_nom_libre(ctx, corps.nom)
+    await service.valider_plan(ctx, corps)
     modifs = corps.model_dump(mode="json", exclude_unset=True)
-    modifs["ressourcesProtegees"] = await service.valider_plan(ctx, corps)
     if corps.fenetre or corps.frequence != plan.frequence:
         modifs["prochaineExecution"] = iso(service.premiere_execution(corps, plan.id, maintenant()))
     updated = await depot.modifier(ctx, planId, modifs)
@@ -87,7 +96,7 @@ async def modifier_plan_sauvegarde(
         cible_id=planId,
         cible=plan.nom,
     )
-    return updated
+    return (await service.avec_couverture(ctx, [updated]))[0]
 
 
 @router.delete("/plans/{planId}", status_code=status.HTTP_204_NO_CONTENT)  # noqa: N803
@@ -98,6 +107,7 @@ async def supprimer_plan_sauvegarde(
 ) -> Response:  # noqa: N803
     plan = await depot.obtenir(ctx, planId)
     exiger_confirmation(plan.nom, confirmation)
+    await service.detacher_vms(ctx, planId)
     await depot.supprimer(ctx, planId, logique=True)
     await journaliser(
         ctx,

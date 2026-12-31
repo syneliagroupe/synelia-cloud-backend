@@ -69,7 +69,9 @@ Docker+Traefik, messagerie Zimbra, relais SMTP réel) et le PaaS (`projets` cibl
 sur une VM dédiée). La facturation produit de vraies factures et les notifie par email. Restent simulés par
 décision : `services_manages` (phase 7 non construite ; commande refusée hors démo simulée, sauf slugs de
 `SYNELIA_SERVICES_OUVERTS`), le registrar de domaines (pas de partenaire TLD), et
-le pipeline `/applications`+`/deploiements`. Sauvegardes/PRA échouent honnêtement (Karbor absent du lab).
+le pipeline `/applications`+`/deploiements`. Le worker lance les plans de
+sauvegarde et les sauvegardes web à leur échéance (toutes les 5 min) et supprime chaque nuit à 5 h les copies
+dont la rétention est passée ; la dernière copie d'une ressource reste tant que son plan existe.
 Détails et historique : [`docs/runbooks/lab-openstack.md`](docs/runbooks/lab-openstack.md).
 
 ## Écrire un module

@@ -7,7 +7,6 @@ import copy
 import json
 import re
 import zlib
-from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -116,23 +115,53 @@ def execution_suivante(plan: m.PlanSauvegarde, quand: datetime) -> datetime:
     return plan.prochaineExecution + (manquees + 1) * periode
 
 
-async def cibles(ctx: Contexte, scope: m.Scope1) -> list[m.Vm | m.Volume]:
+def vms_du_plan(scope: m.Scope1, plan_id: str | None, vms: list[m.Vm]) -> list[m.Vm]:
+    """Machines couvertes : celles que désigne la portée, et celles qu'on a rattachées au plan
+    une par une (`Vm.backupPlanId`)."""
+
+    def dans_la_portee(vm: m.Vm) -> bool:
+        match scope.type:
+            case "ressource":
+                return vm.id == scope.valeur
+            case "espace":
+                return vm.espaceId == scope.valeur
+            case "tag":
+                return scope.valeur in (vm.tags or [])
+        return False
+
+    return [
+        v
+        for v in vms
+        if v.statut not in ("creating", "error")
+        and ((plan_id and v.backupPlanId == plan_id) or dans_la_portee(v))
+    ]
+
+
+async def cibles(
+    ctx: Contexte, scope: m.Scope1, plan_id: str | None = None
+) -> list[m.Vm | m.Volume]:
     """Ce qu'un plan protège aujourd'hui. Vide pour une ressource disparue ou un Espace sans
     machine."""
-    if scope.type == "ressource":
-        vm = await depot_vms.trouver(ctx, scope.valeur)
-        cible = vm or await depot_volume.trouver(ctx, scope.valeur)
-        return [cible] if cible else []
-    vms = await depot_vms.tous(ctx, filtre=lambda v: v.statut not in ("creating", "error"))
-    if scope.type == "espace":
-        return [v for v in vms if v.espaceId == scope.valeur]
-    if scope.type == "tag":
-        return [v for v in vms if scope.valeur in (v.tags or [])]
-    return []
+    volume = await depot_volume.trouver(ctx, scope.valeur) if scope.type == "ressource" else None
+    return [*vms_du_plan(scope, plan_id, await depot_vms.tous(ctx)), *([volume] if volume else [])]
 
 
-async def valider_plan(ctx: Contexte, corps: m.PlanSauvegardeCreation) -> int:
-    """Refuse ce que la plateforme ne saurait pas exécuter ; rend le nombre de ressources."""
+async def avec_couverture(ctx: Contexte, plans: list[m.PlanSauvegarde]) -> list[m.PlanSauvegarde]:
+    """`ressourcesProtegees` compté sur le parc actuel : figé dans le plan, il ignorerait les
+    machines rattachées, créées ou supprimées depuis."""
+    return [
+        p.model_copy(update={"ressourcesProtegees": len(await cibles(ctx, p.scope, p.id))})
+        for p in plans
+    ]
+
+
+async def detacher_vms(ctx: Contexte, plan_id: str) -> None:
+    for vm in await depot_vms.tous(ctx, filtre=lambda v: v.backupPlanId == plan_id):
+        await depot_vms.remplacer(ctx, vm.id, vm.model_copy(update={"backupPlanId": None}))
+
+
+async def valider_plan(ctx: Contexte, corps: m.PlanSauvegardeCreation) -> None:
+    """Refuse ce que la plateforme ne saurait pas exécuter."""
     exiger_retention(corps.retentionJours)
     if corps.frequence == "continu":
         raise erreurs.validation(
@@ -145,8 +174,7 @@ async def valider_plan(ctx: Contexte, corps: m.PlanSauvegardeCreation) -> int:
             "Un plan protège des machines ou des volumes, pas un service managé.",
             champs={"scope.type": "non pris en charge"},
         )
-    n = len(await cibles(ctx, corps.scope))
-    if corps.scope.type == "ressource" and not n:
+    if corps.scope.type == "ressource" and not await cibles(ctx, corps.scope):
         raise erreurs.validation(
             f"Aucune machine ni aucun volume « {corps.scope.valeur} » dans cette organisation.",
             champs={"scope.valeur": "inconnue"},
@@ -159,12 +187,9 @@ async def valider_plan(ctx: Contexte, corps: m.PlanSauvegardeCreation) -> int:
                 f"Aucun Espace Cloud « {corps.scope.valeur} » dans cette organisation.",
                 champs={"scope.valeur": "inconnu"},
             )
-    return n
 
 
-def plan_vers_modele(
-    corps: m.PlanSauvegardeCreation, ctx: Contexte, ressources: int
-) -> m.PlanSauvegarde:
+def plan_vers_modele(corps: m.PlanSauvegardeCreation, ctx: Contexte) -> m.PlanSauvegarde:
     ident = nouvel_id()
     return m.PlanSauvegarde(
         id=ident,
@@ -181,7 +206,7 @@ def plan_vers_modele(
             mode=(corps.chiffrement.mode if corps.chiffrement else "synelia"),
             kmsRef=corps.chiffrement.kmsRef if corps.chiffrement else None,
         ),
-        ressourcesProtegees=ressources,
+        ressourcesProtegees=0,  # compté à la lecture, cf. `avec_couverture`
         dernierResultat="ok",  # le contrat n'a pas de « jamais exécuté »
     )
 
@@ -379,7 +404,7 @@ class ExecuteurSauvegarde(Executeur):
         plan = await depot.obtenir(ctx, travail.cible_id or "")
         copies = {c["cible_id"]: c for c in travail.contexte.get("copies") or []}
         if index == 0:
-            trouvees = await cibles(ctx, plan.scope)
+            trouvees = await cibles(ctx, plan.scope, plan.id)
             if not trouvees:
                 raise erreurs.conflit(
                     f"Impossible de sauvegarder « {plan.scope.valeur} » : aucune VM ni aucun "
@@ -398,7 +423,7 @@ class ExecuteurSauvegarde(Executeur):
                 await ctx.session.commit()
 
             echecs: list[str] = []
-            for cible in await cibles(ctx, plan.scope):
+            for cible in await cibles(ctx, plan.scope, plan.id):
                 if cible.id in copies:
                     continue  # reprise après un arrêt du worker
                 try:
@@ -450,7 +475,7 @@ class ExecuteurSauvegarde(Executeur):
                 await depot_vms.modifier(
                     ctx,
                     point.resourceId,
-                    {"derniereSauvegarde": iso(point.date), "backupPlanId": plan.id},
+                    {"derniereSauvegarde": iso(point.date)},
                 )
         partiel = bool(travail.contexte.get("echecs"))
         await depot.modifier(
@@ -458,7 +483,6 @@ class ExecuteurSauvegarde(Executeur):
             plan.id,
             {
                 "dernierResultat": "partiel" if partiel else "ok",
-                "ressourcesProtegees": len(await cibles(ctx, plan.scope)),
             },
         )
 
@@ -634,14 +658,23 @@ async def conformite(ctx: Contexte) -> list[dict[str, Any]]:
     pts = await points.tous(ctx)
     restaure = await restaurations.tous(ctx)
     lignes: list[dict[str, Any]] = []
-    for plan in plans:
-        pts_plan = [p for p in pts if p.planId == plan.id]
-        # Ce qui existe, pas ce que le plan déclare ; la ressource la moins copiée compte pour
-        # toutes, et l'original est la première des trois copies.
+    # Une ligne par ressource couverte : compter ensemble les points de trois machines ferait
+    # passer trois copies uniques pour trois copies de la même.
+    couples = [
+        (plan, *cible)
+        for plan in plans
+        for cible in [
+            (c.id, c.nom, "vm" if isinstance(c, m.Vm) else "volume")
+            for c in await cibles(ctx, plan.scope, plan.id)
+        ]
+        or [(plan.scope.valeur, plan.scope.valeur, plan.scope.type)]
+    ]
+    for plan, ressource_id, ressource_nom, type_ressource in couples:
+        pts_plan = [p for p in pts if p.planId == plan.id and p.resourceId == ressource_id]
+        # Ce qui existe, pas ce que le plan déclare ; l'original est la première des trois copies.
         supports = len({p.destination for p in pts_plan})
         hors_site = any(p.destination == "autre_site" for p in pts_plan)
-        par_ressource = Counter(p.resourceId for p in pts_plan)
-        copies = min((par_ressource[c.id] for c in await cibles(ctx, plan.scope)), default=0) + 1
+        copies = len(pts_plan) + 1
         regle = m.Regle321(copies=copies >= 3, supports=supports >= 2, horsSite=hors_site)
         if plan.dernierResultat == "echec":
             protection = "echec"
@@ -662,9 +695,9 @@ async def conformite(ctx: Contexte) -> list[dict[str, Any]]:
             )
         lignes.append(
             {
-                "ressourceId": plan.scope.valeur,
-                "ressourceNom": plan.scope.valeur,
-                "type": plan.scope.type,
+                "ressourceId": ressource_id,
+                "ressourceNom": ressource_nom,
+                "type": type_ressource,
                 "protection": protection,
                 "dernierSucces": dernier_succes,
                 "rpoConstateMin": int((maintenant() - dernier_succes).total_seconds() // 60)

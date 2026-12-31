@@ -117,7 +117,7 @@ async def test_plans_irrealisables_refuses(client_org):
         (_plan(vm_id, fenetre="25:00-04:00"), "fenetre"),
     ]:
         r = await client_org.post("/v1/sauvegarde/plans", json=corps)
-        assert r.status_code == 422 and champ in r.json()["erreur"]["champs"], r.text
+        assert r.status_code == 422 and champ in r.json()["champs"], r.text
 
 
 async def test_restauration(client_org):
@@ -172,3 +172,76 @@ async def test_supprimer_plan_avec_confirmation(client_org):
 
     r = await client_org.get("/v1/sauvegarde/plans")
     assert r.json()["pagination"]["total"] == 0
+
+
+async def test_plan_rattache_aux_machines(client_org, monkeypatch):
+    """`Vm.backupPlanId` protège vraiment : le plan compte la machine, son exécution produit un
+    point par machine, et un plan inconnu est refusé au lieu d'afficher une fausse protection."""
+    espace_id = await _espace(client_org)
+    vms = [await _creer_vm(client_org, espace_id, f"vm-plan-{i}") for i in (1, 2, 3)]
+    corps = _plan("personne", "tag", immutable=False)
+    plan_id = (await client_org.post("/v1/sauvegarde/plans", json=corps)).json()["id"]
+
+    r = await client_org.patch(f"/v1/vms/{vms[0]}", json={"backupPlanId": "inconnu"})
+    assert r.status_code == 422 and "backupPlanId" in r.text, r.text
+    assert "backupPlanId" not in (await client_org.get(f"/v1/vms/{vms[0]}")).json()
+
+    for vm in vms[:2]:
+        r = await client_org.patch(f"/v1/vms/{vm}", json={"backupPlanId": plan_id})
+        assert r.status_code == 200 and r.json()["backupPlanId"] == plan_id, r.text
+    plan = (await client_org.get(f"/v1/sauvegarde/plans/{plan_id}")).json()
+    assert plan["ressourcesProtegees"] == 2
+    r = await client_org.get("/v1/sauvegarde/plans", params={"ressourceId": vms[0]})
+    assert [p["id"] for p in r.json()["donnees"]] == [plan_id]
+    r = await client_org.get("/v1/sauvegarde/plans", params={"ressourceId": vms[2]})
+    assert r.json()["donnees"] == []
+
+    # Une machine en échec : l'autre est sauvegardée, et le plan ne se dit pas « ok ».
+    from synelia.modules.sauvegarde import service
+
+    vrai = service._copier
+
+    async def copier(ctx, plan, vm, noter):
+        if vm.id == vms[1]:
+            raise RuntimeError("hyperviseur injoignable")
+        return await vrai(ctx, plan, vm, noter)
+
+    monkeypatch.setattr(service, "_copier", copier)
+    travail = (await client_org.post(f"/v1/sauvegarde/plans/{plan_id}/execution")).json()
+    assert travail["statut"] == "done" and "vm-plan-2" in travail["taches"][1]["message"], travail
+    plan = (await client_org.get(f"/v1/sauvegarde/plans/{plan_id}")).json()
+    assert plan["dernierResultat"] == "partiel"
+    monkeypatch.undo()
+
+    travail = (await client_org.post(f"/v1/sauvegarde/plans/{plan_id}/execution")).json()
+    assert travail["statut"] == "done", travail
+    points = (await client_org.get("/v1/sauvegarde/points")).json()["donnees"]
+    assert sorted(p["resourceNom"] for p in points) == ["vm-plan-1", "vm-plan-1", "vm-plan-2"]
+    lignes = (await client_org.get("/v1/sauvegarde/conformite")).json()["donnees"]
+    assert sorted(ligne["ressourceId"] for ligne in lignes) == sorted(vms[:2])
+
+    # Détacher (chaîne vide), puis supprimer le plan : aucune machine ne garde un plan disparu.
+    r = await client_org.patch(f"/v1/vms/{vms[0]}", json={"backupPlanId": ""})
+    assert r.status_code == 200 and "backupPlanId" not in r.json(), r.text
+    r = await client_org.delete(
+        f"/v1/sauvegarde/plans/{plan_id}", params={"confirmation": corps["nom"]}
+    )
+    assert r.status_code == 204, r.text
+    assert "backupPlanId" not in (await client_org.get(f"/v1/vms/{vms[1]}")).json()
+
+
+async def test_creation_vm_refuse_un_plan_inconnu(client_org):
+    espace_id = await _espace(client_org)
+    image = (await client_org.get("/v1/catalogue/images")).json()[0]["id"]
+    gabarit = (await client_org.get("/v1/catalogue/gabarits")).json()[0]
+    r = await client_org.post(
+        "/v1/vms",
+        json={
+            "espaceId": espace_id,
+            "nom": "vm-x",
+            "imageId": image,
+            "gabarit": gabarit["id"],
+            "backupPlanId": "inconnu",
+        },
+    )
+    assert r.status_code == 422 and "backupPlanId" in r.text, r.text

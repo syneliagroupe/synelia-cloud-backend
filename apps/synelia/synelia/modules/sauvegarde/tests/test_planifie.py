@@ -92,8 +92,8 @@ async def test_plan_par_etiquette(c):
 
 async def test_machine_en_echec_ne_prive_pas_les_autres(c, monkeypatch):
     espace = await _espace(c)
-    await _creer_vm(c, espace, "vm-a")
-    b = await _creer_vm(c, espace, "vm-b")
+    for nom in ("vm-a", "vm-b"):
+        await _creer_vm(c, espace, nom)
     plan = await _creer_plan(c, _plan(espace, "espace"))
     origine, appels = VmSimulee.sauvegarder, []
 
@@ -116,14 +116,14 @@ async def test_machine_en_echec_ne_prive_pas_les_autres(c, monkeypatch):
     r = await c.post(f"{V}/sauvegarde/plans/{plan['id']}/execution")
     assert r.json()["statut"] == "rolled_back" and len(await _points(c)) == 1
     lu = (await c.get(f"{V}/sauvegarde/plans/{plan['id']}")).json()
-    assert lu["dernierResultat"] == "echec" and b
+    assert lu["dernierResultat"] == "echec"
 
 
 async def test_volumes_de_donnees_copies_avec_la_machine(c, monkeypatch):
     espace = await _espace(c)
     vm = await _creer_vm(c, espace, "vm-a")
     r = await c.post(
-        f"{V}/volumes", json={"espaceId": espace, "nom": "data", "tailleGo": 20, "type": "ssd"}
+        f"{V}/volumes", json={"espaceId": espace, "nom": "data", "tailleGo": 20, "classe": "ssd"}
     )
     assert r.status_code == 202, r.text
     vol = (await c.get(f"{V}/volumes")).json()["donnees"][0]["id"]

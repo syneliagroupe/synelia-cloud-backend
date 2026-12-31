@@ -77,6 +77,15 @@ def ip_publique(vm: m.Vm) -> str:
     return f"196.202.{hash(vm.nom) % 250}.{hash(vm.os) % 250 + 2}"
 
 
+async def exiger_plan(ctx: Contexte, plan_id: str | None) -> None:
+    """Un `backupPlanId` inconnu afficherait une machine protégée que rien ne sauvegarde.
+    Dépôt déclaré ici : `sauvegarde.service` importe déjà ce module."""
+    if plan_id and await Depot("plan_sauvegarde", m.PlanSauvegarde).trouver(ctx, plan_id) is None:
+        raise erreurs.validation(
+            "Plan de sauvegarde inconnu.", champs={"backupPlanId": "Identifiant inexistant."}
+        )
+
+
 async def serveur_id(ctx: Contexte, vm_id: str, travail: Travail | None = None) -> str:
     """Identifiant Nova du serveur : dans les secrets de la VM (posé à la création), sinon le contexte du travail."""
     if travail and travail.contexte.get("serveur_id"):
@@ -415,7 +424,7 @@ class ExecuteurVmCompose(Executeur):
                             "nics": mac.get("nics") or 1,
                             "ip_privee": srv.ip_privee
                             or (None if p.est_reel else ip_privee_mac(machine_nom, mac["imageId"])),
-                            "backupPlanId": mac.get("backupPlanId"),
+                            "backupPlanId": mac.get("backupPlanId") or None,
                         }
                     )
                     # À chaque machine, pas à la fin du lot : si la suivante échoue,
