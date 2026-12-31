@@ -127,12 +127,22 @@ async def test_une_alerte_par_palier(client, monkeypatch):
         assert dest["action"] == "ia.budget.update"
         envois.append(titre)
 
+    courriels: list[tuple[str, int]] = []
+
+    async def _courriels(membres, sujet, _paragraphes, **_bouton):
+        courriels.append((sujet, len(membres)))
+        return set()
+
     monkeypatch.setattr(budget.push, "notifier", _notifier)
+    monkeypatch.setattr(budget.admin_service, "envoyer_courriels", _courriels)
     agent = await _creer_agent(client)
     await _regler(client, plafondMensuel=20, seuilAlertePct=50, bloquerAuPlafond=False)
     for _ in range(5):
         await _invoquer(client, agent)
     assert envois == ["Budget IA bientôt atteint", "Budget IA épuisé"]
+    await asyncio.gather(*budget._envois)
+    assert [sujet for sujet, _ in courriels] == envois
+    assert all(n > 0 for _, n in courriels)  # au moins un administrateur prévenu
 
 
 @respx.mock
