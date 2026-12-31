@@ -561,4 +561,4 @@ async def test_creation_refuse_une_version_mal_ecrite(client_org):
         "palier": "s1",
     }
     r = await client_org.post("/v1/bases", json=corps)
-    assert r.status_code == 422 and "version" in r.json()["erreur"]["champs"], r.text
+    assert r.status_code == 422 and "version" in r.json()["champs"], r.text
