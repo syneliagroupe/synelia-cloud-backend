@@ -46,6 +46,10 @@ from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
+_ATTENTE_DEMARRAGE_S = 60  # au-delà, un invité muet n'a pas d'agent : on ne l'attend plus
+# Sauvegarder ou restaurer lit tout le disque (40 Go : 3 min au labo). Abandonner une restauration
+# en cours laisserait la VM éteinte.
+_ATTENTE_ARCHIVE_S = 4 * 3600
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
@@ -119,10 +123,10 @@ class _Pve:
                 raise erreurs.introuvable("Machine virtuelle", chemin)
             raise erreurs.amont_indisponible("proxmox", f"Proxmox {r.status_code} : {message}")
 
-    def _attendre(self, upid: str | None) -> None:
+    def _attendre(self, upid: str | None, delai_s: float = _ATTENTE_TACHE_S) -> None:
         if not upid:
             return
-        fin = time.monotonic() + _ATTENTE_TACHE_S
+        fin = time.monotonic() + delai_s
         while time.monotonic() < fin:
             t = self._api("GET", f"/nodes/{self.cfg.noeud}/tasks/{quote(upid, safe='')}/status")
             if t.get("status") == "stopped":
@@ -136,13 +140,15 @@ class _Pve:
             time.sleep(1)
         raise erreurs.amont_indisponible("proxmox", "Tâche Proxmox non terminée à temps.")
 
-    def _tache(self, methode: str, chemin: str, **params: Any) -> None:
+    def _tache(
+        self, methode: str, chemin: str, delai_s: float = _ATTENTE_TACHE_S, **params: Any
+    ) -> None:
         """Lance une tâche et attend sa fin. Un verrou de VM pris ailleurs se retente : la
         tâche qui n'a pas eu le verrou n'a rien fait."""
         fin = time.monotonic() + _ATTENTE_VERROU_S
         while True:
             try:
-                return self._attendre(self._api(methode, chemin, **params))
+                return self._attendre(self._api(methode, chemin, **params), delai_s)
             except erreurs.AppError as exc:
                 if _VERROU not in str(exc) or time.monotonic() > fin:
                     raise
@@ -200,6 +206,7 @@ class _Pve:
         ligne de commande. `file-write` borne un envoi à 60 Ko : au-delà, par morceaux."""
         dossiers = sorted({c.rsplit("/", 1)[0] for c in fichiers})
         self.executer(vm_id, "mkdir -p " + " ".join(shq(d) for d in dossiers))
+        finir = []
         for chemin, contenu in fichiers.items():
             brut = contenu.encode()
             morceaux = [brut[i : i + _MORCEAU] for i in range(0, len(brut), _MORCEAU)] or [b""]
@@ -213,7 +220,10 @@ class _Pve:
                 )
             if len(morceaux) > 1:
                 q = shq(chemin)
-                self.executer(vm_id, f"cat {q}.part* >{q} && rm -f {q}.part*")
+                finir.append(f"cat {q}.part* >{q} && rm -f {q}.part*")
+        # L'agent crée ses fichiers en 0666 : n'importe quel compte de la VM les modifierait.
+        finir.append("chmod go-w " + " ".join(shq(c) for c in fichiers))
+        self.executer(vm_id, " && ".join(finir))
 
     def lire_fichier(self, vm_id: str, chemin: str) -> str:
         r = self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}
@@ -229,6 +239,45 @@ class _Pve:
             "proxmox", "Aucun gabarit Linux (ubuntu, debian) sur ce socle pour les appliances."
         )
 
+    def _config_avant_redemarrage(self, vm_id: str, **params: Any) -> None:
+        """Un invité qui démarre ne rend pas une carte retirée à chaud : Proxmox répond en
+        erreur mais garde le changement en attente, et le redémarrage qui suit l'applique."""
+        try:
+            self._api("PUT", self._qemu(vm_id) + "/config", **params)
+        except erreurs.AppError as exc:
+            if "hotplug problem" not in str(exc):
+                raise
+
+    def _laisser_demarrer(self, vm_id: str) -> None:
+        """Un invité qui démarre perd la demande d'extinction (ACPI) : Proxmox l'attend trois
+        minutes puis échoue. On la fait une fois l'invité joignable."""
+        vms = VmProxmox(self.cfg, self._http)
+        fin = time.monotonic() + _ATTENTE_DEMARRAGE_S
+        while time.monotonic() < fin:
+            etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+            allumee_depuis = etat.get("uptime", _ATTENTE_DEMARRAGE_S)
+            if etat.get("status") != "running" or allumee_depuis >= _ATTENTE_DEMARRAGE_S:
+                return
+            if vms.ip_privee(vm_id):
+                return
+            time.sleep(2)
+
+    def _redemarrer(self, vm_id: str) -> None:
+        """La tâche de redémarrage finit à l'extinction ; l'hôte rallume ensuite, à part. Rendre
+        la main plus tôt laisse l'opération suivante trouver la VM éteinte et bloquer l'allumage."""
+        self._laisser_demarrer(vm_id)
+        self._tache("POST", self._qemu(vm_id) + "/status/reboot")
+        fin = time.monotonic() + _ATTENTE_TACHE_S
+        while True:
+            etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+            if etat.get("status") == "running":
+                return
+            if time.monotonic() > fin:
+                raise erreurs.amont_indisponible(
+                    "proxmox", "La machine virtuelle ne s'est pas rallumée après le redémarrage."
+                )
+            time.sleep(1)
+
     def _attendre_ip(self, vm_id: str, delai_s: float = 300) -> str:
         fin = time.monotonic() + delai_s
         while time.monotonic() < fin:
@@ -240,6 +289,7 @@ class _Pve:
 
 class VmProxmox(_Pve):
     capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.TAILLE_LIBRE})
+    instantane_memoire = True
 
     # ── catalogue ────────────────────────────────────────────────────────
     def gabarits(self) -> list[v.Gabarit]:
@@ -343,7 +393,11 @@ class VmProxmox(_Pve):
         return None
 
     def action(self, vm_id: str, action: v.Action) -> None:
-        cible = {"demarrage": "start", "arret": "shutdown", "redemarrage": "reboot"}[action]
+        if action == "redemarrage":
+            return self._redemarrer(vm_id)
+        if action == "arret":
+            self._laisser_demarrer(vm_id)
+        cible = {"demarrage": "start", "arret": "shutdown"}[action]
         params = {"forceStop": 1, "timeout": 120} if cible == "shutdown" else {}
         self._tache("POST", self._qemu(vm_id) + f"/status/{cible}", **params)
 
@@ -400,9 +454,44 @@ class VmProxmox(_Pve):
             size=f"{gabarit.disque_go}G",
         )
 
-    def instantane(self, vm_id: str, nom: str) -> str:
+    def cartes_reseau(self, vm_id: str, nombre: int) -> None:
+        """`net0` est la carte privée, `net1` celle de l'IP publique (`ReseauProxmox`) : les
+        cartes en plus vont de `net2` à `net<nombre>`, sur le pont de `net0`."""
+        conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
+        pont = re.search(r"bridge=([^,]+)", conf.get("net0") or "")
+        voulues = set(range(2, nombre + 1))
+        posees = {int(k[3:]) for k in conf if re.fullmatch(r"net\d+", k)} - {0, 1}
+        params: dict[str, str] = {}
+        for i in sorted(voulues - posees):
+            params[f"net{i}"] = f"virtio,bridge={pont[1] if pont else self.cfg.pont},firewall=1"
+            params[f"ipconfig{i}"] = "ip=dhcp"
+        if en_trop := sorted(posees - voulues):
+            params["delete"] = ",".join(
+                k for i in en_trop for k in (f"net{i}", f"ipconfig{i}") if k in conf
+            )
+        if params:
+            self._config_avant_redemarrage(vm_id, **params)
+        # Même sans changement : un essai précédent a pu poser la configuration puis rater le
+        # redémarrage, sans lequel cloud-init ne configure pas les cartes.
+        ReseauProxmox(self.cfg, self._http)._redemarrer_si_allumee(vm_id)
+
+    def details_instantane(self, vm_id: str, instantane_id: str) -> tuple[float, bool]:
+        """Un instantané Proxmox est en copie sur écriture : il naît vide et l'API ne mesure
+        pas sa croissance. Seul le volume d'état (mémoire vive) a une taille."""
+        chemin = self._qemu(vm_id) + f"/snapshot/{quote(instantane_id)}/config"
+        etat = (self._api("GET", chemin) or {}).get("vmstate")
+        if not etat:
+            return 0.0, False
+        noeud, _, vmid = vm_id.partition("/")
+        volumes = self._api(
+            "GET", f"/nodes/{noeud}/storage/{etat.partition(':')[0]}/content", vmid=vmid
+        )
+        octets = next((x.get("size") or 0 for x in volumes or [] if x.get("volid") == etat), 0)
+        return round(octets / 2**30, 2), True
+
+    def instantane(self, vm_id: str, nom: str, memoire: bool = False) -> str:
         ref = f"s{nouvel_id()[:8]}-{_nom_dns(nom)}"[:40].rstrip("-").replace(".", "-")
-        self._tache("POST", self._qemu(vm_id) + "/snapshot", snapname=ref)
+        self._tache("POST", self._qemu(vm_id) + "/snapshot", snapname=ref, vmstate=int(memoire))
         return ref
 
     # Une sauvegarde n'est pas un instantané : l'instantané vit sur le disque qu'il protège.
@@ -416,9 +505,11 @@ class VmProxmox(_Pve):
         self._tache(
             "POST",
             f"/nodes/{self.cfg.noeud}/vzdump",
+            _ATTENTE_ARCHIVE_S,
             vmid=vmid,
             storage=st,
             mode="snapshot",
+            compress="zstd",  # sans effet vers PBS ; ailleurs, l'archive brute pèse le disque écrit
             **{"notes-template": nom[:100]},
         )
         archives = self._archives(vmid)
@@ -438,6 +529,10 @@ class VmProxmox(_Pve):
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
         if ":" not in instantane_id:
             self._tache("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback")
+            # Sans mémoire figée, la VM revient éteinte. `rollback?start=1` ne sert pas : il
+            # lance l'allumage à part, sans qu'on puisse l'attendre.
+            if self.statut(vm_id) == v.StatutVm.arretee:
+                self._tache("POST", self._qemu(vm_id) + "/status/start")
             return
         noeud, _, vmid = vm_id.partition("/")
         if self.statut(vm_id) != v.StatutVm.arretee:
@@ -445,6 +540,7 @@ class VmProxmox(_Pve):
         self._tache(
             "POST",
             f"/nodes/{noeud}/qemu",
+            _ATTENTE_ARCHIVE_S,
             vmid=vmid,
             archive=instantane_id,
             force=1,
@@ -600,7 +696,7 @@ class ReseauProxmox(_Pve):
         if not vm_id:
             return
         try:
-            self._api("PUT", self._qemu(vm_id) + "/config", delete="net1,ipconfig1")
+            self._config_avant_redemarrage(vm_id, delete="net1,ipconfig1")
         except erreurs.AppError as exc:
             if exc.statut == 404:
                 return
@@ -610,7 +706,7 @@ class ReseauProxmox(_Pve):
     def _redemarrer_si_allumee(self, vm_id: str) -> None:
         etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
         if etat.get("status") == "running":
-            self._tache("POST", self._qemu(vm_id) + "/status/reboot")
+            self._redemarrer(vm_id)
 
     def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
         vnet = _nom_vnet(f"{espace.get('proxmox_pool')}/{nom}")
@@ -1353,10 +1449,15 @@ class HoteProxmox(_Pve):
         s = self._api("GET", self._qemu(hote_id) + "/status/current") or {}
         if s.get("status") != "running" or not s.get("maxmem"):
             return None
-        return {
-            "cpu": float(s.get("cpu") or 0) * 100,
-            "ram": float(s.get("mem") or 0) / float(s["maxmem"]) * 100,
-        }
+        ram = float(s.get("mem") or 0) / float(s["maxmem"]) * 100
+        try:
+            # `mem` compte le cache disque de Linux comme occupé : ~90 % en permanence sur un hôte
+            # Docker. Seul le noyau de la VM sait ce qui reste disponible.
+            lu = dict(re.findall(r"(\w+):\s+(\d+)", self.lire_fichier(hote_id, "/proc/meminfo")))
+            ram = (1 - int(lu["MemAvailable"]) / int(lu["MemTotal"])) * 100
+        except (erreurs.AppError, KeyError):
+            pass  # agent muet : la mesure de l'hyperviseur vaut mieux que rien
+        return {"cpu": float(s.get("cpu") or 0) * 100, "ram": ram}
 
     def supprimer(self, hote_id: str) -> None:
         VmProxmox(self.cfg, self._http).supprimer(hote_id)

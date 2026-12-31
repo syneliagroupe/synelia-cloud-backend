@@ -5,8 +5,9 @@ plateforme (`SYNELIA_VPS_ZONE_ESPACE_ID`). C'est donc le backend de **cette zone
 ils naissent. Le relais SMTP est un processus de la plateforme (`synelia relais-smtp`) : il sert
 tous les clients, quel que soit leur socle, et n'a rien à installer ici.
 
-État : joué contre des pilotes simulés (`tests/test_zone_web_proxmox.py`), pas encore contre un
-Proxmox réel.
+État : joué contre des pilotes simulés (`tests/test_zone_web_proxmox.py`) et contre un Proxmox VE 9
+réel, dans le labo (`tools/lab/proxmox/web.sh`, 31 décembre 2026). Reste à voir sur un vrai site :
+un certificat Let's Encrypt et un visiteur venu d'Internet, que le labo ne permet pas.
 
 ## Mettre la zone sur Proxmox
 
@@ -24,6 +25,10 @@ Proxmox réel.
 L'entrée doit joindre le portail (`SYNELIA_URL_PUBLIQUE`) : elle y relit ses routes et les
 certificats commandés, **clés privées comprises**. Cette adresse doit donc être en HTTPS. Les VM
 doivent joindre Internet (Docker et ses images).
+
+Le gabarit peut être une Debian 13 ou une Ubuntu. Compter 4 minutes pour le premier hébergement :
+l'entrée, le clone, Docker et cinq moteurs de bases. Au repos, un hébergement avec un WordPress
+occupe environ 1,2 Gio.
 
 ## Ce qui diffère d'OpenStack
 

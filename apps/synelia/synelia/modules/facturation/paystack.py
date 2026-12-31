@@ -1,4 +1,4 @@
-"""Paiement Paystack (sandbox) : carte et mobile money (Orange Money, MTN MoMo, Wave).
+"""Paiement Paystack : carte et mobile money (Orange Money, MTN MoMo, Wave).
 
 Deux chemins mènent au même paiement, et c'est volontaire : le webhook Paystack peut ne
 jamais atteindre dev01 (URL de labo, pas de domaine public stable garanti), donc le callback
@@ -20,24 +20,27 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from synelia_contract import modeles as m
 from synelia_db import rls
-from synelia_db.modeles import Ressource
+from synelia_db.modeles import Audit, Organisation, Ressource
 from synelia_db.session import fabrique
+from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
 from synelia_kernel.journal import journal
 
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps.contexte import Principal
-from synelia.modules.facturation.service import crediter
+from synelia.modules.facturation.cycle import _prevenir
 
 log = journal("paystack")
 
 _SEPARATEUR = "--"
 _PREFIXE = "SYN"
 _MARQUEUR_PREPAIEMENT = "PREPAIE"
+STATUTS_PAYABLES = ("emise", "impayee")
 _NAMESPACE_PREPAIEMENT = uuid.UUID("f0d1f7f4-3f6a-4b9a-9c9a-4a3f6a4b9a9c")
 
 
@@ -92,7 +95,7 @@ def _decoder_reference(reference: str) -> tuple[str, str] | None:
 @dataclass
 class _ContexteService:
     """Contexte minimal pour un traitement hors requête HTTP (webhook, tâche planifiée) :
-    seuls `session`, `reglages` et `principal.org_id` sont lus par `Depot`/`crediter`."""
+    seuls `session`, `reglages` et `principal.org_id` sont lus par `Depot`/`journaliser`."""
 
     session: Any
     reglages: Any
@@ -126,102 +129,114 @@ class _ContexteService:
         return None
 
 
-async def confirmer_paiement(
-    org_id: str, facture_id: str, *, montant_paye: int | None, moyen: str, reference: str
+async def _reference_deja_au_journal(session: Any, org_id: str, facture_id: str, ref: str) -> bool:
+    """Paiements d'avant l'identifiant déterministe : seule leur ligne d'audit porte la
+    référence. Sans ce contrôle, revérifier une vieille référence la ferait compter deux fois."""
+    q = select(Audit.details).where(
+        Audit.org_id == org_id,
+        Audit.action == "facture.paiement",
+        Audit.cible_id == facture_id,
+    )
+    return any((d or {}).get("reference") == ref for d in (await session.execute(q)).scalars())
+
+
+async def enregistrer_paiement(
+    org_id: str, facture_id: str | None, montant: int | None, *, moyen: str, reference: str
 ) -> bool:
-    """Idempotent. Renvoie True si la facture vient d'être marquée payée, False si elle
-    l'était déjà ou si son montant ne correspond pas (Paystack sandbox permet de fabriquer
-    des événements arbitraires — on ne crédite jamais sans vérifier le montant)."""
+    """Range un paiement déjà vérifié : solde la facture, ou recharge le prépayé sans facture.
+    `montant` à `None` : démo simulée, le montant de la facture fait foi. Renvoie True si le
+    paiement est enregistré, maintenant ou lors d'un appel précédent.
+
+    Idempotent : l'écriture porte un `id` déduit de la référence, donc une seconde confirmation
+    (webhook et callback client, appelés tous deux à dessein) heurte la clé primaire. UUID5 et
+    non la référence elle-même, trop longue pour `ressources.id` (36 caractères)."""
     jeton = rls.org_id_transaction.set(org_id)
     try:
         async with fabrique()() as session:
             ctx = _ContexteService(session=session, reglages=reglages(), org_id_force=org_id)
+            ecriture_id = str(uuid.uuid5(_NAMESPACE_PREPAIEMENT, reference))
+            if await session.get(Ressource, ecriture_id) is not None:
+                return True
             depot: Depot[m.Facture] = Depot("facture", m.Facture)
-            facture = await depot.obtenir(ctx, facture_id)
-            if facture.statut == "payee":
-                log.info("paystack.deja_payee", facture_id=facture_id, reference=reference)
-                return False
-            if montant_paye is not None and montant_paye != facture.total:
-                log.warning(
-                    "paystack.montant_incoherent",
-                    facture_id=facture_id,
-                    attendu=facture.total,
-                    recu=montant_paye,
+            facture = None
+            if facture_id is None:
+                if await session.get(Organisation, org_id) is None:
+                    return False
+            else:
+                # Verrou de ligne : deux références de la même facture ne la soldent pas deux fois.
+                await session.execute(
+                    select(Ressource.id).where(Ressource.id == facture_id).with_for_update()
                 )
-                return False
-            await crediter(
-                ctx, org_id, f"Paiement Paystack facture {facture.numero}", facture.total
+                facture = await depot.trouver(ctx, facture_id)
+                if facture is None:
+                    log.warning("paystack.facture_inconnue", reference=reference)
+                    return False
+                if await _reference_deja_au_journal(session, org_id, facture_id, reference):
+                    return True
+                if montant is not None and montant != facture.total:
+                    log.warning(
+                        "paystack.montant_incoherent",
+                        facture_id=facture_id,
+                        attendu=facture.total,
+                        recu=montant,
+                    )
+                    return False
+            solde = facture is not None and facture.statut in STATUTS_PAYABLES
+            montant = montant if montant is not None else (facture.total if facture else 0)
+            if solde:
+                assert facture is not None
+                libelle = f"Paiement Paystack facture {facture.numero}"
+                await depot.definir_statut(ctx, facture.id, "payee", moyen=moyen)
+            elif facture is not None:
+                # Facture réglée ou annulée entre-temps : l'argent est reçu, il va au prépayé.
+                libelle = f"Trop-perçu facture {facture.numero}"
+            else:
+                libelle = "Prépaiement Paystack"
+            session.add(
+                Ressource(
+                    id=ecriture_id,
+                    org_id=org_id,
+                    type="ecriture",
+                    nom=libelle,
+                    donnees={
+                        "id": ecriture_id,
+                        "orgId": org_id,
+                        "libelle": libelle,
+                        # Seul un `credit` compte dans le solde prépayé.
+                        "type": "paiement" if solde else "credit",
+                        "montant": montant,
+                    },
+                )
             )
-            await depot.definir_statut(ctx, facture_id, "payee", moyen=moyen)
-            await journaliser(
-                ctx,
-                action="facture.paiement",
-                cible_type="facture",
-                cible_id=facture_id,
-                details={"fournisseur": "paystack", "reference": reference, "moyen": moyen},
-            )
-            await session.commit()
-            log.info("paystack.paiement_confirme", facture_id=facture_id, reference=reference)
-            return True
-    finally:
-        rls.org_id_transaction.reset(jeton)
-
-
-async def confirmer_prepaiement(
-    org_id: str, montant_paye: int, *, moyen: str, reference: str
-) -> bool:
-    """Prépaiement libre (pas de facture) : le crédit est écrit avec un `id` déterministe
-    dérivé de la référence Paystack, donc une deuxième confirmation de la même référence
-    (webhook + callback client, tous deux appelés à dessein) heurte la contrainte d'unicité
-    plutôt que de créditer deux fois — pas de lecture-puis-écriture, donc pas de fenêtre de
-    course entre les deux chemins."""
-    jeton = rls.org_id_transaction.set(org_id)
-    try:
-        async with fabrique()() as session:
-            # `ressources.id` est un VARCHAR(36) (String(36) sur `Identifie`, cf.
-            # packages/db/synelia_db/base.py) : un id lisible dérivé de la référence
-            # (`f"px-{reference}"`) dépasse largement cette longueur et fait échouer
-            # l'insertion (`StringDataRightTruncationError`), constaté en direct après un
-            # vrai paiement Paystack — le webhook ET le callback client échouaient tous
-            # les deux avec un 500, sans jamais créditer. Un UUID5 déterministe (même
-            # référence → même id, toujours 36 caractères) donne l'idempotence sans
-            # dépendre de la longueur de la référence.
-            id_ecriture = str(uuid.uuid5(_NAMESPACE_PREPAIEMENT, reference))
-            r = Ressource(
-                id=id_ecriture,
-                org_id=org_id,
-                type="ecriture",
-                nom="Prépaiement Paystack",
-                donnees={
-                    "id": id_ecriture,
-                    "orgId": org_id,
-                    "libelle": "Prépaiement Paystack",
-                    "type": "credit",
-                    "montant": montant_paye,
-                },
-            )
-            session.add(r)
             try:
-                await session.commit()
+                await session.flush()
             except IntegrityError:
                 await session.rollback()
-                log.info("paystack.prepaiement_deja_confirme", reference=reference)
-                return False
-            ctx = _ContexteService(session=session, reglages=reglages(), org_id_force=org_id)
+                log.info("paystack.deja_enregistre", reference=reference)
+                return True
             await journaliser(
                 ctx,
-                action="prepaiement.paystack",
-                cible_type="ecriture",
-                cible_id=id_ecriture,
+                action="facture.paiement" if solde else "prepaiement.paystack",
+                cible_type="facture" if solde else "ecriture",
+                cible_id=facture_id if solde else ecriture_id,
                 details={
                     "fournisseur": "paystack",
                     "reference": reference,
                     "moyen": moyen,
-                    "montant": montant_paye,
+                    "montant": montant,
                 },
             )
             await session.commit()
-            log.info("paystack.prepaiement_confirme", reference=reference, montant=montant_paye)
+            log.info("paystack.paiement_enregistre", facture_id=facture_id, reference=reference)
+            if solde and facture is not None:
+                await _prevenir(
+                    ctx,
+                    org_id,
+                    facture.model_dump(mode="json"),
+                    f"Paiement reçu : facture {facture.numero}",
+                    f"Nous avons bien reçu le paiement de la facture {facture.numero}, d'un "
+                    f"montant de {facture.total} {facture.devise}.",
+                )
             return True
     finally:
         rls.org_id_transaction.reset(jeton)
@@ -235,6 +250,7 @@ _MOYEN_PAR_CANAL = {
 
 
 async def traiter_evenement_charge_reussie(donnees: dict[str, Any]) -> bool:
+    """Enregistre une transaction lue chez Paystack. True si elle est comptée."""
     reference = donnees.get("reference", "")
     decode = _decoder_reference(reference)
     if decode is None:
@@ -243,25 +259,37 @@ async def traiter_evenement_charge_reussie(donnees: dict[str, Any]) -> bool:
     org_id, cible = decode
     if donnees.get("status") != "success":
         return False
-    canal = donnees.get("channel", "card")
-    moyen = _MOYEN_PAR_CANAL.get(canal, "carte")
-    montant_paye: int | None = int(donnees.get("amount") or 0) // 100
+    moyen = _MOYEN_PAR_CANAL.get(donnees.get("channel", "card"), "carte")
+    simulee = bool(donnees.get("simule")) and simule()
+    # Le navigateur choisit la devise du popup : 5 000 d'une autre monnaie ne sont pas 5 000 FCFA.
+    if not simulee and donnees.get("currency") != "XOF":
+        log.warning("paystack.devise_refusee", reference=reference, devise=donnees.get("currency"))
+        return False
+    montant = int(donnees.get("amount") or 0) // 100
     if cible.startswith(f"{_MARQUEUR_PREPAIEMENT}."):
-        montant_attendu = int(cible.split(".", 1)[1])
-        if montant_paye != montant_attendu:
-            log.warning(
-                "paystack.montant_incoherent_prepaiement",
-                attendu=montant_attendu,
-                recu=montant_paye,
-            )
+        attendu = cible.split(".", 1)[1]
+        if montant <= 0 or str(montant) != attendu:
+            log.warning("paystack.montant_incoherent_prepaiement", attendu=attendu, recu=montant)
             return False
-        return await confirmer_prepaiement(org_id, montant_paye, moyen=moyen, reference=reference)
-    # Démo simulée : le montant de la facture fait foi (aucun paiement n'a eu lieu).
-    if donnees.get("simule") and simule():
-        montant_paye = None
-    return await confirmer_paiement(
-        org_id, cible, montant_paye=montant_paye, moyen=moyen, reference=reference
+        return await enregistrer_paiement(org_id, None, montant, moyen=moyen, reference=reference)
+    return await enregistrer_paiement(
+        org_id, cible, None if simulee else montant, moyen=moyen, reference=reference
     )
+
+
+async def regler_en_simulation(reference: str) -> None:
+    """Routes de paiement direct (`/paiement`, `/prepaye/rechargement`) : elles n'encaissent
+    rien, donc ne soldent rien hors de la démo simulée. Le vrai chemin passe par la fenêtre
+    Paystack, dont la transaction est revérifiée."""
+    if not simule():
+        raise erreurs.validation(
+            "Aucun moyen de paiement enregistré ne peut être débité directement : ouvrez le "
+            "paiement en ligne.",
+            code="paiement_en_ligne_requis",
+        )
+    donnees = await verifier_aupres_de_paystack(reference)
+    if donnees is None or not await traiter_evenement_charge_reussie(donnees):
+        raise erreurs.conflit("Le paiement n'a pas pu être enregistré.", code="paiement_refuse")
 
 
 async def verifier_aupres_de_paystack(reference: str) -> dict[str, Any] | None:
@@ -275,7 +303,12 @@ async def verifier_aupres_de_paystack(reference: str) -> dict[str, Any] | None:
         if not decode[1].startswith(f"{_MARQUEUR_PREPAIEMENT}."):  # une facture
             return {"reference": reference, "status": "success", "simule": True}
         montant = int(decode[1].split(".", 1)[1])
-        return {"reference": reference, "status": "success", "amount": montant * 100}
+        return {
+            "reference": reference,
+            "status": "success",
+            "amount": montant * 100,
+            "simule": True,
+        }
     if not secret:
         return None
     async with httpx.AsyncClient(timeout=10) as client:

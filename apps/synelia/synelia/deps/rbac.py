@@ -23,6 +23,7 @@ async def _refuser(ctx: Contexte, action: str, message: str) -> None:
         resultat="refus",
         details={"role": ctx.role, "message": message},
     )
+    await ctx.session.commit()  # l'exception annulerait la trace du refus
     raise erreurs.interdit(message, roles_requis=rbac.roles_requis(action))
 
 

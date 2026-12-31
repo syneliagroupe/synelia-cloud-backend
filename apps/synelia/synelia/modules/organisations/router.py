@@ -292,15 +292,8 @@ async def obtenir_synthese_organisation(
 async def lister_utilisateurs(
     page: Page, statut: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:
-    q = (
-        select(Utilisateur)
-        # Pas de `DISTINCT` : Postgres ne compare pas les colonnes `json`.
-        .where(
-            Utilisateur.id.in_(
-                select(Membership.utilisateur_id).where(Membership.org_id == ctx.org_id)
-            )
-        )
-    )
+    membres = select(Membership.utilisateur_id).where(Membership.org_id == ctx.org_id)
+    q = select(Utilisateur).where(Utilisateur.id.in_(membres))
     if statut:
         q = q.where(Utilisateur.statut == statut)
     utilisateurs = [
