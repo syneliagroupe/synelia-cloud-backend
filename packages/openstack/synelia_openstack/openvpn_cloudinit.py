@@ -1,6 +1,12 @@
 """Cloud-init pour la passerelle OpenVPN d'un Espace Cloud (accès nomade)."""
 
 import shlex
+from ipaddress import ip_network
+
+
+def _route(cidr: str) -> str:
+    """« réseau masque » : OpenVPN refuse la notation `/24` et le client ignorerait la route."""
+    return ip_network(cidr, strict=False).with_netmask.replace("/", " ")
 
 
 def _scripts(cidr_espace: str) -> tuple[str, str]:
@@ -28,7 +34,7 @@ key /etc/openvpn/easy-rsa/pki/private/server.key
 dh /etc/openvpn/easy-rsa/pki/dh.pem
 tls-auth /etc/openvpn/ta.key 0
 server 10.8.0.0 255.255.255.0
-push "route {cidr_espace}"
+push "route {_route(cidr_espace)}"
 keepalive 10 120
 cipher AES-256-GCM
 user nobody
@@ -84,13 +90,16 @@ CFG
     return script_setup, script_issue
 
 
-def script_revocation(noms: list[str]) -> str:
+def script_revocation(noms: list[str], cidr_espace: str) -> str:
     """Révoque ces profils et fait respecter la liste par le serveur, installé par ce portail
     à n'importe quelle date. Rejouable : un profil déjà révoqué est ignoré. Le redémarrage
     coupe les sessions ouvertes ; les profils encore valides se reconnectent d'eux-mêmes.
 
     La liste est copiée hors de `easy-rsa` (0700) : le serveur la relit en `nobody`. Elle
-    expire comme un certificat, et périmée elle refuserait tout le monde : dix ans."""
+    expire comme un certificat, et périmée elle refuserait tout le monde : dix ans.
+
+    La route poussée est réécrite au passage : les premières passerelles l'annonçaient en
+    notation `/24`, qu'aucun client n'accepte."""
     return f"""set -eu
 cd /etc/openvpn/easy-rsa
 export EASYRSA_BATCH=1 EASYRSA_CRL_DAYS=3650
@@ -101,6 +110,7 @@ done
 install -m 0644 pki/crl.pem /etc/openvpn/crl.pem
 CONF=/etc/openvpn/server/server.conf
 grep -q '^crl-verify ' "$CONF" || echo 'crl-verify /etc/openvpn/crl.pem' >>"$CONF"
+sed -i 's|^push "route .*|push "route {_route(cidr_espace)}"|' "$CONF"
 systemctl restart openvpn-server@server
 systemctl is-active openvpn-server@server
 """

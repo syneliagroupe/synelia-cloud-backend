@@ -877,7 +877,7 @@ async def telecharger_profil_vpn(
     if profil is None:
         raise erreurs.introuvable("Profil VPN", profilNom)
     if profil.revoque:
-        raise erreurs.non_porte("Ce profil a été révoqué.", code="profil_revoque")
+        raise erreurs.conflit("Ce profil a été révoqué.", code="profil_revoque")
     from synelia.modules.espaces import openvpn
 
     configuration = await openvpn.emettre_profil_openvpn(
@@ -918,6 +918,12 @@ async def renegocier_tunnel_vpn(
     tunnelId: str, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
+    if t.type == "ssl":
+        from synelia.modules.espaces import openvpn
+
+        # Le serveur redémarre : chaque poste renégocie, avec la liste des profils à jour.
+        revoques = [p.nom for p in (t.profils or []) if p.revoque]
+        await openvpn.revoquer_profils_openvpn(ctx, tunnelId, revoques)
     await depot_vpn.modifier(ctx, tunnelId, {"derniereNegociation": maintenant(), "statut": "up"})
     await journaliser(
         ctx, action="vpn.renegociation", cible_type="vpn_tunnel", cible_id=tunnelId, cible=t.nom

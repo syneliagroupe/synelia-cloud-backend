@@ -302,7 +302,11 @@ async def sur_passerelle(ctx: Contexte, tunnel_id: str, script: str) -> str | No
 
 
 async def revoquer_profils_openvpn(ctx: Contexte, tunnel_id: str, noms: list[str]) -> None:
-    await sur_passerelle(ctx, tunnel_id, script_revocation(noms))
+    from synelia.modules.espaces.service import depot as depot_espace
+
+    tunnel = await depot_vpn.obtenir(ctx, tunnel_id)
+    espace = await depot_espace.obtenir(ctx, tunnel.espaceId)
+    await sur_passerelle(ctx, tunnel_id, script_revocation(noms, espace.cidr))
 
 
 async def emettre_profil_openvpn(
