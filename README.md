@@ -1,5 +1,7 @@
 # synelia-cloud-backend
 
+> **Ce dépôt ne reçoit plus de changements.** Le développement continue dans `syneliagroupe/synelia-cloud`, dossier `apps/api`.
+
 Backend Python de [synelia-cloud](https://github.com/jvkassi/synelia-cloud), le portail Next.js de
 Synelia Cloud. Il sert **le contrat `openapi.json` du portail** (514 opérations, 364 chemins, 218 schémas)
 sans Blesta, sur l'OpenStack de Synelia — variante Python du plan directeur
