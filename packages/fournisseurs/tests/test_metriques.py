@@ -51,6 +51,7 @@ def test_proxmox_historique_et_releve() -> None:
     assert h["ram"] == [(t - 3600, 25)] and h["reseau_entrant"] == [(t - 3600, 2)]
     r = p.releve(spec)
     assert r["disque"] == 30 and r["cpu"] == pytest.approx(70)
+    # Un répartiteur dont l'agent ne répond pas garde son trafic, vu de Proxmox.
     assert set(p.releve(SpecMesure("lb", "pve/104"))) == {"reseau_entrant"}
     assert p.releve(SpecMesure("vm", "pve/104", actif=False)) == {}
 
@@ -90,3 +91,34 @@ def test_simulateur_plausible_et_stable(genre) -> None:
         assert len({v for _, v in h["reseau_entrant"]}) > 1
     assert p._valeur(spec, "cpu", 1e9) == MetriquesSimulees()._valeur(spec, "cpu", 1e9)
     assert p.releve(SpecMesure(genre, "a", actif=False)) == {}
+
+
+def test_traefik_compteurs_en_debits() -> None:
+    """Lignes relevées sur un Traefik 3.8 : débits entre deux relevés, point de mesure exclu."""
+
+    def relever(t: int, ok: int, ko: int, lent: int) -> str:
+        p, seau = 'entrypoint="tcp-80"', "traefik_entrypoint_request_duration_seconds_bucket"
+        return f"""instant {t}.5
+traefik_entrypoint_requests_total{{code="200",{p},method="GET",protocol="http"}} {ok}
+traefik_entrypoint_requests_total{{code="502",{p},method="GET",protocol="http"}} {ko}
+traefik_entrypoint_requests_total{{code="200",entrypoint="synelia-mesures",method="GET"}} 999{t}
+{seau}{{code="200",{p},method="GET",protocol="http",le="0.1"}} {ok - lent}
+{seau}{{code="200",{p},method="GET",protocol="http",le="0.5"}} {ok}
+{seau}{{code="200",{p},method="GET",protocol="http",le="+Inf"}} {ok}
+{seau}{{code="502",{p},method="GET",protocol="http",le="0.1"}} {ko}
+{seau}{{code="502",{p},method="GET",protocol="http",le="0.5"}} {ko}
+{seau}{{code="502",{p},method="GET",protocol="http",le="+Inf"}} {ko}
+traefik_open_connections{{{p},protocol="TCP"}} 7
+"""
+
+    v = traefik_vers_valeurs(relever(1000, 100, 10, 0) + "---\n" + relever(1010, 190, 20, 10))
+    assert (v["rps"], v["erreurs_5xx"], v["connexions"]) == (10, 60, 7)
+    assert v["taux_5xx"] == 10 and v["taux_4xx"] == 0
+    assert v["latence_p50"] == pytest.approx(55.6, abs=0.1)
+    assert v["latence_p95"] == pytest.approx(300)  # 95e requête : au milieu des dix lentes
+    # Sans requête, aucune latence ; Traefik redémarré, aucun débit négatif ; muet, rien.
+    v = traefik_vers_valeurs(relever(1000, 100, 0, 0) + "---\n" + relever(1010, 100, 0, 0))
+    assert v["rps"] == 0 and "latence_p95" not in v
+    v = traefik_vers_valeurs(relever(1000, 100, 0, 0) + "---\n" + relever(1010, 5, 0, 0))
+    assert v["rps"] == 0
+    assert traefik_vers_valeurs("") == {}

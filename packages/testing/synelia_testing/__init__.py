@@ -204,6 +204,9 @@ def configurer_env() -> str:
     # injoignable → `POST /web/smtp/test` remonte en 424. Les tests API restent simulés ici.
     os.environ.pop("SYNELIA_RELAIS_SMTP_HOTE", None)
     os.environ.pop("SYNELIA_RELAIS_SMTP_PORT", None)
+    # Aucun test n'écrit à une vraie adresse, même quand le `.env` du lab porte le compte SMTP.
+    for cle in ("SYNELIA_SMTP_ADMIN_HOTE", "SYNELIA_SMTP_ADMIN_UTILISATEUR", "AGENTMAIL_API_KEY"):
+        os.environ.pop(cle, None)
     # Lab réel : garder le registrar OVH pour les tests hébergement (`demo*` déjà en compte).
     if os.environ.get("SYNELIA_FOURNISSEUR") != "openstack":
         for cle in (

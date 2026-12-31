@@ -61,7 +61,7 @@ _GABARIT = Template(
   </div>
 </body>
 </html>""",
-    autoescape=True,  # un nom de ressource ou d'organisation est écrit par un client
+    autoescape=True,  # noms, sujets et messages sont saisis par des utilisateurs
 )
 
 

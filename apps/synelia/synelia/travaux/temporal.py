@@ -28,7 +28,7 @@ async def lancer(travail: Travail) -> None:
     client = await _client()
     await client.start_workflow(
         "TravailWorkflow",
-        {"travail_id": travail.id, "depuis": 0},
+        {"travail_id": travail.id},
         id=travail.id,
         task_queue=FILE,
         execution_timeout=timedelta(hours=6),
@@ -43,7 +43,7 @@ async def relancer(travail: Travail) -> None:
     except Exception:  # noqa: BLE001
         await client.start_workflow(
             "TravailWorkflow",
-            {"travail_id": travail.id, "depuis": None},
+            {"travail_id": travail.id},
             id=f"{travail.id}-r{travail.essai}",
             task_queue=FILE,
         )
