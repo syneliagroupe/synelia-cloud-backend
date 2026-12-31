@@ -206,7 +206,8 @@ async def test_execution_cron_et_refus(client_org):
             "nom": "cron",
             "type": "cron",
             "environnement": "production",
-            "cron": {"expression": "0 2 * * *", "commande": "backup"},
+            "source": {"type": "image", "ref": "alpine:3.23"},
+            "cron": {"expression": "0  2 * * *", "commande": "backup"},
         },
     )
     assert r.status_code == 202
@@ -215,6 +216,24 @@ async def test_execution_cron_et_refus(client_org):
 
     r = await client_org.post(f"/v1/projets/{pid}/services/{sid}/execution")
     assert r.status_code == 202
+
+    url = f"/v1/projets/{pid}/services/{sid}"
+    fiche = {"nom": "cron", "type": "cron", "environnement": "production"}
+    r = await client_org.patch(url, json={**fiche, "cron": {"expression": "60 2 * * *"}})
+    assert r.status_code == 422, r.text
+    r = await client_org.patch(url, json={**fiche, "cron": {"expression": "0 4 * * *"}})
+    assert r.status_code == 200, r.text
+    cron = (await client_org.get(url)).json()["cron"]
+    assert (cron["expression"], cron["commande"]) == ("0 4 * * *", "backup")
+    assert (await client_org.post(f"{url}/arret")).status_code == 202
+    r = await client_org.post(f"{url}/execution")
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "service_arrete"
+
+    r = await client_org.post(
+        f"/v1/projets/{pid}/services",
+        json={"nom": "sans-horaire", "type": "cron", "environnement": "production"},
+    )
+    assert r.status_code == 422, r.text
 
     r = await _service(client_org, pid, "app", "application")
     sid2 = (await client_org.get(f"/v1/projets/{pid}/services")).json()[0]["id"]

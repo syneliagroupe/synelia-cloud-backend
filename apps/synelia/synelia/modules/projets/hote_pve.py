@@ -254,6 +254,7 @@ async def installer_service(
     routage: tuple[str, str] | None,
     service_id: str,
     hote_public: str | None,
+    commande: str = "docker compose up -d",
 ) -> None:
     p, hote_id, ip = await assurer_hote(ctx, projet, compose_traefik)
     reseau = reseau_projet(projet)
@@ -267,7 +268,7 @@ cat >{racine}/docker-compose.yml <<'{_FIN}'
 {_FIN}
 {fichier_route}docker network create {reseau} >/dev/null 2>&1 || true
 docker network connect {reseau} "$(cd {RACINE} && docker compose ps -q traefik)" 2>/dev/null || true
-cd {racine} && docker compose up -d
+cd {racine} && {commande}
 """,
     )
     if hote_public:

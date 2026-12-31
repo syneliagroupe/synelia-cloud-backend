@@ -9,6 +9,7 @@ Demande Docker et bash. GitLab a besoin de 8 Go de mémoire libre."""
 from __future__ import annotations
 
 import base64
+import html
 import json
 import re
 import subprocess
@@ -119,6 +120,22 @@ def _odoo(p: Pile):
     return code == 200 and '"uid": 2' in corps
 
 
+def _gitlab(p: Pile):
+    """Le formulaire du site : l'octroi par mot de passe n'existe plus dans GitLab 19."""
+    _, page = p.http("/users/sign_in")
+    jeton = re.search(r'name="authenticity_token" value="([^"]+)"', page)
+    if not jeton:
+        return False
+    champs = {
+        "authenticity_token": html.unescape(jeton[1]),
+        "user[login]": "root",
+        "user[password]": MDP,
+    }
+    temoins = "; ".join(re.findall(r"(?im)^set-cookie: ([^;]+)", page))
+    code, corps = p.http("/users/sign_in", formulaire(**champs), Cookie=temoins)
+    return code == 302 and "/users/sign_in" not in corps
+
+
 CONNEXIONS = {
     "wordpress": lambda p: (
         (r := p.http("/wp-login.php", formulaire(log="admin", pwd=MDP)))[0] == 302
@@ -130,12 +147,7 @@ CONNEXIONS = {
         p.http("/rest/login", {"emailOrLdapLoginId": EMAIL, "password": MDP})[0] == 200
     ),
     "metabase": lambda p: p.http("/api/session", {"username": EMAIL, "password": MDP})[0] == 200,
-    "gitlab": lambda p: (
-        "access_token"
-        in p.http("/oauth/token", {"grant_type": "password", "username": "root", "password": MDP})[
-            1
-        ]
-    ),
+    "gitlab": _gitlab,
     "nextcloud": lambda p: (
         "<id>admin</id>"
         in p.http("/ocs/v1.php/cloud/user", basique=f"admin:{MDP}", **{"OCS-APIRequest": "true"})[1]
