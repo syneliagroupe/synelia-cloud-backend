@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
+import logging
 from secrets import token_urlsafe
 
 from synelia_contract import modeles as m
@@ -21,6 +23,7 @@ from synelia.deps.contexte import Contexte
 from synelia.modules.reseau import traefik
 from synelia.travaux import Executeur, executeur
 
+logger = logging.getLogger(__name__)
 depot_reseau = Depot("reseau", m.Reseau, libelle="Réseau")
 depot_ip = Depot(
     "ip_publique", m.IpPublique, libelle="IP publique", champs_recherche=("adresse", "ptr")
@@ -215,7 +218,9 @@ async def liberer_ip_amont(ctx: Contexte, ip_id_local: str) -> None:
         await p.liberer_ip(fid)
 
 
-async def resoudre_cible_attachement_ip(ctx: Contexte, cible_id: str) -> tuple[str, str]:
+async def resoudre_cible_attachement_ip(
+    ctx: Contexte, cible_id: str, espace_id: str
+) -> tuple[str, str]:
     """Détermine le type réel d'une cible d'attachement d'IP flottante — le contrat
     (`IpsIpIdAttachementPutRequest.cibleId`) documente « VM, load balancer ou passerelle »
     mais ne porte aucun discriminant explicite : on résout donc `cibleId` en essayant
@@ -223,11 +228,14 @@ async def resoudre_cible_attachement_ip(ctx: Contexte, cible_id: str) -> tuple[s
     balancer, pourtant documenté comme cible valide) échouait avec un 404 « Vm ... introuvable »
     trompeur, quelle que soit la cible réelle (constaté en direct)."""
     vm = await Depot("vm", m.Vm).trouver(ctx, cible_id)
-    if vm is not None:
-        return "vm", vm.nom
-    lb = await depot_lb.trouver(ctx, cible_id)
-    if lb is not None:
-        return "load_balancer", lb.nom
+    lb = None if vm else await depot_lb.trouver(ctx, cible_id)
+    if cible := vm or lb:
+        if cible.espaceId != espace_id:
+            raise erreurs.validation(
+                "Cette adresse et cette ressource ne sont pas dans le même Espace Cloud.",
+                {"cibleId": "autre Espace"},
+            )
+        return ("vm" if vm else "load_balancer"), cible.nom
     from synelia.modules.espaces.service import depot as depot_espaces
 
     espace = await depot_espaces.trouver(ctx, cible_id)
@@ -308,6 +316,12 @@ async def reconcilier_groupe(ctx: Contexte, groupe: m.GroupeSecurite) -> m.Group
     """404 si Neutron ne connaît plus ce groupe. Les règles restent pilotées par
     l'application (chaque mutation les pose déjà côté Neutron de façon synchrone)."""
     secrets = await depot_groupe.secrets(ctx, groupe.id)
+    groupe = groupe.model_copy(
+        update={
+            "defaultPolicy": POLITIQUE,  # fiches d'avant
+            "machines": sorted(_attachees(secrets)),
+        }
+    )
     gid = secrets.get("groupe_id")
     if not gid:
         return groupe
@@ -358,6 +372,61 @@ async def reconcilier_lb(ctx: Contexte, lb: m.LoadBalancer) -> m.LoadBalancer:
     return lb
 
 
+# Ce que les socles font vraiment : une machine refuse toute entrée qu'aucune règle n'ouvre et
+# laisse sortir. Un autre défaut était inscrit sur la fiche sans rien changer sur le réseau.
+POLITIQUE = m.DefaultPolicy(ingress="deny", egress="allow")
+
+
+def exiger_politique(demandee: m.DefaultPolicy1 | None) -> None:
+    if demandee and (demandee.ingress == "allow" or demandee.egress == "deny"):
+        raise erreurs.non_porte(
+            "Un groupe refuse par défaut les entrées et autorise les sorties. Pour tout ouvrir en "
+            "entrée, ajoutez une règle vers 0.0.0.0/0."
+        )
+
+
+async def exiger_groupes(ctx: Contexte, espace_id: str, groupes: list[str] | None) -> None:
+    """Un groupe choisi pour une machine est posé, ou la création est refusée : l'ignorer
+    laisserait croire à un filtrage qui n'existe pas."""
+    for gid in groupes or []:
+        g = await depot_groupe.trouver(ctx, gid)
+        if g is None or g.espaceId != espace_id:
+            raise erreurs.validation(
+                "Ce groupe de sécurité n'appartient pas à l'Espace Cloud choisi.",
+                {"groupesSecurite": "inconnu"},
+            )
+
+
+def _attachees(secrets: dict[str, str]) -> set[str]:
+    return {c.removeprefix("attache_") for c, v in secrets.items() if c[:8] == "attache_" and v}
+
+
+async def noter_attachements(
+    ctx: Contexte, groupe_id: str, ajoutees: set[str], retirees: set[str] = frozenset()
+) -> None:
+    """La fiche suit le socle ; une machine retirée garde sa clé, vidée."""
+    vides = dict.fromkeys((f"attache_{x}" for x in retirees), "")
+    await depot_groupe.definir_secrets(
+        ctx, groupe_id, {**vides, **{f"attache_{x}": "1" for x in ajoutees}}
+    )
+    reste = _attachees(await depot_groupe.secrets(ctx, groupe_id))
+    await depot_groupe.modifier(ctx, groupe_id, {"attaches": len(reste)})
+
+
+async def oublier_machine(ctx: Contexte, vm: m.Vm) -> None:
+    """Une machine supprimée quitte ses groupes et les pools qui la citaient."""
+    for g in await depot_groupe.tous(ctx, filtre=lambda g: g.espaceId == vm.espaceId):
+        if vm.id in _attachees(await depot_groupe.secrets(ctx, g.id)):
+            await noter_attachements(ctx, g.id, set(), {vm.id})
+    for lb in await depot_lb.tous(ctx, filtre=lambda lb: any(p.targetId == vm.id for p in lb.pool)):
+        voulu = lb.model_copy(update={"pool": [p for p in lb.pool if p.targetId != vm.id]})
+        try:
+            await appliquer_lb(ctx, voulu)
+        except Exception as exc:  # noqa: BLE001 — la machine n'existe déjà plus
+            logger.warning("Pool du load balancer %s non appliqué : %s", lb.id, exc)
+        await depot_lb.remplacer(ctx, lb.id, voulu)
+
+
 async def creer_groupe_amont(
     ctx: Contexte, espace_id: str, nom: str, description: str | None
 ) -> str:
@@ -378,11 +447,38 @@ async def supprimer_groupe_amont(ctx: Contexte, groupe_id_local: str) -> None:
         await p.supprimer_groupe(gid)
 
 
+def _exiger_ports(regle: m.RegleSecurite) -> None:
+    if not regle.ports or regle.protocole not in ("tcp", "udp"):
+        return
+    bornes = regle.ports.split("-")
+    if all(b.strip().isdecimal() for b in bornes) and len(bornes) <= 2:
+        if 1 <= int(bornes[0]) <= int(bornes[-1]) <= 65535:
+            return
+    raise erreurs.validation(
+        "Port invalide.", {"ports": "Un port (443) ou une plage (8000-8100), de 1 à 65535."}
+    )
+
+
 async def ajouter_regle_amont(ctx: Contexte, groupe_id_local: str, regle: m.RegleSecurite) -> None:
+    _exiger_ports(regle)
     p, gid, _ = await _groupe_amont(ctx, groupe_id_local)
     if not gid:
         return
-    flux = RegleFlux(regle.id, regle.direction, regle.protocole, regle.ports, regle.cible)
+    cible = regle.cible
+    espace_id = (await depot_groupe.obtenir(ctx, groupe_id_local)).espaceId
+    for g in await depot_groupe.tous(ctx, filtre=lambda g: g.espaceId == espace_id):
+        if cible in (g.id, g.nom):  # un autre groupe : le socle le connaît sous son propre id
+            cible = (await depot_groupe.secrets(ctx, g.id)).get("groupe_id") or cible
+            break
+    else:
+        try:
+            ipaddress.ip_network(cible, strict=False)
+        except ValueError:
+            raise erreurs.validation(
+                "Source ou destination invalide.",
+                {"cible": "Une plage d'adresses (ex. 0.0.0.0/0) ou un groupe de cet Espace."},
+            ) from None
+    flux = RegleFlux(regle.id, regle.direction, regle.protocole, regle.ports, cible)
     rid = await p.ajouter_regle(gid, flux)
     await depot_groupe.definir_secrets(ctx, groupe_id_local, {f"regle_{regle.id}": rid})
 
@@ -400,21 +496,22 @@ async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: lis
     from synelia.modules.vms.service import serveur_id
 
     p, gid, secrets = await _groupe_amont(ctx, groupe_id_local)
-    if not gid:
-        return
-    anciens_ids = {c.removeprefix("attache_") for c in secrets if c.startswith("attache_")}
+    espace_id = (await depot_groupe.obtenir(ctx, groupe_id_local)).espaceId
+    anciens_ids = _attachees(secrets)
     nouveaux_ids = set(cibles)
     vms = Depot("vm", m.Vm)
     for ajoute in nouveaux_ids - anciens_ids:
-        await vms.obtenir(ctx, ajoute)
+        if (await vms.obtenir(ctx, ajoute)).espaceId != espace_id:
+            raise erreurs.validation(
+                "Cette machine n'est pas dans l'Espace Cloud du groupe.", {"cibles": "inconnue"}
+            )
     for retire in anciens_ids - nouveaux_ids:
-        await p.detacher_groupe(gid, await serveur_id(ctx, retire))
-    nouveaux_secrets: dict[str, str] = {}
+        if gid and await vms.trouver(ctx, retire):
+            await p.detacher_groupe(gid, await serveur_id(ctx, retire))
     for ajoute in nouveaux_ids - anciens_ids:
-        await p.attacher_groupe(gid, await serveur_id(ctx, ajoute))
-        nouveaux_secrets[f"attache_{ajoute}"] = "1"
-    if nouveaux_secrets:
-        await depot_groupe.definir_secrets(ctx, groupe_id_local, nouveaux_secrets)
+        if gid:
+            await p.attacher_groupe(gid, await serveur_id(ctx, ajoute))
+    await noter_attachements(ctx, groupe_id_local, nouveaux_ids, anciens_ids - nouveaux_ids)
 
 
 async def supprimer_lb_amont(ctx: Contexte, lb_id_local: str) -> None:
@@ -515,14 +612,20 @@ async def appliquer_lb(ctx: Contexte, lb: m.LoadBalancer, *, creation: bool = Fa
     await depot_lb.definir_secrets(ctx, lb.id, {"ports_ouverts": " ".join(sorted(ouverts))})
 
 
-async def composer_pool(ctx: Contexte, cibles: list[m.Cible2]) -> list[m.PoolItem]:
+async def composer_pool(ctx: Contexte, espace_id: str, cibles: list[m.Cible2]) -> list[m.PoolItem]:
     items = []
     for c in cibles:
         vm = await Depot("vm", m.Vm).trouver(ctx, c.targetId)
+        if vm is None or vm.espaceId != espace_id:
+            # Injoignable depuis le répartiteur : elle serait affichée « ok » sans rien recevoir.
+            raise erreurs.validation(
+                "Une cible n'est pas une machine de l'Espace Cloud du load balancer.",
+                {"cibles": c.targetId},
+            )
         items.append(
             m.PoolItem(
                 targetId=c.targetId,
-                targetLabel=vm.nom if vm else c.targetId,
+                targetLabel=vm.nom,
                 poids=c.poids or 1,
                 sante="drain" if c.drain else "ok",
             )
@@ -573,7 +676,7 @@ async def _cibles_initiales(ctx: Contexte, travail: Travail) -> None:
         for c in cibles_entree
     ]
     lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
-    pool = await composer_pool(ctx, cibles)
+    pool = await composer_pool(ctx, lb.espaceId, cibles)
     await depot_lb.modifier(ctx, lb.id, {"pool": [p.model_dump() for p in pool]})
 
 

@@ -13,9 +13,9 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
-from synelia.depot import Depot
+from synelia.cibles import exiger_espace
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
-from synelia.modules.espaces.service import exiger_site
+from synelia.modules.espaces.service import exiger_site, verifier_quota
 from synelia.modules.kubernetes.service import (
     cible_k8s,
     depot_cluster,
@@ -28,6 +28,7 @@ from synelia.modules.kubernetes.service import (
     pilote_k8s,
     reconcilier_statut,
     taille_pool,
+    taille_pools,
 )
 from synelia.travaux import demarrer_travail
 
@@ -168,7 +169,7 @@ async def creer_cluster(
     corps: m.ClusterK8sCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot_cluster.exiger_nom_libre(ctx, corps.nom)
-    exiger_site(await Depot("espace", m.EspaceCloud).obtenir(ctx, corps.espaceId), corps.site)
+    exiger_site(await exiger_espace(ctx, corps.espaceId), corps.site)
     p = await pilote_k8s(ctx, corps.espaceId)
     p.exiger(K8S, "Kubernetes")
     _numero(corps.version)
@@ -177,6 +178,7 @@ async def creer_cluster(
         raise erreurs.validation("Au moins un pool de workers.", {"pools": "Ajoutez un pool."})
     pools = [_pool_valide(p, x) for x in corps.pools]
     _exiger_noms_distincts([x.nom for x in pools])
+    await verifier_quota(ctx, corps.espaceId, *taille_pools(pools))
     cluster = m.ClusterK8s(
         id=nouvel_id(),
         espaceId=corps.espaceId,
@@ -445,10 +447,12 @@ async def lister_pools_k8s(clusterId: str, ctx: Contexte = Depends(exige(None)))
 async def ajouter_pool_k8s(
     clusterId: str, corps: m.PoolWorkers, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:  # noqa: N803
-    p, _ = await cible_k8s(ctx, await depot_cluster.obtenir(ctx, clusterId))
+    cluster = await depot_cluster.obtenir(ctx, clusterId)
+    p, _ = await cible_k8s(ctx, cluster)
     corps = _pool_valide(p, corps)
     existants = await depot_pool.tous(ctx, parent_id=clusterId)
     _exiger_noms_distincts([*(x.nom for x in existants), corps.nom])
+    await verifier_quota(ctx, cluster.espaceId, *taille_pools([corps]))
     await ouvrir_operation(ctx, clusterId)
     await journaliser(
         ctx,
@@ -481,7 +485,8 @@ async def modifier_pool_k8s(
     corps: m.PoolWorkers,
     ctx: Contexte = Depends(exige("vm.create_delete")),
 ) -> Any:  # noqa: N803, PLE0118
-    p, _ = await cible_k8s(ctx, await depot_cluster.obtenir(ctx, clusterId))
+    cluster = await depot_cluster.obtenir(ctx, clusterId)
+    p, _ = await cible_k8s(ctx, cluster)
     actuel = await _pool(ctx, clusterId, poolNom)
     corps = _pool_valide(p, corps, minimum=0)
     if corps.nom != poolNom:
@@ -494,6 +499,11 @@ async def modifier_pool_k8s(
             "nouvelle taille, puis retirez celui-ci.",
             K8S,
         )
+    plus = [
+        max(0, apres - avant)
+        for apres, avant in zip(taille_pools([corps]), taille_pools([actuel]), strict=True)
+    ]
+    await verifier_quota(ctx, cluster.espaceId, *plus)
     await ouvrir_operation(ctx, clusterId)
     await journaliser(
         ctx,

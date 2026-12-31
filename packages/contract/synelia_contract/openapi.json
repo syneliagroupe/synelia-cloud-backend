@@ -49939,6 +49939,13 @@
           "attaches": {
             "type": "integer",
             "format": "int32"
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "Machine qui porte ce groupe."
+            }
           }
         },
         "required": [

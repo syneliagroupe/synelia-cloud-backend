@@ -276,7 +276,7 @@ async def attacher_ip(
             "Cette IP est déjà attachée à une ressource.", code="ip_deja_attachee"
         )
     service.refuser_options_ip(corps.ptr)
-    cible_type, label = await resoudre_cible_attachement_ip(ctx, corps.cibleId)
+    cible_type, label = await resoudre_cible_attachement_ip(ctx, corps.cibleId, ip.espaceId)
 
     try:
         await associer_ip_amont(ctx, ipId, corps.cibleId, cible_type)
@@ -347,18 +347,13 @@ async def creer_groupe_securite(
 ) -> Any:
     await depot_groupe.exiger_nom_libre(ctx, corps.nom)
     await exiger_espace(ctx, corps.espaceId)
-    pp = corps.defaultPolicy
-    politique = (
-        m.DefaultPolicy(ingress=pp.ingress or "deny", egress=pp.egress or "deny")
-        if pp
-        else m.DefaultPolicy(ingress="deny", egress="deny")
-    )
+    service.exiger_politique(corps.defaultPolicy)
     groupe = m.GroupeSecurite(
         id=nouvel_id(),
         espaceId=corps.espaceId,
         nom=corps.nom,
         description=corps.description,
-        defaultPolicy=politique,
+        defaultPolicy=service.POLITIQUE,
         rules=list(corps.rules or []),
         attaches=0,
     )
@@ -370,8 +365,12 @@ async def creer_groupe_securite(
     except Exception as exc:  # noqa: BLE001
         raise traduire(exc, "Groupe de sécurité") from None
     await depot_groupe.creer(ctx, groupe, secrets={"groupe_id": gid})
-    for regle in groupe.rules:
-        await ajouter_regle_amont(ctx, groupe.id, regle)
+    try:
+        for regle in groupe.rules:
+            await ajouter_regle_amont(ctx, groupe.id, regle)
+    except Exception:  # la fiche est annulée avec la requête : rien ne doit rester sur le socle
+        await supprimer_groupe_amont(ctx, groupe.id)
+        raise
     await journaliser(
         ctx,
         action="groupe.creation",
@@ -405,12 +404,15 @@ async def modifier_groupe_securite(
         changement["nom"] = corps.nom
     if corps.description is not None:
         changement["description"] = corps.description
-    if corps.defaultPolicy is not None:
-        changement["defaultPolicy"] = m.DefaultPolicy(
-            ingress=corps.defaultPolicy.ingress or g.defaultPolicy.ingress,
-            egress=corps.defaultPolicy.egress or g.defaultPolicy.egress,
-        ).model_dump()
+    if corps.defaultPolicy != g.defaultPolicy:  # renvoyer la fiche telle quelle reste permis
+        service.exiger_politique(corps.defaultPolicy)
     if corps.rules is not None:
+        if len({r.id for r in corps.rules}) < len(corps.rules):
+            raise erreurs.validation("Deux règles ont le même identifiant.", {"rules": "doublon"})
+        for r in [r for r in g.rules if r not in corps.rules]:
+            await supprimer_regle_amont(ctx, groupeId, r.id)
+        for r in [r for r in corps.rules if r not in g.rules]:
+            await ajouter_regle_amont(ctx, groupeId, r)
         changement["rules"] = [r.model_dump() for r in corps.rules]
     await depot_groupe.modifier(ctx, groupeId, changement)
     await journaliser(
@@ -459,7 +461,6 @@ async def attacher_groupe_securite(
 ) -> Any:  # noqa: N803
     await depot_groupe.obtenir(ctx, groupeId)
     await attacher_groupe_amont(ctx, groupeId, corps.cibles)
-    await depot_groupe.modifier(ctx, groupeId, {"attaches": len(corps.cibles)})
     await journaliser(
         ctx, action="groupe.attachement", cible_type="groupe_securite", cible_id=groupeId
     )
@@ -477,7 +478,8 @@ async def ajouter_regle_securite(
 ) -> Any:  # noqa: N803
     g = await depot_groupe.obtenir(ctx, groupeId)
     if any(r.id == corps.id for r in g.rules):
-        raise erreurs.conflit("Une règle porte déjà cet identifiant.", code="regle_existante")
+        # La console numérote ses règles depuis 1 à chaque chargement de page.
+        corps = corps.model_copy(update={"id": nouvel_id()})
 
     try:
         await ajouter_regle_amont(ctx, groupeId, corps)
@@ -509,11 +511,17 @@ async def modifier_regle_securite(
     ctx: Contexte = Depends(exige("network.manage")),
 ) -> Any:  # noqa: N803
     g = await depot_groupe.obtenir(ctx, groupeId)
-    if not any(r.id == regleId for r in g.rules):
+    ancienne = next((r for r in g.rules if r.id == regleId), None)
+    if ancienne is None:
         raise erreurs.introuvable("Règle de sécurité", regleId)
+    corps = corps.model_copy(update={"id": regleId})
     # Une règle Neutron est immuable : « modifier » revient à la remplacer côté amont.
     await supprimer_regle_amont(ctx, groupeId, regleId)
-    await ajouter_regle_amont(ctx, groupeId, corps)
+    try:
+        await ajouter_regle_amont(ctx, groupeId, corps)
+    except Exception:  # la nouvelle est refusée : l'ancienne reste en place
+        await ajouter_regle_amont(ctx, groupeId, ancienne)
+        raise
     regles = [(corps if r.id == regleId else r) for r in g.rules]
     await depot_groupe.modifier(ctx, groupeId, {"rules": [r.model_dump() for r in regles]})
     await journaliser(
@@ -627,6 +635,9 @@ async def creer_load_balancer(
     await _exiger_socle_lb(ctx, corps, corps.exposure)
     await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
+    await composer_pool(
+        ctx, corps.espaceId, [m.Cible2(targetId=c.targetId) for c in corps.cibles or []]
+    )
     lb = m.LoadBalancer(
         id=nouvel_id(),
         espaceId=corps.espaceId,
@@ -707,7 +718,9 @@ async def modifier_load_balancer(
         maj["healthCheck"] = service.sante(demande, lb.layer)
     if corps.cibles is not None:
         maj["pool"] = await composer_pool(
-            ctx, [m.Cible2(targetId=c.targetId, poids=c.poids) for c in corps.cibles]
+            ctx,
+            lb.espaceId,
+            [m.Cible2(targetId=c.targetId, poids=c.poids) for c in corps.cibles],
         )
     voulu = lb.model_copy(update=maj)
     await _exiger_regles(ctx, voulu)
@@ -759,7 +772,7 @@ async def modifier_pool_load_balancer(
     lbId: str, corps: m.LoadBalancersLbIdPoolPutRequest, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:  # noqa: N803
     lb = await depot_lb.obtenir(ctx, lbId)
-    voulu = lb.model_copy(update={"pool": await composer_pool(ctx, corps.cibles)})
+    voulu = lb.model_copy(update={"pool": await composer_pool(ctx, lb.espaceId, corps.cibles)})
     await appliquer_lb(ctx, voulu)
     await depot_lb.remplacer(ctx, lbId, voulu)
     await journaliser(ctx, action="lb.pool", cible_type="load_balancer", cible_id=lbId)
@@ -858,9 +871,7 @@ async def lister_tunnels(
 async def creer_tunnel(
     corps: m.TunnelVpnCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
-    from synelia.modules.espaces.service import depot as depot_espaces
-
-    espace = await depot_espaces.obtenir(ctx, corps.espaceId)
+    espace = await exiger_espace(ctx, corps.espaceId)
     await depot_vpn.exiger_nom_libre(ctx, corps.nom)
     secrets: dict[str, str] = {}
     if corps.type == "ipsec":

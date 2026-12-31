@@ -12,7 +12,7 @@ sed -i "/[[:space:]]$NOM\([[:space:]]\|$\)/d" /etc/hosts
 echo "$IP $NOM.lab.internal $NOM" >>/etc/hosts
 
 apt-get update -q
-apt-get install -qy ca-certificates curl gnupg lvm2 thin-provisioning-tools
+apt-get install -qy ca-certificates curl gnupg jq lvm2 thin-provisioning-tools
 curl -fsSL https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg \
   -o /usr/share/keyrings/proxmox-archive-keyring.gpg
 cat >/etc/apt/sources.list.d/proxmox.sources <<'S'

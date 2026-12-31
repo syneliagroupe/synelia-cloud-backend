@@ -53,6 +53,34 @@ async def exiger_attache_si_besoin(ctx: Contexte, espace_id: str, vm_id: str | N
         )
 
 
+async def exiger_vm_du_meme_espace(ctx: Contexte, espace_id: str, vm_id: str) -> None:
+    if (await Depot("vm", m.Vm).obtenir(ctx, vm_id)).espaceId != espace_id:
+        raise erreurs.validation(
+            "Un volume ne s'attache qu'à une machine de son Espace Cloud.",
+            {"vmId": "Machine d'un autre Espace."},
+        )
+
+
+async def volumes_de_la_vm(ctx: Contexte, vm: m.Vm) -> list[m.Volume]:
+    """Les volumes que la suppression de cette machine emporterait ou laisserait pendants."""
+    from synelia.modules.vms.service import serveur_id
+
+    vmid = (await serveur_id(ctx, vm.id)).rpartition("/")[2]
+    trouves = []
+    for v in await depot_volume.tous(ctx, filtre=lambda v: v.espaceId == vm.espaceId):
+        reel = await volume_id_reel(ctx, v.id)
+        # Proxmox nomme le disque d'après sa machine : `stockage:vm-101-disk-1`.
+        if v.attachedTo == vm.id or f":vm-{vmid}-disk-" in reel:
+            trouves.append(v)
+    return trouves
+
+
+async def liberer_volumes(ctx: Contexte, vm_id: str) -> None:
+    for v in await depot_volume.tous(ctx, filtre=lambda v: v.attachedTo == vm_id):
+        libre = {"attachedTo": None, "attachedLabel": None, "montage": None}
+        await depot_volume.remplacer(ctx, v.id, v.model_copy(update=libre))
+
+
 def amont_objet() -> MinioSimule:
     return choisir_minio()
 

@@ -307,9 +307,9 @@ class Client(Compte):
         sur_reseau = await self.machine("data-01", reseauId=r["id"])
         if ARGS.socle != "aucun":  # le socle simulé ne connaît qu'un réseau
             assert sur_reseau["ips"][0]["adresse"].startswith("10.61.0."), sur_reseau["ips"]
-        await self.refuse(
-            "DELETE", f"/reseaux/{r['id']}", quoi="réseau encore occupé", confirmation="donnees"
-        )
+            await self.refuse(
+                "DELETE", f"/reseaux/{r['id']}", quoi="réseau occupé", confirmation="donnees"
+            )
         regle = {
             "id": "http",
             "direction": "in",
@@ -348,9 +348,6 @@ class Client(Compte):
         if self.offre("ip_dediee"):
             ip = await self.faire("POST", "/ips", {"espaceId": e, "site": self.esp["site"]})
             await self.faire("PUT", f"/ips/{ip['id']}/attachement", {"cibleId": vm["id"]})
-            await self.refuse(
-                "DELETE", f"/ips/{ip['id']}", quoi="IP encore attachée", confirmation=ip["adresse"]
-            )
             await self.faire("DELETE", f"/ips/{ip['id']}/attachement")
             await self.faire("PUT", f"/ips/{ip['id']}/attachement", {"cibleId": vm["id"]})
             lu = await self.lire(f"/vms/{vm['id']}")

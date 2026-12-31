@@ -635,3 +635,14 @@ async def test_configuration_traefik_exige_le_jeton(client):
     r = await client.get(url, headers={"Authorization": "Bearer le-bon"})
     assert r.status_code == 200 and "pool" in r.json()["http"]["services"], r.text
     assert "/interne" not in (await client.get("/v1/openapi.json")).text
+
+
+async def test_regle_au_port_impossible_refusee(client):
+    corps = {"espaceId": ESPACE, "nom": "sg-ports"}
+    gid = (await client.post("/v1/groupes-securite", json=corps)).json()["id"]
+    regle = {"id": "r", "direction": "in", "protocole": "tcp", "cible": "0.0.0.0/0"}
+    for ports in ("70000", "0", "90-80", "80,443", "http"):
+        r = await client.post(f"/v1/groupes-securite/{gid}/regles", json={**regle, "ports": ports})
+        assert r.status_code == 422 and "ports" in r.json()["champs"], (ports, r.text)
+    r = await client.post(f"/v1/groupes-securite/{gid}/regles", json={**regle, "ports": "80-90"})
+    assert r.status_code == 201, r.text

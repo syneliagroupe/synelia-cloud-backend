@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from synelia_contract import modeles as m
 from synelia_db.modeles import Ressource, Travail
@@ -16,7 +17,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.fabrique import connexion, connexion_avec
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 
-from synelia.cibles import pilote_espace, sur_son_socle
+from synelia.cibles import depot_placement, exiger_espace, pilote_espace, sur_son_socle
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, demarrer_travail, executeur
@@ -206,21 +207,73 @@ async def usage(ctx: Contexte, espace_id: str) -> dict[str, float]:
             and getattr(v, "statut", "disponible") != "erreur"
         ),
     )
-    return {
-        "vcpu": sum(v.vcpu for v in vms),
-        "ramGo": sum(v.ramGo for v in vms),
-        "stockageTo": round(
-            (sum(v.diskGo for v in vms) + sum(getattr(v, "tailleGo", 0) or 0 for v in volumes))
-            / 1024,
-            2,
-        ),
+    machines = [(v.vcpu, v.ramGo, v.diskGo) for v in vms]
+    machines += [(0, 0, v.tailleGo) for v in volumes]
+    machines += await _machines_managees(ctx, espace_id)
+    vcpu, ram, disque = (sum(x) for x in zip(*machines, strict=True)) if machines else (0, 0, 0)
+    return {"vcpu": vcpu, "ramGo": ram, "stockageTo": round(disque / 1024, 2)}
+
+
+async def _machines_managees(ctx: Contexte, espace_id: str) -> list[tuple[int, int, int]]:
+    """Bases et nœuds Kubernetes : des machines du même projet, que le socle compte aussi.
+
+    ponytail: les nœuds de contrôle et la passerelle VPN ne sont pas comptés, leur taille n'est
+    sur aucune fiche."""
+    from synelia.modules.bases.service import PALIERS
+    from synelia.modules.bases.service import depot as depot_bases
+    from synelia.modules.kubernetes.service import depot_cluster, depot_pool, taille_pools
+
+    res = []
+    for b in await depot_bases.tous(ctx, filtre=lambda b: b.espaceId == espace_id):
+        vcpu, ram = PALIERS.get(b.palier, (0, 0))
+        n = 1 + b.replicas
+        res.append((n * vcpu, n * ram, n * b.tailleGo))
+    for c in await depot_cluster.tous(ctx, filtre=lambda c: c.espaceId == espace_id):
+        # Les pools ne sont inscrits qu'une fois créés ; d'ici là, ceux demandés comptent.
+        res.append(taille_pools(await depot_pool.tous(ctx, parent_id=c.id) or c.pools))
+    return res
+
+
+# Ce qui occupe un Espace et doit partir avant lui. Un bucket, un agent ou une clé d'IA n'y sont
+# que rattachés : ils vivent ailleurs.
+_OCCUPANTS = {
+    "vm": "machines",
+    "volume": "volumes",
+    "load_balancer": "load balancers",
+    "k8s_cluster": "clusters Kubernetes",
+    "base_managee": "bases managées",
+    "projet": "projets applicatifs",
+    "ip_publique": "adresses IP publiques",
+    "reseau": "réseaux supplémentaires",
+    "groupe_securite": "groupes de sécurité",
+    "vpn_tunnel": "tunnels VPN",
+}
+
+
+async def occupants(ctx: Contexte, espace_id: str) -> list[str]:
+    q = select(Ressource).where(
+        Ressource.type.in_(_OCCUPANTS),
+        Ressource.supprime_le.is_(None),
+        Ressource.org_id == ctx.org_id,
+    )
+    secrets = await depot.secrets(ctx, espace_id)
+    # La passerelle VPN de l'Espace et son adresse partent avec lui.
+    propres = {secrets.get("vpn_ip_id"), secrets.get("vpn_tunnel_id")}
+    types = {
+        r.type
+        for r in (await ctx.session.execute(q)).scalars()
+        if (r.donnees or {}).get("espaceId") == espace_id and r.id not in propres
     }
+    return [libelle for type_, libelle in _OCCUPANTS.items() if type_ in types]
 
 
 async def verifier_quota(
     ctx: Contexte, espace_id: str, vcpu: int = 0, ram_go: int = 0, disk_go: int = 0
 ) -> m.EspaceCloud:
-    e = await depot.obtenir(ctx, espace_id)
+    e = await exiger_espace(ctx, espace_id)
+    # Tenue jusqu'au commit, qui suit l'inscription de la ressource : deux créations simultanées
+    # se comptent l'une après l'autre.
+    await depot.ligne(ctx, espace_id, verrou=True)
     u = await usage(ctx, espace_id)
     if (
         u["vcpu"] + vcpu > e.quota.vcpu
@@ -277,6 +330,7 @@ class ExecuteurEspaceCreate(Executeur):
             secrets = await p.creer(
                 SpecEspace(
                     code=e.code,
+                    id=e.id,
                     org_id=e.orgId,
                     site=e.site,
                     cidr=e.cidr,
@@ -337,8 +391,11 @@ class ExecuteurEspaceDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         # Le projet/réseau amont est posé en secrets par ExecuteurEspaceCreate, pas dans
         # `travail.contexte` (qui n'existe que pour ce job-ci, vide pour un `espace.delete`).
-        await _defaire_tenance(ctx, travail.cible_id or "", {})
-        await depot.supprimer(ctx, travail.cible_id or "", logique=True)
+        eid = travail.cible_id or ""
+        await _defaire_tenance(ctx, eid, {})
+        for p in await depot_placement.tous(ctx, filtre=lambda p: p.espaceId == eid):
+            await depot_placement.supprimer(ctx, p.id)
+        await depot.supprimer(ctx, eid, logique=True)
 
 
 def _ctx_amorcage_plateforme(session: AsyncSession) -> Contexte:
@@ -628,7 +685,7 @@ async def _provisionner_zone_vps(session: AsyncSession, espace_id: str, org_id: 
             role_equipe="platform_operator",
         ),
     )
-    from synelia.cibles import depot_backend, depot_placement
+    from synelia.cibles import depot_backend
 
     placement = None
     if r.vps_zone_backend_id:
