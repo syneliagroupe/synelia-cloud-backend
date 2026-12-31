@@ -6,6 +6,8 @@ from __future__ import annotations
 import base64
 import re
 
+from synelia_openstack.openvpn_cloudinit import APT_INSTALLER, APT_MAJ
+
 _CHIFFREMENT = {
     "aes256gcm": "aes256gcm16",
     "aes128gcm": "aes128gcm16",
@@ -93,8 +95,8 @@ def script_poser(
     return f"""set -eu
 export DEBIAN_FRONTEND=noninteractive
 if ! command -v swanctl >/dev/null; then
-  apt-get update -q >/dev/null
-  apt-get install -y -q strongswan-swanctl charon-systemd iptables-persistent >/dev/null
+  {APT_MAJ} >/dev/null
+  {APT_INSTALLER} strongswan-swanctl charon-systemd iptables-persistent >/dev/null
 fi
 mkdir -p /etc/swanctl/conf.d
 umask 077

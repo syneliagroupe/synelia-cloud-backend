@@ -112,7 +112,7 @@ async def _ecrire_hote(ctx: Contexte, projet: m.Projet, maj: dict[str, str]) -> 
 INSTALLER_DOCKER = """if ! docker compose version >/dev/null 2>&1; then
   cloud-init status --wait >/dev/null 2>&1 || true
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -q
+  for _ in $(seq 60); do apt-get update -q && break; sleep 5; done
   compose="docker-cli docker-compose"
   if apt-cache show docker-compose-v2 >/dev/null 2>&1; then compose=docker-compose-v2; fi
   # Debian laisse les conteneurs ouvrir un milliard de descripteurs : sshd ou MySQL les parcourent
