@@ -272,12 +272,13 @@ async def creer_cle_s3(
     corps: m.CleS3Creation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot_cle.exiger_nom_libre(ctx, corps.nom)
-    amont = service.amont_objet()
     if corps.buckets:
-        buckets_reels = [service.nom_reel_bucket(ctx, b) for b in corps.buckets]
+        buckets_reels = [await service.nom_reel_pour_cle(ctx, b) for b in corps.buckets]
     else:
         buckets_reels = [f"{service.prefixe_bucket(ctx)}-*"]
-    secret = amont.creer_cle_s3(corps.nom, buckets_reels, corps.droits)
+    secret = await asyncio.to_thread(
+        service.amont_objet().creer_cle_s3, corps.nom, buckets_reels, corps.droits
+    )
     cle = m.CleS3(
         id=nouvel_id(),
         nom=corps.nom,
@@ -340,12 +341,13 @@ async def lister_buckets(
     classe: str | None = None,
     ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True)),
 ) -> Any:
-    return await depot_bucket.lister(
+    liste = await depot_bucket.lister(
         ctx,
         page,
         filtre=lambda b: (not region or b.region == region) and (not classe or b.classe == classe),
         tri_defaut="nom",
     )
+    return {**liste, "donnees": await service.mesurer(ctx, liste["donnees"])}
 
 
 @router_buckets.post(
@@ -359,11 +361,23 @@ async def creer_bucket(
 ) -> Any:
     if not corps.nom or not corps.nom.strip():
         raise erreurs.validation("Le nom du bucket est requis.", {"nom": "Champ requis."})
+    service.exiger_region_servie(corps.region)
     await depot_bucket.exiger_nom_libre(ctx, corps.nom)
     nom_reel = service.nom_reel_bucket(ctx, corps.nom)
-    amont = service.amont_objet()
-    amont.creer_bucket(nom=nom_reel, region=corps.region)
-    amont.definir_policy_bucket(nom_reel, corps.policy or "prive", corps.policyJson)
+    await service.exiger_nom_reel_libre(ctx, nom_reel)
+    # `accessLogs` demandé à la création est rendu à `false` plutôt que refusé : la console le
+    # coche par défaut, et la réponse dit l'état réel.
+    voulu = service.reglages_voulus(corps)
+
+    def creer_dans_l_amont() -> None:
+        amont = service.amont_objet()
+        amont.creer_bucket(
+            nom=nom_reel, region=corps.region, verrouillable=bool(voulu["objectLock"])
+        )
+        amont.definir_policy_bucket(nom_reel, corps.policy or "prive", corps.policyJson)
+        service.appliquer_reglages(nom_reel, voulu, None, corps)
+
+    await asyncio.to_thread(creer_dans_l_amont)
     bucket = m.Bucket(
         id=nouvel_id(),
         orgId=ctx.org_id,
@@ -373,10 +387,7 @@ async def creer_bucket(
         classe=corps.classe,
         tailleGo=0.0,
         objets=0,
-        versioning=bool(corps.versioning),
-        objectLock=conversion(corps.objectLock),
-        replication=conversion(corps.replication),
-        accessLogs=bool(corps.accessLogs),
+        **voulu,
         policy=corps.policy or "prive",
     )
     await depot_bucket.creer(ctx, bucket, secrets={"bucket_reel": nom_reel})
@@ -384,12 +395,6 @@ async def creer_bucket(
         ctx, action="bucket.creation", cible_type="bucket", cible_id=bucket.id, cible=bucket.nom
     )
     return await depot_bucket.obtenir(ctx, bucket.id)
-
-
-def conversion(v):
-    if v is None:
-        return None
-    return v
 
 
 @router_buckets.get("/{bucketId}", response_model=m.Bucket, response_model_exclude_none=True)
@@ -404,12 +409,22 @@ async def modifier_bucket(
     bucketId: str, corps: m.BucketCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:  # noqa: N803
     bucket = await depot_bucket.obtenir(ctx, bucketId)
-    await depot_bucket.modifier(ctx, bucketId, corps.model_dump(exclude_none=True))
+    if corps.accessLogs:
+        raise erreurs.non_porte(
+            "Les journaux d'accès sont indisponibles : le stockage objet de cette plateforme "
+            "n'en écrit pas."
+        )
+    service.exiger_region_servie(corps.region, bucket.region)
+    voulu = service.reglages_voulus(corps, bucket)
+    nom_reel = await service.nom_reel_bucket_existant(ctx, bucketId, bucket.nom)
+    # L'amont d'abord : s'il refuse, la base ne doit pas annoncer le réglage.
+    await asyncio.to_thread(service.appliquer_reglages, nom_reel, voulu, bucket, corps)
     if corps.policy is not None:
-        nom_reel = await service.nom_reel_bucket_existant(ctx, bucketId, bucket.nom)
         await asyncio.to_thread(
             service.amont_objet().definir_policy_bucket, nom_reel, corps.policy, corps.policyJson
         )
+    modifs = corps.model_dump(include={"espaceId", "nom", "classe", "policy"}, exclude_none=True)
+    await depot_bucket.remplacer(ctx, bucketId, bucket.model_copy(update={**modifs, **voulu}))
     await journaliser(
         ctx,
         action="bucket.modification",

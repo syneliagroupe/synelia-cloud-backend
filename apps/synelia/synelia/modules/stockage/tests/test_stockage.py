@@ -1,5 +1,9 @@
 """Stockage : volumes (bloc), buckets (objets), clés S3."""
 
+import pytest
+from synelia.modules.stockage import service
+from synelia_kernel import erreurs
+from synelia_openstack.minio import MinioSimule
 from synelia_testing import connexion_lab, sur_lab_reel
 
 
@@ -298,3 +302,155 @@ async def test_cycle_cle_s3(client_org):
 
     r = await client_org.get("/v1/cles-s3")
     assert r.json()["pagination"]["total"] == 0
+
+
+class _AmontTemoin(MinioSimule):
+    """Relève ce qui part vers le stockage ; `refuse` nomme un appel que l'amont rejette."""
+
+    def __init__(self, refuse: str | None = None) -> None:
+        self.appels: list[tuple] = []
+        self.refuse = refuse
+
+    def _note(self, *appel) -> None:
+        if appel[0] == self.refuse:
+            raise erreurs.amont_indisponible("minio", "refus simulé")
+        self.appels.append(appel)
+
+    def creer_bucket(self, nom, region=None, verrouillable=False):
+        self._note("creer", verrouillable)
+        return super().creer_bucket(nom, region)
+
+    def definir_versioning(self, nom, actif):
+        self._note("versioning", actif)
+
+    def verrouiller_bucket(self, nom, retention_jours):
+        self._note("verrou", retention_jours)
+
+    def repliquer_bucket(self, nom, site, retention_jours=None):
+        self._note("replication", site, retention_jours)
+
+    def arreter_replication(self, nom):
+        self._note("arret_replication")
+
+    def tailles(self):
+        return {self.nom_reel: {"taille_go": 2.5, "objets": 7}} if hasattr(self, "nom_reel") else {}
+
+
+@pytest.fixture
+def amont(monkeypatch):
+    temoin = _AmontTemoin()
+    monkeypatch.setattr(service, "amont_objet", lambda: temoin)
+    return temoin
+
+
+async def _bucket(client, **reglages) -> dict:
+    corps = {
+        "espaceId": await _espace(client),
+        "nom": "sauvegardes",
+        "region": "ABJ",
+        "classe": "chaud",
+        **reglages,
+    }
+    r = await client.post("/v1/buckets", json=corps)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+async def _regler(client, bucket: dict, **reglages):
+    """Comme la console : les quatre champs obligatoires, plus le réglage changé."""
+    base = {c: bucket[c] for c in ("espaceId", "nom", "region", "classe")}
+    return await client.patch(f"/v1/buckets/{bucket['id']}", json={**base, **reglages})
+
+
+async def test_bucket_reglages_portes_a_la_creation(client_org, amont):
+    b = await _bucket(
+        client_org,
+        objectLock={"actif": True, "retentionJours": 35},
+        replication={"cible": "GBM"},
+        accessLogs=True,
+    )
+    assert amont.appels == [
+        ("creer", True),
+        ("versioning", True),
+        ("verrou", 35),
+        ("replication", "GBM", 35),
+    ]
+    assert b["versioning"] is True and b["objectLock"] == {"actif": True, "retentionJours": 35}
+    assert b["accessLogs"] is False  # aucun stockage n'en écrit : la réponse dit l'état réel
+
+
+async def test_bucket_verrou_definitif(client_org, amont):
+    b = await _bucket(client_org)
+    r = await _regler(client_org, b, objectLock={"actif": True, "retentionJours": 35})
+    assert r.status_code == 200 and r.json()["objectLock"]["retentionJours"] == 35
+    assert amont.appels[1:] == [("versioning", True), ("verrou", 35)]
+
+    for refus in (
+        {"objectLock": {"actif": False}},
+        {"objectLock": {"actif": True, "retentionJours": 34}},
+        {"versioning": False},
+    ):
+        r = await _regler(client_org, b, **refus)
+        assert r.status_code == 409, r.text
+    assert len(amont.appels) == 3  # aucun refus n'a atteint l'amont
+
+    r = await _regler(client_org, b, objectLock={"actif": True, "retentionJours": 90})
+    assert r.json()["objectLock"]["retentionJours"] == 90
+
+    r = await _regler(client_org, b, classe="froid")  # un autre réglage garde le verrou
+    assert r.json()["objectLock"]["retentionJours"] == 90 and r.json()["versioning"] is True
+
+
+@pytest.mark.parametrize("verrou", [{"actif": True}, {"actif": True, "retentionJours": 0}])
+async def test_bucket_verrou_sans_duree_refuse(client_org, amont, verrou):
+    b = await _bucket(client_org)
+    assert (await _regler(client_org, b, objectLock=verrou)).status_code == 422
+
+
+async def test_bucket_amont_qui_refuse_ne_change_pas_la_base(client_org, amont):
+    b = await _bucket(client_org)
+    amont.refuse = "verrou"
+    r = await _regler(client_org, b, objectLock={"actif": True, "retentionJours": 35})
+    assert r.status_code == 424
+    r = await client_org.get(f"/v1/buckets/{b['id']}")
+    assert "objectLock" not in r.json()
+
+
+async def test_bucket_replication_s_arrete_par_null(client_org, amont):
+    b = await _bucket(client_org, replication={"cible": "GBM"})
+    r = await _regler(client_org, b, classe="froid")
+    assert r.json()["replication"] == {"cible": "GBM"}
+    r = await _regler(client_org, b, replication=None)
+    assert r.status_code == 200 and "replication" not in r.json()
+    assert amont.appels[-1] == ("arret_replication",)
+    r = await _regler(client_org, b, replication={"cible": "ABJ"})
+    assert r.status_code == 422
+
+
+async def test_bucket_journaux_acces_refuses(client_org, amont):
+    b = await _bucket(client_org)
+    r = await _regler(client_org, b, accessLogs=True)
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+
+
+async def test_buckets_liste_mesuree(client_org, amont):
+    b = await _bucket(client_org)
+    amont.nom_reel = f"{b['orgId']}-sauvegardes".lower().replace("_", "-")
+    r = await client_org.get("/v1/buckets")
+    assert (r.json()["donnees"][0]["tailleGo"], r.json()["donnees"][0]["objets"]) == (2.5, 7)
+
+
+async def test_bucket_nom_reel_en_collision_refuse(client_org, amont):
+    b = await _bucket(client_org, nom="a" * 60)
+    base = {c: b[c] for c in ("espaceId", "region", "classe")}
+    r = await client_org.post("/v1/buckets", json={**base, "nom": "a" * 60 + "b"})
+    assert r.status_code == 409, r.text
+
+
+async def test_bucket_region_non_servie_refusee(client_org, amont):
+    corps = {"espaceId": await _espace(client_org), "nom": "gbm", "classe": "chaud"}
+    r = await client_org.post("/v1/buckets", json={**corps, "region": "GBM"})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+    assert amont.appels == []
+    b = await _bucket(client_org)
+    assert (await _regler(client_org, b, region="GBM")).status_code == 422
