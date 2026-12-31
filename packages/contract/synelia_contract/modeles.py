@@ -6329,12 +6329,6 @@ class WebSslOffresGetResponse(RootModel[list[WebSslOffresGetResponseItem]]):
     root: list[WebSslOffresGetResponseItem]
 
 
-class ServicesServiceManageIdIdentifiantsAdminGetResponse(BaseModel):
-    utilisateur: Annotated[str, Field(examples=["admin"])]
-    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
-    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
-
-
 class BacASable(BaseModel):
     """
     Environnement d’entraînement jetable, sans facturation, pour suivre un parcours sans risque.
