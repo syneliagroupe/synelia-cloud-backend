@@ -50,7 +50,7 @@ source /etc/network/interfaces.d/*
 S
 echo 'postfix postfix/main_mailer_type select Local only' | debconf-set-selections
 echo "postfix postfix/mailname string $NOM.lab.internal" | debconf-set-selections
-apt-get install -qy -o Dpkg::Options::=--force-confold \
+apt-get install -qy --no-install-recommends -o Dpkg::Options::=--force-confold \
   pve-manager ifupdown2 postfix open-iscsi dnsmasq libpve-network-perl nftables iptables
 systemctl disable --now dnsmasq 2>/dev/null || true   # le SDN lance le sien, un par zone
 rm -f /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources
