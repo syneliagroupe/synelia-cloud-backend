@@ -79,6 +79,9 @@ class FauxProxmox:
     async def instantane_utilisable(self, vm_id, ref):
         return ref == "pbs:backup/vm/101/1"
 
+    async def taille_instantane(self, vm_id, ref):
+        return 2.5
+
 
 @pytest.fixture
 def pve(monkeypatch):

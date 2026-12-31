@@ -102,7 +102,7 @@ class VmSimulee:
 
     def instantane(self, vm_id: str, nom: str) -> str:
         self._vm(vm_id)
-        ref = f"snap-{nouvel_id()[:8]}"
+        ref = f"snap-{nouvel_id()[-12:]}"  # même raison que `creer`
         self._instantanes[ref] = vm_id
         return ref
 

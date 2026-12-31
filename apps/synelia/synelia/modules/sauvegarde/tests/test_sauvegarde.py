@@ -1,16 +1,17 @@
 """Tests du module Sauvegarde : plans, points, restaurations, conformité 3-2-1."""
 
 
-def _plan(valeur: str = "vm-app-01") -> dict:
+def _plan(valeur: str, type_: str = "ressource", **champs) -> dict:
     return {
         "nom": "sauvegarde-prod",
-        "scope": {"type": "ressource", "valeur": valeur},
+        "scope": {"type": type_, "valeur": valeur},
         "frequence": "quotidien",
         "mode": "complete",
         "retentionJours": 30,
         "immutable": True,
         "destinations": [{"type": "local"}, {"type": "autre_site"}],
         "chiffrement": {"mode": "synelia"},
+        **champs,
     }
 
 
@@ -49,13 +50,18 @@ async def _creer_vm(client_org, espace_id: str, nom: str) -> str:
     return next(v["id"] for v in vms if v["nom"] == nom)
 
 
+async def _vm(client_org, nom: str = "vm-app-01") -> str:
+    return await _creer_vm(client_org, await _espace(client_org), nom)
+
+
 async def test_cycle_plan_sauvegarde(client_org):
-    r = await client_org.post("/v1/sauvegarde/plans", json=_plan())
+    corps = _plan(await _vm(client_org))
+    r = await client_org.post("/v1/sauvegarde/plans", json=corps)
     assert r.status_code == 201, r.text
     plan = r.json()
     assert plan["nom"] == "sauvegarde-prod" and plan["ressourcesProtegees"] == 1
 
-    dup = await client_org.post("/v1/sauvegarde/plans", json=_plan())
+    dup = await client_org.post("/v1/sauvegarde/plans", json=corps)
     assert dup.status_code == 409
 
     r = await client_org.get("/v1/sauvegarde/plans")
@@ -64,7 +70,7 @@ async def test_cycle_plan_sauvegarde(client_org):
     plan_id = plan["id"]
 
     r = await client_org.patch(
-        f"/v1/sauvegarde/plans/{plan_id}", json={**_plan(), "nom": "sauvegarde-prod-v2"}
+        f"/v1/sauvegarde/plans/{plan_id}", json={**corps, "nom": "sauvegarde-prod-v2"}
     )
     assert r.status_code == 200 and r.json()["nom"] == "sauvegarde-prod-v2"
 
@@ -90,7 +96,7 @@ async def test_execution_creer_point_et_verification(client_org):
     points = r.json()["donnees"]
     assert len(points) == 1
     point = points[0]
-    assert point["planId"] == plan_id and point["verifie"] is False
+    assert point["planId"] == plan_id and point["verifie"] is True
 
     r = await client_org.post(f"/v1/sauvegarde/points/{point['id']}/verification")
     assert r.status_code == 202, r.text
@@ -100,18 +106,18 @@ async def test_execution_creer_point_et_verification(client_org):
     assert all(p["verifie"] for p in r.json()["donnees"])
 
 
-async def test_execution_sans_ressource_reelle_echoue_honnetement(client_org):
-    """Ni VM identifiable ni volume Cinder attaché (scope qui ne désigne rien de réel) :
-    échec honnête et actionnable, plus jamais l'erreur de catalogue de service confuse
-    provoquée par l'ancien `hasattr(c, "backup")`, structurellement toujours vrai."""
-    r = await client_org.post("/v1/sauvegarde/plans", json=_plan(valeur="rien-de-connu"))
-    plan_id = r.json()["id"]
-
-    r = await client_org.post(f"/v1/sauvegarde/plans/{plan_id}/execution")
-    assert r.status_code == 202, r.text
-    travail = r.json()
-    assert travail["statut"] == "failed", travail
-    assert "aucune vm" in travail["erreur"]["message"].lower()
+async def test_plans_irrealisables_refuses(client_org):
+    vm_id = await _vm(client_org)
+    for corps, champ in [
+        (_plan("rien-de-connu"), "scope.valeur"),
+        (_plan("rien-de-connu", "espace"), "scope.valeur"),
+        (_plan("svc-1", "service"), "scope.type"),
+        (_plan(vm_id, frequence="continu"), "frequence"),
+        (_plan(vm_id, retentionJours=0), "retentionJours"),
+        (_plan(vm_id, fenetre="25:00-04:00"), "fenetre"),
+    ]:
+        r = await client_org.post("/v1/sauvegarde/plans", json=corps)
+        assert r.status_code == 422 and champ in r.json()["erreur"]["champs"], r.text
 
 
 async def test_restauration(client_org):
@@ -122,12 +128,11 @@ async def test_restauration(client_org):
     await client_org.post(f"/v1/sauvegarde/plans/{plan_id}/execution")
     point = (await client_org.get("/v1/sauvegarde/points")).json()["donnees"][0]
 
-    corps = {
-        "pointId": point["id"],
-        "cible": "nouvelle_ressource",
-        "nomCible": "vm-recupere",
-        "granularite": "fichiers",
-    }
+    corps = {"pointId": point["id"], "cible": "origine", "granularite": "complete"}
+    # Ce qui écraserait la machine d'origine sans le dire est refusé.
+    for refuse in ({"cible": "nouvelle_ressource"}, {"granularite": "fichiers"}):
+        r = await client_org.post("/v1/sauvegarde/restaurations", json={**corps, **refuse})
+        assert r.status_code == 422, r.text
     r = await client_org.post("/v1/sauvegarde/restaurations", json=corps)
     assert r.status_code == 202, r.text
     assert r.json()["type"] == "backup.restore"
@@ -141,7 +146,7 @@ async def test_restauration(client_org):
 
 
 async def test_conformite_calculee_depuis_plans_points(client_org):
-    await client_org.post("/v1/sauvegarde/plans", json=_plan())
+    await client_org.post("/v1/sauvegarde/plans", json=_plan(await _vm(client_org)))
     # plan créé sans exécution → pas de point → non protégé (données réelles, aucune valeur inventée)
     r = await client_org.get("/v1/sauvegarde/conformite")
     assert r.status_code == 200, r.text
@@ -152,7 +157,7 @@ async def test_conformite_calculee_depuis_plans_points(client_org):
 
 
 async def test_supprimer_plan_avec_confirmation(client_org):
-    r = await client_org.post("/v1/sauvegarde/plans", json=_plan())
+    r = await client_org.post("/v1/sauvegarde/plans", json=_plan(await _vm(client_org)))
     plan_id = r.json()["id"]
 
     r = await client_org.delete(

@@ -162,31 +162,32 @@ class ExecuteurExpiration(Executeur):
             raise RuntimeError(f"Copies expirées non supprimées : {', '.join(self.echecs)}")
 
     async def _supprimer(self, ctx: Contexte, r: Ressource, cible: str, geste: Any) -> None:
-        nom, type_, id_, org_id = f"{r.nom}", r.type, r.id, r.org_id
-        vue = contexte_pour(ctx, org_id or "")
+        vue = contexte_pour(ctx, r.org_id or "")
         try:
-            await geste(vue)
-            await journaliser(
-                vue,
-                action="sauvegarde.copie.expiration",
-                cible_type=type_,
-                cible_id=id_,
-                cible=nom,
-                details={"origine": "planification", "copie": cible},
-                org_id=org_id,
-            )
+            # Point de sauvegarde, pas `rollback` : il périmerait les lignes déjà lues.
+            async with ctx.session.begin_nested():
+                await geste(vue)
+                await journaliser(
+                    vue,
+                    action="sauvegarde.copie.expiration",
+                    cible_type=r.type,
+                    cible_id=r.id,
+                    cible=r.nom,
+                    details={"origine": "planification", "copie": cible},
+                    org_id=r.org_id,
+                )
             await ctx.session.commit()
         except Exception as exc:  # noqa: BLE001 — une copie en échec ne prive pas les autres
-            await ctx.session.rollback()
             log.error("sauvegarde.expiration_echouee", cible=cible, exc_info=True)
-            self.echecs.append(f"{nom} {cible} ({exc})")
+            self.echecs.append(f"{r.nom} {cible} ({exc})")
 
     async def _points(self, ctx: Contexte, quand: datetime) -> None:
         plans = {r.id for r in await _lignes(ctx, service.depot.type, actives=False)}
+        en_vol = set(await _en_vol(ctx, ("backup.restore",)))
         restaures = {
             r.donnees["pointId"]
             for r in await _lignes(ctx, service.restaurations.type, actives=False)
-            if r.id in set(await _en_vol(ctx, ("backup.restore",)))
+            if r.id in en_vol
         }
         groupes: dict[tuple[str, str], list[Ressource]] = defaultdict(list)
         for r in await _lignes(ctx, service.points.type, actives=False):

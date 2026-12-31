@@ -187,8 +187,9 @@ def plan_vers_modele(
 
 
 # ── copies chez le socle ─────────────────────────────────────────────────────
-# Une copie est un dict JSON (contexte du travail, puis secrets du point) : soit `image_id`
-# (machine entière), soit `snapshot_ids` + `volume_ids` (disques de données, Cinder).
+# Une copie est un dict JSON (contexte du travail, puis secrets du point) : `image_id` (la
+# machine), et `snapshot_ids` + `volume_ids` pour ses volumes de données quand le socle les tient
+# à part (Cinder). Un point d'avant peut n'avoir que les seconds.
 
 
 async def _instantanes_de_volume(ctx: Contexte, espace_id: str) -> bool:
@@ -229,7 +230,15 @@ async def _copier(
     ctx: Contexte, plan: m.PlanSauvegarde, cible: m.Vm | m.Volume, noter: Any
 ) -> None:
     """Crée la copie de `cible`. `noter` l'inscrit dans le travail dès qu'une partie existe."""
-    copie: dict[str, Any] = {"cible_id": cible.id, "cible_nom": cible.nom, "taille_go": 0.0}
+    copie: dict[str, Any] = {
+        "cible_id": cible.id,
+        "cible_nom": cible.nom,
+        "type": "volume" if isinstance(cible, m.Volume) else "vm",
+        "nature": "snapshot",
+        "taille_go": 0.0,
+        "snapshot_ids": [],
+        "volume_ids": [],
+    }
     nom = f"backup-{plan.nom}-{nouvel_id()[-8:]}"
     separables = await _instantanes_de_volume(ctx, cible.espaceId)
     if isinstance(cible, m.Volume):
@@ -240,44 +249,39 @@ async def _copier(
                 "volume_detache",
             )
     else:
+        # Sur Proxmox, les volumes sont des disques de la machine : sa copie les contient.
         attaches = await depot_volume.tous(ctx, filtre=lambda v: v.attachedTo == cible.id)
         volumes = attaches if separables else []
-    if volumes:
-        copie |= {"type": "volume", "nature": "snapshot", "snapshot_ids": [], "volume_ids": []}
-        for vol in volumes:
-            snap = await asyncio.to_thread(
-                amont_cinder().creer_snapshot,
-                await volume_id_reel(ctx, vol.id),
-                nom,
-                identifiants=await identifiants_espace(ctx, vol.espaceId),
-            )
-            copie["snapshot_ids"].append(snap["id"])
-            copie["volume_ids"].append(vol.id)
-            copie["taille_go"] += float(vol.tailleGo)
-            await noter(copie)
-        return
-    # Sans volume de données (la quasi-totalité du parc), ou sur Proxmox : la machine entière.
-    p = await pilote_vm(ctx, cible.espaceId)
-    p.exiger(v_port.INSTANTANE, "Sauvegarde par instantané")
-    sid = await serveur_id_vm(ctx, cible.id)
-    image_id = await p.sauvegarder(sid, nom)
-    # Sur Proxmox sans stockage de sauvegarde, la copie est un instantané sur le même disque.
-    local = p.type == "proxmox" and ":" not in image_id
-    copie |= {
-        "type": "vm",
-        "nature": "snapshot" if local else "complete",
-        "image_id": image_id,
-    }
-    await noter(copie)
-    copie["taille_go"] = await p.taille_instantane(sid, image_id) or 0.0
-    await noter(copie)
+        p = await pilote_vm(ctx, cible.espaceId)
+        p.exiger(v_port.INSTANTANE, "Sauvegarde par instantané")
+        sid = await serveur_id_vm(ctx, cible.id)
+        copie["image_id"] = await p.sauvegarder(sid, nom)
+        await noter(copie)
+        # Sur Proxmox sans stockage de sauvegarde, la copie est un instantané sur le même disque.
+        if p.type != "proxmox" or ":" in copie["image_id"]:
+            copie["nature"] = "complete"
+        copie["taille_go"] = await p.taille_instantane(sid, copie["image_id"]) or 0.0
+        await noter(copie)
+    for vol in volumes:
+        snap = await asyncio.to_thread(
+            amont_cinder().creer_snapshot,
+            await volume_id_reel(ctx, vol.id),
+            nom,
+            identifiants=await identifiants_espace(ctx, vol.espaceId),
+        )
+        copie["snapshot_ids"].append(snap["id"])
+        copie["volume_ids"].append(vol.id)
+        copie["taille_go"] += float(vol.tailleGo)
+        await noter(copie)
 
 
 async def _copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
     if copie.get("image_id"):
         espace_id, sid = await _machine(ctx, copie["cible_id"])
-        return await (await pilote_vm(ctx, espace_id)).instantane_utilisable(sid, copie["image_id"])
-    if not copie.get("snapshot_ids"):
+        p = await pilote_vm(ctx, espace_id)
+        if not await p.instantane_utilisable(sid, copie["image_id"]):
+            return False
+    elif not copie.get("snapshot_ids"):
         return False
     for snap, vol in zip(copie["snapshot_ids"], copie["volume_ids"], strict=True):
         statut = await asyncio.to_thread(
@@ -292,24 +296,28 @@ async def _copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
 
 async def _supprimer_copie(ctx: Contexte, copie: dict[str, Any]) -> None:
     """Lève si le socle refuse : oublier une copie qui existe encore la rendrait introuvable et
-    son stockage perdu. Une copie déjà absente est un succès."""
-    try:
-        if copie.get("image_id"):
-            espace_id, sid = await _machine(ctx, copie["cible_id"])
-            await (await pilote_vm(ctx, espace_id)).supprimer_instantane(sid, copie["image_id"])
-        for snap, vol in zip(
-            copie.get("snapshot_ids") or [], copie.get("volume_ids") or [], strict=True
-        ):
-            await asyncio.to_thread(
-                amont_cinder().supprimer_snapshot,
-                snap,
-                identifiants=await _identifiants(ctx, await _espace_du_volume(ctx, vol)),
-            )
-    except erreurs.AppError as exc:
-        if exc.statut != 404:
-            raise
-    except Exception as exc:
-        raise erreurs.amont_indisponible("sauvegarde", f"Suppression refusée : {exc}") from exc
+    son stockage perdu. Une partie déjà absente est un succès, et n'empêche pas les autres."""
+
+    async def supprimer(geste: Any) -> None:
+        try:
+            await geste
+        except erreurs.AppError as exc:
+            if exc.statut != 404:
+                raise
+        except Exception as exc:
+            raise erreurs.amont_indisponible("sauvegarde", f"Suppression refusée : {exc}") from exc
+
+    if copie.get("image_id"):
+        espace_id, sid = await _machine(ctx, copie["cible_id"])
+        p = await pilote_vm(ctx, espace_id)
+        await supprimer(p.supprimer_instantane(sid, copie["image_id"]))
+    for snap, vol in zip(
+        copie.get("snapshot_ids") or [], copie.get("volume_ids") or [], strict=True
+    ):
+        identifiants = await _identifiants(ctx, await _espace_du_volume(ctx, vol))
+        await supprimer(
+            asyncio.to_thread(amont_cinder().supprimer_snapshot, snap, identifiants=identifiants)
+        )
 
 
 async def copie_du_point(ctx: Contexte, point: m.PointRestauration) -> dict[str, Any]:
@@ -431,14 +439,12 @@ class ExecuteurSauvegarde(Executeur):
         plan = await depot.obtenir(ctx, travail.cible_id or "")
         for copie in travail.contexte.get("copies") or []:
             point = _point(plan, copie)
-            secrets = (
-                {"image_id": copie["image_id"]}
-                if copie.get("image_id")
-                else {
-                    "snapshot_ids": json.dumps(copie["snapshot_ids"]),
-                    "volume_ids": json.dumps(copie["volume_ids"]),
-                }
-            )
+            secrets = {
+                "snapshot_ids": json.dumps(copie["snapshot_ids"]),
+                "volume_ids": json.dumps(copie["volume_ids"]),
+            }
+            if copie.get("image_id"):
+                secrets["image_id"] = copie["image_id"]
             await points.creer(ctx, point, secrets=secrets)
             if await depot_vms.trouver(ctx, point.resourceId):
                 await depot_vms.modifier(
@@ -564,7 +570,8 @@ class ExecuteurRestauration(Executeur):
             return "Copie retrouvée et utilisable."
         if index != 1:
             return None
-        if copie["image_id"]:
+        messages = []
+        if copie["image_id"] and not travail.contexte.get("machine_restauree"):
             vm = await depot_vms.trouver(ctx, point.resourceId)
             if vm is None:
                 raise erreurs.conflit(
@@ -575,8 +582,13 @@ class ExecuteurRestauration(Executeur):
             await (await pilote_vm(ctx, vm.espaceId)).restaurer(
                 await serveur_id_vm(ctx, vm.id), copie["image_id"]
             )
-            return f"Machine {vm.nom} restaurée."
-        return await self._restaurer_volumes(ctx, travail, copie)
+            messages.append(f"Machine {vm.nom} restaurée.")
+            # Un volume en échec se reprend sans remonter la machine une seconde fois.
+            travail.contexte = {**travail.contexte, "machine_restauree": True}
+            await ctx.session.commit()
+        if copie["snapshot_ids"]:
+            messages.append(await self._restaurer_volumes(ctx, travail, copie))
+        return " ".join(messages)
 
     async def _restaurer_volumes(
         self, ctx: Contexte, travail: Travail, copie: dict[str, Any]

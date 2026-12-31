@@ -24,7 +24,7 @@ from synelia_kernel.config import reglages
 from synelia_kernel.dates import iso, maintenant
 from synelia_kernel.ids import nouvel_id
 
-CYCLE, RELANCES, RELEVE, SSL, ALERTES = PLANIFICATIONS
+CYCLE, RELANCES, RELEVE, SSL, ALERTES, *_ = PLANIFICATIONS
 
 
 def _le(*a: int) -> datetime:
@@ -145,7 +145,13 @@ async def test_facturation_eteinte_par_defaut(client, courriels):
     assert reglages().facturation_auto is False
     await _passer(_le(2026, 12, 31, 14))
     types = {t.type for t in await _passer(_le(2027, 1, 1, 7))}
-    assert types == {"metrologie.releve", "web.ssl.renouvellement_auto", "supervision.alertes"}
+    assert types == {
+        "metrologie.releve",
+        "web.ssl.renouvellement_auto",
+        "supervision.alertes",
+        "backup.planifier",
+        "backup.expiration",
+    }
     assert await _factures("2026-12") == [] and courriels == []
 
 
@@ -188,7 +194,7 @@ async def test_temporal_recoit_le_travail(client, monkeypatch):
     monkeypatch.setattr(temporal, "lancer", _lancer)
     await planification.passer(_le(2026, 12, 31, 14))
     await planification.passer(_le(2026, 12, 31, 15))
-    assert lances == ["metrologie.releve", "supervision.alertes"]
+    assert lances == ["metrologie.releve", "supervision.alertes", "backup.planifier"]
 
 
 # ── cycle mensuel ────────────────────────────────────────────────────────────
