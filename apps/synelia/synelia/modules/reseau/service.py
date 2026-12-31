@@ -145,6 +145,36 @@ async def reserver_ip_amont(ctx: Contexte, espace_id: str) -> dict[str, str]:
     return {"id": ip["id"], "adresse": ip.get("adresse") or await prochaine_ip(ctx, espace_id)}
 
 
+async def reserver_ip(ctx: Contexte, espace_id: str, **champs) -> tuple[m.IpPublique, str]:
+    """Réserve une IP publique **et l'inscrit**, puis valide : `(ligne, id amont)`. Dès le
+    retour, aucune autre réservation ne peut tirer cette adresse, même si la suite dure des
+    minutes. `champs` : le reste de `IpPublique` (`ptr`, `attachedTo`, `attachedLabel`…). Un
+    appelant qui échoue ensuite la rend par `rendre_ip`."""
+    amont_ip = await reserver_ip_amont(ctx, espace_id)
+    ip = m.IpPublique(id=nouvel_id(), espaceId=espace_id, adresse=amont_ip["adresse"], **champs)
+    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": amont_ip["id"]})
+    await ctx.session.commit()
+    return ip, amont_ip["id"]
+
+
+async def ip_de_plateforme(ctx: Contexte, ip: m.IpPublique) -> bool:
+    """L'adresse a été réservée par le portail pour une passerelle VPN ou un répartiteur."""
+    if not ip.attachedTo:
+        return False
+    if await depot_vpn.trouver(ctx, ip.attachedTo) is not None:
+        return True
+    if await depot_lb.trouver(ctx, ip.attachedTo) is None:
+        return False
+    return (await depot_lb.secrets(ctx, ip.attachedTo)).get("lb_ip_id") == ip.id
+
+
+async def rendre_ip(ctx: Contexte, ip_id: str) -> None:
+    """Libère l'IP amont et retire sa ligne ; sans effet si elle n'existe plus."""
+    if await depot_ip.trouver(ctx, ip_id) is not None:
+        await liberer_ip_amont(ctx, ip_id)
+        await depot_ip.supprimer(ctx, ip_id)
+
+
 async def _ip_amont(ctx: Contexte, ip_id_local: str):
     secrets = await depot_ip.secrets(ctx, ip_id_local)
     ip = await depot_ip.obtenir(ctx, ip_id_local)
@@ -203,7 +233,9 @@ async def associer_ip_amont(
         secrets_lb = await depot_lb.secrets(ctx, cible_id)
         lb_id = secrets_lb.get("octavia_lb_id")
         if not lb_id:
-            return None
+            raise erreurs.non_porte(
+                "Sur ce socle, l'adresse d'un load balancer se choisit à sa création (exposition)."
+            )
         return await asyncio.to_thread(amont().associer_ip_flottante_lb_existante, fid, lb_id)
     from synelia.modules.vms.service import serveur_id
 
@@ -355,10 +387,7 @@ async def supprimer_lb_amont(ctx: Contexte, lb_id_local: str) -> None:
         if p := await pilote_lb(ctx, lb.espaceId):
             await p.supprimer(secrets)
         if ip_id := secrets.get("lb_ip_id"):
-            try:
-                await depot_ip.supprimer(ctx, ip_id)
-            except erreurs.AppError:
-                pass
+            await rendre_ip(ctx, ip_id)
         return
     oid = secrets.get("octavia_lb_id")
     if oid:
@@ -540,24 +569,11 @@ class ExecuteurLbCreate(Executeur):
         """Proxmox : une VM Traefik qui relit routeurs et membres sur le portail. L'adresse
         publique est inscrite avant la création (longue) pour qu'aucune autre réservation
         ne la tire entre-temps."""
-        from synelia.cibles import adresse_libre
-
-        sec = {"traefik_jeton": token_urlsafe(32), "lb_adresse": ""}
+        sec = {"traefik_jeton": token_urlsafe(32), "lb_adresse": "", "lb_ip_id": ""}
         if lb.exposure == "public":
-            adresse = await adresse_libre(ctx, lb.espaceId)
-            if adresse is None:
-                raise erreurs.conflit(
-                    "Plus aucune adresse libre dans les plages de ce socle pour le load balancer.",
-                    "plages_epuisees",
-                )
-            ip = m.IpPublique(
-                id=nouvel_id(),
-                espaceId=lb.espaceId,
-                adresse=adresse.partition("/")[0],
-                attachedTo=lb.id,
-                attachedLabel="Load balancer",
+            ip, adresse = await reserver_ip(
+                ctx, lb.espaceId, attachedTo=lb.id, attachedLabel="Load balancer"
             )
-            await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": adresse})
             sec |= {"lb_adresse": adresse, "lb_ip_id": ip.id}
         await depot_lb.definir_secrets(ctx, lb.id, sec)
         res = await p.creer(await spec_traefik(ctx, lb, sec))
