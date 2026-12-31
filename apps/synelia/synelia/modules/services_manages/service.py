@@ -615,7 +615,7 @@ def vers_utilisateur(u: Utilisateur) -> m.Utilisateur:
         lastLoginAt=u.dernier_login_le,
         orgId=u.org_active_id,
         fonction=u.fonction,
-        statut=u.statut if u.statut in {"actif", "invite", "suspendu"} else "actif",
+        statut=u.statut if u.statut in {"actif", "suspendu"} else "invite",
     )
 
 

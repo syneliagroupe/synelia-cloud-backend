@@ -519,3 +519,22 @@ async def test_notifier_organisation(client):
     )
     assert r.status_code == 200, r.text
     assert "destinataires" in r.json()
+
+
+async def test_membres_d_une_organisation_dont_l_adresse_n_est_pas_verifiee(client):
+    r = await client.post(
+        "/v1/auth/inscription",
+        json={
+            "email": "neuf@client.example",
+            "nom": "Neuf",
+            "motDePasse": "Inscription!2026",
+            "organisation": {"nom": "Organisation neuve", "pays": "CI"},
+            "accepteConditions": True,
+        },
+    )
+    assert r.status_code < 300, r.text
+    orgs = (await client.get("/v1/organisations")).json()["donnees"]
+    oid = next(o["id"] for o in orgs if o["nom"] == "Organisation neuve")
+    r = await client.get(f"/v1/admin/organisations/{oid}/membres")
+    assert r.status_code == 200, r.text
+    assert [x["utilisateur"]["statut"] for x in r.json()] == ["invite"]

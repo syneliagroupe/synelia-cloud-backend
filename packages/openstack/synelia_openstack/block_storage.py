@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from synelia_kernel.ids import nouvel_id
+from synelia_kernel.marque import marque_courante, porte
 
 
 class BlockStorageSimule:
@@ -64,6 +65,9 @@ class BlockStorageSimule:
     def statut_snapshot(self, snapshot_id: str, identifiants: dict[str, Any] | None = None) -> str:
         return "available"
 
+    def supprimer_marques(self, marque: str, projet_id: str | None = None) -> None:
+        return None
+
 
 class BlockStorageOpenStack(BlockStorageSimule):
     def _c(self):  # type: ignore[no-untyped-def]
@@ -91,9 +95,35 @@ class BlockStorageOpenStack(BlockStorageSimule):
             size=kw.get("taille_go", 10),
             name=kw.get("nom"),
             volume_type=kw.get("classe"),
+            metadata={"synelia_travail": marque_courante.get() or ""},
         )
-        v = c.block_storage.wait_for_status(v, "available", wait=600)
+        v = self._attendre_ou_retirer(c, v, c.block_storage.delete_volume)
         return {"id": v.id, "statut": v.status, "taille_go": v.size}
+
+    def _attendre_ou_retirer(self, c: Any, objet: Any, retirer: Any) -> Any:
+        """Cinder accepte la demande avant de chercher la place. En échec, l'appelant n'aura
+        jamais l'identifiant : ce qui est né en erreur est retiré ici."""
+        try:
+            return c.block_storage.wait_for_status(objet, "available", wait=600)
+        except Exception as exc:
+            try:
+                retirer(objet.id, ignore_missing=True)
+            except Exception:  # noqa: BLE001, S110 — l'erreur d'origine prime
+                pass
+            from synelia_openstack.erreurs import traduire
+
+            raise traduire(exc, "Volume") from None
+
+    def supprimer_marques(self, marque: str, projet_id: str | None = None) -> None:
+        """Supprime les volumes nés sous cette marque, détachés d'abord."""
+        c = self._c()
+        if not projet_id or not c.has_service("block-storage"):
+            return
+        for v in list(c.block_storage.volumes(all_projects=True, project_id=projet_id)):
+            if porte((v.metadata or {}).get("synelia_travail"), marque):
+                for a in v.attachments or []:
+                    self.detacher(v.id, a["server_id"])
+                self.supprimer(v.id)
 
     def attacher(
         self,
@@ -168,7 +198,7 @@ class BlockStorageOpenStack(BlockStorageSimule):
         # chemin de sauvegarde réel inutilisable dans le cas même qu'il est censé couvrir.
         c = self._connexion(identifiants)
         snap = c.block_storage.create_snapshot(volume_id=volume_id, name=nom, force=True)
-        snap = c.block_storage.wait_for_status(snap, "available", wait=600)
+        snap = self._attendre_ou_retirer(c, snap, c.block_storage.delete_snapshot)
         return {"id": snap.id, "statut": snap.status}
 
     def supprimer_snapshot(
@@ -195,7 +225,7 @@ class BlockStorageOpenStack(BlockStorageSimule):
         # Cinder sait créer un volume neuf directement à partir d'un instantané.
         c = self._connexion(identifiants)
         v = c.block_storage.create_volume(snapshot_id=snapshot_id, name=nom)
-        v = c.block_storage.wait_for_status(v, "available", wait=600)
+        v = self._attendre_ou_retirer(c, v, c.block_storage.delete_volume)
         return {"id": v.id, "statut": v.status, "taille_go": v.size}
 
     def statut_snapshot(self, snapshot_id: str, identifiants: dict[str, Any] | None = None) -> str:

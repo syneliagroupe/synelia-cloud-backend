@@ -60,6 +60,8 @@ class Reglages(BaseSettings):
     os_application_credential_id: str | None = None
     os_application_credential_secret: str | None = None
     os_region: str = "RegionOne"
+    # Hôte public de la console noVNC ; vide : l'adresse donnée par Nova.
+    os_console_hote: str = "console.synelia.dev01.ovh.smile.ci"
     os_endpoint_overrides: dict[str, str] = Field(default_factory=dict)
     # Magnum/CAPI : la création de cluster exige de poser des application credentials
     # imbriquées — interdit quand le backend s'authentifie déjà via une AC Keystone.

@@ -258,3 +258,98 @@ def test_ip_publique_sur_la_carte_principale(monkeypatch):
     monkeypatch.setattr(fabrique, "connexion", lambda: c)
     assert IdentiteOpenStack().associer_ip_flottante("ip", "vm") == "203.0.113.9"
     assert pose == {"port": "principale"}
+
+
+@pytest.mark.parametrize("etat", ["SHUTOFF", "ACTIVE"])
+def test_restauration_attend_l_etat_de_depart(monkeypatch, etat):
+    """Nova rend éteinte une machine qui l'était : attendre `ACTIVE` échouait au bout de 10 min."""
+    attendus = []
+    nova = SimpleNamespace(
+        get_server=lambda _i: SimpleNamespace(status=etat),
+        rebuild_server=lambda *_a: None,
+        wait_for_server=lambda _s, status, wait: attendus.append(status),
+    )
+    monkeypatch.setattr(ComputeOpenStack, "_c", lambda _s: SimpleNamespace(compute=nova))
+    ComputeOpenStack().restaurer("srv", "img")
+    assert attendus == [etat]
+
+
+def test_console_d_un_openstack_declare_garde_son_adresse(monkeypatch):
+    from synelia_openstack import fabrique
+
+    url = "http://10.0.0.5:6080/vnc_lite.html?path=%3Ftoken%3Dabc"
+    nova = SimpleNamespace(create_console=lambda _i, console_type: {"url": url})
+    monkeypatch.setattr(ComputeOpenStack, "_c", lambda _s: SimpleNamespace(compute=nova))
+    publique = ComputeOpenStack().console("srv")
+    assert publique.startswith("https://console.") and publique.endswith("?path=%3Ftoken%3Dabc")
+    with fabrique.sur(fabrique.ConfigOpenStack("https://autre:5000", "id", "secret")):
+        assert ComputeOpenStack().console("srv") == url
+
+
+def test_projet_supprime_avec_tout_ce_qui_en_depend(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from synelia_openstack.identite import IdentiteOpenStack
+
+    c = MagicMock()
+    c.network.routers.return_value = [SimpleNamespace(id="rtr")]
+    c.network.networks.return_value = [SimpleNamespace(id="net")]
+    c.network.security_groups.return_value = ["sg"]
+    monkeypatch.setattr(IdentiteOpenStack, "_conn", lambda _s: c)
+    IdentiteOpenStack().supprimer_projet("proj")
+    c.network.delete_router.assert_called_once()
+    c.network.delete_network.assert_called_once_with("net", ignore_missing=True)
+    c.network.delete_security_group.assert_called_once_with("sg", ignore_missing=True)
+    c.identity.delete_user.assert_called_once()
+    c.identity.delete_project.assert_called_once()
+    # Projet déjà parti : rien à lister sous un identifiant inconnu.
+    c.identity.find_project.return_value = None
+    IdentiteOpenStack().supprimer_projet("proj")
+    c.identity.delete_project.assert_called_once()
+
+
+def test_marques_load_balancer_et_volume(monkeypatch):
+    """Ce qu'un travail interrompu a créé hors de Nova se retrouve par sa marque, pas le reste."""
+    from unittest.mock import MagicMock
+
+    from synelia_openstack.block_storage import BlockStorageOpenStack
+    from synelia_openstack.network import NetworkOpenStack
+
+    c = MagicMock()
+    lb = {"vip_port_id": "port"}
+    c.load_balancer.load_balancers.return_value = [
+        SimpleNamespace(id="lb1", description="t1/1", **lb),
+        SimpleNamespace(id="lb2", description="t10/1", **lb),
+    ]
+    c.load_balancer.find_load_balancer.return_value = None
+    c.network.ips.return_value = ["fip"]
+    monkeypatch.setattr(NetworkOpenStack, "_c", lambda _s: c)
+    NetworkOpenStack().supprimer_marques("t1", "projet")
+    c.load_balancer.delete_load_balancer.assert_called_once_with(
+        "lb1", cascade=True, ignore_missing=True
+    )
+    c.network.delete_ip.assert_called_once()
+
+    c.block_storage.volumes.return_value = [
+        SimpleNamespace(
+            id="v1", metadata={"synelia_travail": "t1/0"}, attachments=[{"server_id": "s"}]
+        ),
+        SimpleNamespace(id="v2", metadata={}, attachments=[]),
+    ]
+    monkeypatch.setattr(BlockStorageOpenStack, "_c", lambda _s: c)
+    BlockStorageOpenStack().supprimer_marques("t1", "projet")
+    c.compute.delete_volume_attachment.assert_called_once()
+    c.block_storage.delete_volume.assert_called_once_with("v1", ignore_missing=True)
+
+
+def test_volume_ne_en_erreur_est_retire(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from synelia_openstack.block_storage import BlockStorageOpenStack
+
+    c = MagicMock()
+    c.block_storage.wait_for_status.side_effect = RuntimeError("volume en erreur")
+    monkeypatch.setattr(BlockStorageOpenStack, "_c", lambda _s: c)
+    with pytest.raises(erreurs.AppError):
+        BlockStorageOpenStack().creer_volume(nom="v", taille_go=1)
+    c.block_storage.delete_volume.assert_called_once()

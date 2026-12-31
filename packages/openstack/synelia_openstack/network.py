@@ -5,9 +5,12 @@ l'implémentation par `fournisseur(XxxSimule, XxxOpenStack)`."""
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
+from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
+from synelia_kernel.marque import marque_courante, porte
 
 from synelia_openstack import octavia
 
@@ -69,6 +72,9 @@ class NetworkSimule:
             lb["fip_id"] = fip.get("id")
             lb["fip_adresse"] = fip.get("adresse")
         return lb
+
+    def supprimer_marques(self, marque: str, projet_id: str | None = None) -> None:
+        return None
 
     def supprimer_load_balancer(self, lb_id: str) -> None:
         return None
@@ -261,7 +267,11 @@ class NetworkOpenStack(NetworkSimule):
     ) -> dict[str, Any]:
         c = self._c()
         lb = c.load_balancer.create_load_balancer(
-            name=nom, vip_network_id=reseau_id, project_id=projet_id
+            name=nom,
+            vip_network_id=reseau_id,
+            project_id=projet_id,
+            # Retrouvé par `supprimer_marques` : l'appelant n'a l'identifiant qu'à la fin.
+            description=marque_courante.get() or "",
         )
         vip = lb.vip_address
         lb = self._attendre_actif(c, lb.id)
@@ -277,8 +287,6 @@ class NetworkOpenStack(NetworkSimule):
         # en 65 s, un rien au-delà de l'ancien `wait=60`). Échouer franchement ici permet au
         # travail de se marquer `failed` et d'être rejoué proprement, plutôt qu'un « faux succès ».
         if statut != "ACTIVE":
-            from synelia_kernel import erreurs
-
             raise erreurs.amont_indisponible(
                 "octavia",
                 f"Le load balancer amont n'a pas atteint l'état ACTIVE à temps "
@@ -298,8 +306,6 @@ class NetworkOpenStack(NetworkSimule):
             lb = self._attendre_actif(c, lb.id)
             statut = lb.provisioning_status
             if statut != "ACTIVE":
-                from synelia_kernel import erreurs
-
                 raise erreurs.amont_indisponible(
                     "octavia",
                     f"L'écouteur amont n'a pas atteint l'état ACTIVE à temps "
@@ -329,6 +335,28 @@ class NetworkOpenStack(NetworkSimule):
 
     def configurer_lb(self, lb_id: str, etat: octavia.Etat) -> None:
         octavia.configurer(self._c().load_balancer, lb_id, etat)
+
+    def supprimer_marques(self, marque: str, projet_id: str | None = None) -> None:
+        """Supprime les load balancers nés sous cette marque, et attend leur départ : leur port
+        retiendrait le réseau."""
+        c = self._c()
+        if not projet_id or not c.has_service("load-balancer"):
+            return
+        for lb in list(c.load_balancer.load_balancers(project_id=projet_id)):
+            if not porte(lb.description, marque):
+                continue
+            # Octavia refuse de supprimer ce qu'il est en train de construire.
+            self._attendre_actif(c, lb.id, wait=900)
+            for ip in list(c.network.ips(port_id=lb.vip_port_id)) if lb.vip_port_id else []:
+                c.network.delete_ip(ip, ignore_missing=True)
+            c.load_balancer.delete_load_balancer(lb.id, cascade=True, ignore_missing=True)
+            fin = time.monotonic() + 300
+            while c.load_balancer.find_load_balancer(lb.id, ignore_missing=True):
+                if time.monotonic() > fin:
+                    raise erreurs.amont_indisponible(
+                        "octavia", f"Le load balancer {lb.id} n'est pas encore supprimé."
+                    )
+                time.sleep(3)
 
     def supprimer_load_balancer(self, lb_id: str) -> None:
         self._c().load_balancer.delete_load_balancer(lb_id, cascade=True, ignore_missing=True)

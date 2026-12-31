@@ -312,18 +312,15 @@ class ComputeOpenStack(ComputeSimule):
 
             params["user_data"] = base64.b64encode(kw["cloud_init"].encode()).decode()
         if kw.get("groupes_securite"):
-            # openstacksdk/Nova attendent une liste de noms de groupe, pas d'id — la ressource
-            # `security_group` du SDK ne s'obtient qu'en listant/cherchant par id, contrairement
-            # au réseau qui accepte directement un `uuid`. Une résolution silencieusement
-            # ignorée (groupe supprimé entre-temps côté Neutron) ne doit pas faire échouer la
-            # création : Nova pose alors le groupe `default` du projet, jamais aucun groupe.
-            noms = []
-            for gid in kw["groupes_securite"]:
-                grp = c.network.find_security_group(gid, ignore_missing=True)
-                if grp:
-                    noms.append(grp.name)
-            if noms:
-                params["security_groups"] = [{"name": n} for n in noms]
+            # Par identifiant : deux groupes d'un projet peuvent porter le même nom, et Nova
+            # refuse alors la création. Un groupe supprimé entre-temps ne la fait pas échouer.
+            ids = [
+                grp.id
+                for gid in kw["groupes_securite"]
+                if (grp := c.network.find_security_group(gid, ignore_missing=True))
+            ]
+            if ids:
+                params["security_groups"] = [{"name": i} for i in ids]
         s = c.compute.create_server(**params)
         try:
             s = c.compute.wait_for_server(s, wait=600)
@@ -655,8 +652,14 @@ class ComputeOpenStack(ComputeSimule):
 
         c = self._c()
         try:
+            # Nova rend éteinte une machine qui l'était : attendre `ACTIVE` n'aboutirait pas.
+            eteinte = str(c.compute.get_server(serveur_id).status).upper() == "SHUTOFF"
             c.compute.rebuild_server(serveur_id, image_id)
-            c.compute.wait_for_server(c.compute.get_server(serveur_id), status="ACTIVE", wait=600)
+            c.compute.wait_for_server(
+                c.compute.get_server(serveur_id),
+                status="SHUTOFF" if eteinte else "ACTIVE",
+                wait=600,
+            )
         except Exception as exc:
             from synelia_kernel import erreurs as _e
 
@@ -758,22 +761,21 @@ class ComputeOpenStack(ComputeSimule):
             None,
         )
 
-    # Vhost Apache public sur dev01, reverse-proxy TLS (Let's Encrypt) vers le
-    # nova-novncproxy interne du lab (VIP kolla 192.168.26.234:6080, une seule instance pour
-    # toutes les VM, différenciées par le `token` de session dans la query) — injoignable tel
-    # quel depuis Internet, cf. docs/runbooks/lab-openstack.md.
-    _CONSOLE_HOTE_PUBLIC = "console.synelia.dev01.ovh.smile.ci"
-
     def console(self, serveur_id: str) -> str:
-        """Nova renvoie l'URL novnc de son proxy interne (adresse privée du lab, jamais
-        atteignable par un client réel hors du réseau du lab) : on ne réécrit que le
-        schéma/host/port vers le vhost public de dev01, jamais le chemin ni le `token` de
-        session émis par Nova — le jeton casse si altéré."""
+        """L'adresse noVNC donnée par Nova. Celle de l'OpenStack du processus n'est joignable que
+        de son réseau : on y met l'hôte public (`os_console_hote`), jamais autre chose, le `token`
+        cassant s'il est altéré. Un OpenStack déclaré publie la sienne (`novncproxy_base_url`)."""
         from urllib.parse import urlsplit, urlunsplit
 
+        from synelia_kernel.config import reglages
+
+        from synelia_openstack.fabrique import cible_visee
+
         brute = self._c().compute.create_console(serveur_id, console_type="novnc")["url"]
-        parties = urlsplit(brute)
-        return urlunsplit(parties._replace(scheme="https", netloc=self._CONSOLE_HOTE_PUBLIC))
+        hote = reglages().os_console_hote if cible_visee() is None else ""
+        if not hote:
+            return brute
+        return urlunsplit(urlsplit(brute)._replace(scheme="https", netloc=hote))
 
     def journaux(self, serveur_id: str, lignes: int = 20) -> list[str]:
         from synelia_openstack.erreurs import traduire

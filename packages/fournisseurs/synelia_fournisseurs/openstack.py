@@ -11,6 +11,7 @@ import ipaddress
 from typing import Any
 
 from synelia_kernel import erreurs
+from synelia_openstack.block_storage import BlockStorageOpenStack
 from synelia_openstack.compute import ComputeOpenStack
 from synelia_openstack.identite import IdentiteOpenStack
 from synelia_openstack.network import NetworkOpenStack
@@ -89,7 +90,10 @@ class VmOpenStack:
         self._nova.supprimer_serveur(vm_id)
 
     def supprimer_marquees(self, marque: str) -> None:
-        self._nova.supprimer_marques(marque, (self._ident or {}).get("projet_id"))
+        projet = (self._ident or {}).get("projet_id")
+        # Les serveurs d'abord : ils tiennent les volumes et les membres des load balancers.
+        for amont in (self._nova, NetworkOpenStack(), BlockStorageOpenStack()):
+            amont.supprimer_marques(marque, projet)
 
     def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
         self._nova.redimensionner(vm_id, gabarit.id)

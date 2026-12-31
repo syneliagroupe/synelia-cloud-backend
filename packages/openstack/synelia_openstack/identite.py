@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import time
 from typing import Any
 
 from synelia_kernel.ids import jeton_opaque, nouvel_id
@@ -68,6 +69,20 @@ class IdentiteSimule:
         return None
 
 
+def _insister(appel: Any, *args: Any, delai_s: float = 180, **kw: Any) -> None:
+    """Rejoue un refus « encore utilisé » : un load balancer supprimé juste avant garde son port
+    le temps qu'Octavia le défasse."""
+    fin = time.monotonic() + delai_s
+    while True:
+        try:
+            appel(*args, **kw)
+            return
+        except Exception as exc:
+            if type(exc).__name__ != "ConflictException" or time.monotonic() > fin:
+                raise
+            time.sleep(5)
+
+
 class IdentiteOpenStack(IdentiteSimule):
     """openstacksdk : Keystone + Neutron + quotas Nova/Cinder/Neutron."""
 
@@ -129,13 +144,16 @@ class IdentiteOpenStack(IdentiteSimule):
         c = self._conn()
         rtr = c.network.find_router(routeur_id, ignore_missing=True)
         if rtr is not None:
-            for port in c.network.ports(device_id=rtr.id):
+            for port in list(c.network.ports(device_id=rtr.id)):
                 if port.device_owner and "router_interface" in port.device_owner:
-                    c.network.remove_interface_from_router(
-                        rtr, subnet_id=port.fixed_ips[0]["subnet_id"]
+                    _insister(
+                        c.network.remove_interface_from_router,
+                        rtr,
+                        subnet_id=port.fixed_ips[0]["subnet_id"],
                     )
             c.network.delete_router(rtr, ignore_missing=True)
-        c.network.delete_network(reseau_id, ignore_missing=True)
+        if reseau_id:
+            _insister(c.network.delete_network, reseau_id, ignore_missing=True)
 
     def creer_reseau_secondaire(self, projet_id: str | None, nom: str, cidr: str) -> dict[str, Any]:
         """Réseau interne supplémentaire au sein d'un projet déjà existant : network + subnet
@@ -252,4 +270,20 @@ class IdentiteOpenStack(IdentiteSimule):
         return {"id": ac.id, "secret": ac.secret, "utilisateur_id": user.id}
 
     def supprimer_projet(self, projet_id: str) -> None:
-        self._conn().identity.delete_project(projet_id, ignore_missing=True)
+        """Keystone ne supprime que le projet : son réseau, son groupe de sécurité `default` et le
+        compte de service resteraient, sans propriétaire."""
+        c = self._conn()
+        projet = c.identity.find_project(projet_id, ignore_missing=True)
+        if projet is None:
+            return
+        for r in list(c.network.routers(project_id=projet_id)):
+            self.supprimer_reseau("", r.id)
+        for n in list(c.network.networks(project_id=projet_id)):
+            _insister(c.network.delete_network, n.id, ignore_missing=True)
+        compte = c.identity.find_user(f"svc-{projet_id[:8]}", domain_id=projet.domain_id)
+        if compte is not None:
+            c.identity.delete_user(compte, ignore_missing=True)
+        c.identity.delete_project(projet_id, ignore_missing=True)
+        # En dernier : Neutron recrée `default` à la première lecture faite sous un projet vivant.
+        for g in list(c.network.security_groups(project_id=projet_id)):
+            c.network.delete_security_group(g, ignore_missing=True)

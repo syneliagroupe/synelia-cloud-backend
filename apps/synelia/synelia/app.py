@@ -74,6 +74,7 @@ def creer_app() -> FastAPI:
         lifespan=_vie,
         servers=[{"url": r.url_publique + r.prefixe_api}],
     )
+    erreurs_http.installer(app)  # avant CORS et corrélation : voir `ErreursInternes`
     app.add_middleware(
         CORSMiddleware,
         allow_origins=r.cors_origines,
@@ -83,7 +84,6 @@ def creer_app() -> FastAPI:
         expose_headers=["X-Correlation-Id"],
     )
     app.add_middleware(CorrelationMiddleware)
-    erreurs_http.installer(app)
     otel.configurer(app, version=r.version, env=r.env)
 
     v1 = APIRouter(prefix=r.prefixe_api)

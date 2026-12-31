@@ -269,6 +269,7 @@ async def volume_id_reel(ctx: Contexte, volume_id: str, travail: Travail | None 
 @executeur("volume.create")
 class ExecuteurVolumeCreate(Executeur):
     compensable = True
+    cree_serveurs = True  # un volume porte la même marque, et se purge avec les serveurs
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 0:

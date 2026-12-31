@@ -135,3 +135,17 @@ async def test_ecriture_validee_avant_la_reponse(client):
     )
     assert r.status_code == 201, r.text
     assert vus == [1]
+
+
+async def test_erreur_interne_lisible_par_la_console(client, monkeypatch):
+    """Une erreur interne garde ses en-têtes CORS et la référence que le client cite."""
+    from synelia.modules.reseau import router
+
+    async def panne(*_a, **_k):
+        raise RuntimeError("panne")
+
+    monkeypatch.setattr(router.depot_reseau, "lister", panne)
+    r = await client.get("/v1/reseaux", headers={"Origin": "https://cloud.synelia.tech"})
+    assert r.status_code == 500 and r.json()["erreur"]["code"] == "erreur_interne"
+    assert r.headers["access-control-allow-origin"]
+    assert r.headers["x-correlation-id"] == r.json()["erreur"]["correlationId"]

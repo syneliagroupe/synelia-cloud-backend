@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import ORJSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from synelia_kernel import erreurs
 from synelia_kernel.journal import journal
 
@@ -36,6 +37,41 @@ def _reponse(
     request: Request, err: erreurs.AppError, headers: dict[str, str] | None = None
 ) -> ORJSONResponse:
     return ORJSONResponse(status_code=err.statut, content=err.corps(_cid(request)), headers=headers)
+
+
+async def _inconnue(request: Request, exc: Exception) -> ORJSONResponse:
+    log.exception("erreur_interne", erreur=str(exc))
+    # Un appel amont que son pilote n'a pas traduit : c'est l'amont qui manque, pas nous.
+    if type(exc).__module__.split(".")[0] in {"openstack", "keystoneauth1"}:
+        from synelia_openstack.erreurs import traduire
+
+        return _reponse(request, traduire(exc))
+    return _reponse(request, erreurs.interne(detail=type(exc).__name__))
+
+
+class ErreursInternes:
+    """Répond aux erreurs internes sous CORS et corrélation. Laissées à Starlette, elles l'étaient
+    par-dessus : le navigateur bloquait la réponse (« le backend ne répond pas ») et le journal
+    n'avait pas la référence donnée au client. À poser avant ces deux-là."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        commencee = False
+
+        async def suivre(message: Message) -> None:
+            nonlocal commencee
+            commencee = commencee or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, suivre)
+        except Exception as exc:  # noqa: BLE001
+            if scope["type"] != "http" or commencee:
+                raise
+            reponse = await _inconnue(Request(scope, receive), exc)
+            await reponse(scope, receive, send)
 
 
 def installer(app: FastAPI) -> None:
@@ -73,12 +109,5 @@ def installer(app: FastAPI) -> None:
         err = erreurs.AppError(code, exc.status_code, message)
         return _reponse(request, err, headers=exc.headers)
 
-    @app.exception_handler(Exception)
-    async def _inconnue(request: Request, exc: Exception) -> ORJSONResponse:
-        log.exception("erreur_interne", erreur=str(exc))
-        # Un appel amont que son pilote n'a pas traduit : c'est l'amont qui manque, pas nous.
-        if type(exc).__module__.split(".")[0] in {"openstack", "keystoneauth1"}:
-            from synelia_openstack.erreurs import traduire
-
-            return _reponse(request, traduire(exc))
-        return _reponse(request, erreurs.interne(detail=type(exc).__name__))
+    app.exception_handler(Exception)(_inconnue)
+    app.add_middleware(ErreursInternes)

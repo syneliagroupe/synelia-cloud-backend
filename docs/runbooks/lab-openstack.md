@@ -149,7 +149,10 @@ sur un seul socle. Les variables `SYNELIA_OS_*` décrivent l'OpenStack **du proc
    L'API et le worker doivent joindre les adresses **publiques** du catalogue Keystone.
 3. **Tester** : relève hôtes et capacité (Nova), et éteint ce qui n'est pas installé (Octavia,
    Magnum, Cinder, réseau externe). À refaire après l'installation d'un service.
-4. **Affecter** le socle aux organisations. Tailles et images proposées sont celles de ce socle.
+4. **Console des machines** : l'adresse ouverte est celle que Nova annonce. `novncproxy_base_url`
+   doit donc être publique et en HTTPS. Pour l'OpenStack du processus, `SYNELIA_OS_CONSOLE_HOTE`
+   remplace l'hôte (vide : adresse de Nova).
+5. **Affecter** le socle aux organisations. Tailles et images proposées sont celles de ce socle.
 
 Ne passe pas par un OpenStack déclaré ainsi : hébergement web, projets et cluster PaaS partagés,
 DNS (Designate). `SYNELIA_MAGNUM_OS_*`, `SYNELIA_OPENVPN_IMAGE_ID/FLAVOR_ID` et

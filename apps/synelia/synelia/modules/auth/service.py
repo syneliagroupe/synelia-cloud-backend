@@ -53,7 +53,8 @@ def utilisateur_contrat(u: Utilisateur) -> dict[str, Any]:
         "lastLoginAt": u.dernier_login_le,
         "orgId": u.org_active_id,
         "fonction": u.fonction,
-        "statut": u.statut,
+        # Inscrit sans avoir encore saisi le code reçu : pour le contrat, un compte à activer.
+        "statut": "invite" if u.statut == "verification_requise" else u.statut,
     }
 
 
