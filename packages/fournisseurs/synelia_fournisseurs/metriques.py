@@ -287,13 +287,17 @@ class MetriquesSimulees:
         "disque": (25, 40),
         "reseau_entrant": (0.4, 12),
         "rps": (20, 380),
+        "latence_p50": (8, 20),
         "latence_p95": (40, 160),
+        "latence_p99": (210, 240),
+        "taux_4xx": (0.2, 2),
+        "taux_5xx": (0, 0.4),
         "erreurs_5xx": (0, 6),
         "connexions": (4, 60),
     }
     portees = {
         "vm": frozenset({"cpu", "ram", "disque", "reseau_entrant", "connexions"}),
-        "lb": frozenset({"rps", "latence_p95", "erreurs_5xx", "connexions", "reseau_entrant"}),
+        "lb": frozenset(_BORNES) - {"cpu", "ram", "disque"},
         "service": frozenset({"cpu", "ram", "reseau_entrant"}),
     }
 
