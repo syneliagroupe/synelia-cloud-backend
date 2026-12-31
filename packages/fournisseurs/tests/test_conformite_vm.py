@@ -89,6 +89,11 @@ class FauxPve:
             return ok()
         if p[0] == "access":
             return ok()
+        if p == ["cluster", "sdn", "zones", "synelia"]:
+            return ok({"zone": "synelia", "type": "simple", "dhcp": "dnsmasq"})
+        if p == ["cluster", "resources"]:
+            assert req.url.params["type"] == "vm"
+            return ok([{"vmid": i, "node": "pve", "type": "qemu"} for i in self.vms])
         if p[:2] == ["cluster", "sdn"]:
             if p[2:] == []:
                 return tache()

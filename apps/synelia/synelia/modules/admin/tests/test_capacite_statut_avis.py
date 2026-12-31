@@ -91,16 +91,21 @@ async def test_occupation_et_projection_par_socle(client):
 
 
 async def test_capacite_proxmox_relevee_au_test_sans_ecraser_la_saisie(client, monkeypatch):
-    from synelia_fournisseurs.proxmox import VmProxmox
+    from synelia_fournisseurs.proxmox import SocleProxmox
 
-    def api(self, methode, chemin, **_):
+    def api(self, methode, chemin, **params):
         if chemin == "/version":
             return {"version": "9.3"}
-        if "/storage/" in chemin:
-            return {"total": 2 * 2**40}
-        return {"cpuinfo": {"cpus": 64}, "memory": {"total": 256 * 2**30}}
+        if chemin.startswith("/cluster/sdn/zones/"):
+            return {"type": "simple"}
+        assert chemin == "/cluster/resources"
+        if params["type"] == "storage":
+            return [
+                {"storage": "local-lvm", "node": n, "maxdisk": 2 * 2**40} for n in ("pve1", "pve2")
+            ]
+        return [{"node": n, "maxcpu": 64, "maxmem": 256 * 2**30} for n in ("pve1", "pve2")]
 
-    monkeypatch.setattr(VmProxmox, "_api", api)
+    monkeypatch.setattr(SocleProxmox, "_api", api)
     bid = await _proxmox(client, capacite=False)
     # Capacité inconnue : pas de projection inventée.
     b = (await client.get(f"/v1/admin/backends/{bid}")).json()
