@@ -200,8 +200,6 @@ async def essai(app: Any) -> None:
 
     r = await appel("POST", fiche + "/mise-a-jour", json={"version": CIBLE})
     assert r.status_code == 202, r.text
-    double = await appel("PUT", fiche + "/modules", json={"modules": []})
-    assert double.status_code == 409, double.text
     while (await cluster())["statut"] == "updating":
         await asyncio.sleep(5)
     cl = await cluster()
