@@ -145,6 +145,7 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
     flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
     image = await _image_par_id(ctx, corps.espaceId, corps.imageId)
     await depot.exiger_nom_libre(ctx, corps.nom, parent_id=corps.espaceId)
+    await service.exiger_plan(ctx, corps.backupPlanId)
     vm = m.Vm(
         id=nouvel_id(),
         espaceId=corps.espaceId,
@@ -159,7 +160,7 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         site=corps.site or espace.site,
         tags=corps.tags,
         flavor=flavor,
-        backupPlanId=corps.backupPlanId,
+        backupPlanId=corps.backupPlanId or None,
     )
     await depot.creer(ctx, vm, parent_id=corps.espaceId)
     await journaliser(ctx, action="vm.creation", cible_type="vm", cible_id=vm.id, cible=vm.nom)
@@ -191,7 +192,11 @@ async def modifier_vm(
     vm = await _vm(ctx, vmId)
     if corps.nom and corps.nom != vm.nom:
         await depot.exiger_nom_libre(ctx, corps.nom, parent_id=vm.espaceId)
-    await depot.modifier(ctx, vmId, corps)
+    await service.exiger_plan(ctx, corps.backupPlanId)
+    modifiee = await depot.modifier(ctx, vmId, corps)
+    if "backupPlanId" in corps.model_fields_set and not corps.backupPlanId:
+        # Chaîne vide ou `null` : la machine quitte son plan (`Depot.modifier` ignore les nuls).
+        await depot.remplacer(ctx, vmId, modifiee.model_copy(update={"backupPlanId": None}))
     await journaliser(
         ctx,
         action="vm.modification",
@@ -497,6 +502,7 @@ async def creer_vms_en_lot(
             raise erreurs.validation(
                 "Image système inconnue.", champs={"imageId": "Identifiant inexistant."}
             )
+        await service.exiger_plan(ctx, mac.backupPlanId)
         gabarits[mac.nom] = _gabarit_pour_specs(
             mac.vcpu, mac.ramGo, mac.diskGo, flore, TAILLE_LIBRE in p.capacites
         )
