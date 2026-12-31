@@ -8,9 +8,12 @@ Ce que Proxmox pense autrement qu'OpenStack, et comment ce pilote le traite :
   le catalogue de gabarits vient de la configuration du backend.
 - **Tâches asynchrones.** Toute mutation rend un UPID ; le pilote attend la fin de la tâche,
   borné, et traduit `exitstatus` en erreur. L'appelant ne voit jamais d'UPID.
-- **Placement explicite.** Proxmox n'ordonnance pas : le nœud vient de la configuration.
+- **Placement explicite.** Proxmox n'ordonnance pas. Nœud seul : celui de la configuration.
+  Grappe (la zone SDN du portail est de type EVPN) : le nœud allumé qui a le moins promis de
+  mémoire. Cf. `docs/runbooks/proxmox-grappe.md`.
 - **Instantanés par VM**, ce que le contrat expose déjà (`/vms/{vmId}/instantanes`).
-- **Identité.** L'id rendu est `<nœud>/<vmid>`. Un VMID peut changer à la restauration ;
+- **Identité.** L'id rendu est `<nœud>/<vmid>`, où le nœud est celui de **naissance** : la VM
+  peut avoir déménagé (migration, reprise après panne) et `_api` la retrouve. Un VMID peut changer à la restauration ;
   PVE 9.3 ajoute une identité d'invité stable — à adopter dès que le lab est en 9.3 et le
   schéma d'API relevé (aucun nom de champ n'est inventé ici).
 
@@ -29,7 +32,9 @@ import itertools
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cached_property
 from shlex import quote as shq
 from typing import Any
 from urllib.parse import quote
@@ -56,12 +61,22 @@ _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
 _MORCEAU = 45_000  # octets par `file-write` : 60 000 caractères une fois en base64
 _MARQUE = "synelia:travail:"  # en tête de la description d'une VM, cf. `synelia_kernel.marque`
+# Copie des disques sur les autres nœuds (stockage ZFS) : ce qu'une panne peut faire perdre.
+_REPLICATION = "*/5"
+_ATTENTE_REPLICATION_S = 180  # le planificateur de Proxmox passe chaque minute
+_CHEMIN_VM = re.compile(r"/nodes/([^/]+)/qemu/(\d+)(?=/|$)")
+# Où vit une VM qui a quitté son nœud de naissance, et l'entrée d'API qui a répondu en dernier.
+# De simples indices, propres au processus : faux, ils sont corrigés à la première réponse.
+_POSITIONS: dict[tuple[str, str], str] = {}
+_ENTREES: dict[str, str] = {}
 _TIMEOUT_HTTP_S = 45  # cf. `synelia_openstack.fabrique._TIMEOUT_API_S` : jamais d'attente infinie
 
 
 @dataclass(frozen=True)
 class ConfigProxmox:
-    url: str  # https://hote:8006, `/api2/json` facultatif
+    # https://hote:8006, `/api2/json` facultatif. Une grappe en donne plusieurs, séparées par des
+    # virgules : si un nœud tombe, l'API répond encore par un autre.
+    url: str
     jeton_id: str  # utilisateur@royaume!nom
     jeton_secret: str
     noeud: str
@@ -71,7 +86,9 @@ class ConfigProxmox:
     pont_public: str | None = None  # pont relié au lien amont qui porte les plages publiques
     disque: str = "scsi0"
     pool: str | None = None  # pool Proxmox de l'Espace : la frontière de tenance (ACL)
-    zone_sdn: str = "synelia"  # zone SDN « simple » (SNAT, dnsmasq) où naissent les VNets
+    # Zone SDN du portail. « simple » (SNAT, dnsmasq) : les VNets y naissent, tout tient sur un
+    # nœud. « evpn » : elle sert de modèle à la zone que reçoit chaque Espace, sur toute la grappe.
+    zone_sdn: str = "synelia"
     stockage_sauvegarde: str | None = None  # PBS ou stockage `backup` : vzdump hors de l'hôte
     # VMID du gabarit Linux (cloud-init + qemu-guest-agent) des appliances : nœuds k3s,
     # passerelle VPN. Sans lui, le premier gabarit dont le nom dit ubuntu ou debian.
@@ -87,18 +104,52 @@ class _Pve:
 
     def __init__(self, config: ConfigProxmox, client: httpx.Client | None = None) -> None:
         self.cfg = config
+        # `https://hote:8006` tel qu'on l'ouvre au navigateur, ou l'URL d'API entière.
+        self._entrees = [
+            u.strip().rstrip("/").removesuffix("/api2/json") + "/api2/json"
+            for u in config.url.split(",")
+            if u.strip()
+        ]
         self._http = client or httpx.Client(
-            # `https://hote:8006` tel qu'on l'ouvre au navigateur, ou l'URL d'API entière.
-            base_url=config.url.rstrip("/").removesuffix("/api2/json") + "/api2/json",
+            base_url=_ENTREES.get(config.url, self._entrees[0]),
             headers={"Authorization": f"PVEAPIToken={config.jeton_id}={config.jeton_secret}"},
             verify=config.verifier_tls,
-            timeout=_TIMEOUT_HTTP_S,
+            # Un nœud éteint ne refuse pas la connexion, il se tait : passer vite au suivant.
+            timeout=httpx.Timeout(
+                _TIMEOUT_HTTP_S, connect=3 if len(self._entrees) > 1 else _TIMEOUT_HTTP_S
+            ),
         )
 
     # ── transport ────────────────────────────────────────────────────────
     def _api(self, methode: str, chemin: str, **params: Any) -> Any:
+        """Une requête ; si elle vise une VM partie sur un autre nœud, elle y est rejouée.
+
+        Proxmox répond « n'existe pas » pour une VM qui a déménagé : pris au mot, le portail
+        effacerait une machine en marche. On ne conclut à l'absence que si la grappe entière
+        ignore ce VMID."""
+        m_ = _CHEMIN_VM.match(chemin)
+        if not m_:
+            return self._requete(methode, chemin, params)
+        noeud, vmid = _POSITIONS.get((self.cfg.url, m_[2]), m_[1]), m_[2]
+        suite = chemin[m_.end() :]
+        try:
+            return self._requete(methode, f"/nodes/{noeud}/qemu/{vmid}{suite}", params)
+        except erreurs.AppError as exc:
+            # 595 : le nœud n'a pas pu être joint, rien n'a été fait. 596 et 599 : la réponse n'est
+            # pas revenue, donc seule une lecture se rejoue.
+            muets = "Proxmox 59[569] " if methode == "GET" else "Proxmox 595 "
+            if exc.statut != 404 and not re.search(muets, str(exc)):
+                raise
+            actuel = self._position(vmid)
+            if actuel in (None, noeud):
+                raise
+        _POSITIONS[(self.cfg.url, vmid)] = str(actuel)
+        return self._requete(methode, f"/nodes/{actuel}/qemu/{vmid}{suite}", params)
+
+    def _requete(self, methode: str, chemin: str, params: dict[str, Any]) -> Any:
         donnees = {k: v_ for k, v_ in params.items() if v_ is not None}
         fin = time.monotonic() + _ATTENTE_VERROU_S
+        essais = len(self._entrees)
         while True:
             try:
                 r = self._http.request(
@@ -108,6 +159,11 @@ class _Pve:
                     data=donnees if methode in ("POST", "PUT") else None,
                 )
             except httpx.HTTPError as exc:
+                essais -= 1
+                # Rien n'est parti : la requête peut l'être vers un autre nœud.
+                if essais > 0 and isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout):
+                    self._entree_suivante()
+                    continue
                 raise erreurs.amont_indisponible(
                     "proxmox", f"Proxmox injoignable : {exc}"
                 ) from None
@@ -120,16 +176,240 @@ class _Pve:
             if _VERROU in message and time.monotonic() < fin:
                 time.sleep(2)  # rien n'a été fait : la requête n'a pas eu le verrou de la VM
                 continue
+            if "no quorum" in message and essais > 1:
+                essais -= 1  # nœud coupé des autres : il répond encore, mais n'écrit plus
+                self._entree_suivante()
+                continue
             if r.status_code == 404 or _ABSENT.search(message):
                 raise erreurs.introuvable("Machine virtuelle", chemin)
             raise erreurs.amont_indisponible("proxmox", f"Proxmox {r.status_code} : {message}")
+
+    def _entree_suivante(self) -> None:
+        actuelle = str(self._http.base_url).rstrip("/")
+        i = self._entrees.index(actuelle) if actuelle in self._entrees else -1
+        suivante = self._entrees[(i + 1) % len(self._entrees)]
+        self._http.base_url = _ENTREES[self.cfg.url] = suivante
+
+    # ── grappe ───────────────────────────────────────────────────────────
+    def _ressources(self, type_: str) -> list[dict]:
+        return self._api("GET", "/cluster/resources", type=type_) or []
+
+    def _position(self, vmid: str) -> str | None:
+        """Le nœud où vit cette VM, éteint ou non ; `None` si la grappe l'ignore. Un VMID réemployé
+        dans le pool d'un autre Espace n'est pas la VM cherchée."""
+        for x in self._ressources("vm"):
+            if str(x["vmid"]) == vmid:
+                autre = self.cfg.pool and x.get("pool") and x["pool"] != self.cfg.pool
+                return None if autre else x["node"]
+        return None
+
+    @cached_property
+    def _zone(self) -> dict[str, Any]:
+        try:
+            return self._api("GET", f"/cluster/sdn/zones/{self.cfg.zone_sdn}") or {}
+        except erreurs.AppError as exc:
+            if exc.statut != 404:
+                raise
+            return {}
+
+    @property
+    def grappe(self) -> bool:
+        """Vrai si les réseaux traversent les nœuds (zone EVPN). Sinon tout reste sur le nœud de la
+        configuration, même quand il a des voisins : une VM posée ailleurs n'y verrait pas son
+        réseau."""
+        return self._zone.get("type") == "evpn"
+
+    def _noeuds(self) -> list[dict]:
+        """Les nœuds allumés que le portail utilise."""
+        if not self.grappe:
+            return [{"node": self.cfg.noeud}]
+        return [n for n in self._ressources("node") if n.get("status") == "online"]
+
+    def _vms(self) -> list[dict]:
+        """Toutes les VM, gabarits compris, avec leur `node`. Celles d'un nœud éteint y sont aussi,
+        sans état ni nom : les croire disparues ferait recréer ce qui va revenir."""
+        vus = {}
+        for n in self._noeuds():
+            for x in self._api("GET", f"/nodes/{n['node']}/qemu") or []:
+                vus[int(x["vmid"])] = {**x, "node": n["node"]}
+        if self.grappe:
+            for x in self._ressources("vm"):
+                if x.get("type", "qemu") == "qemu":
+                    vus.setdefault(
+                        int(x["vmid"]), {"name": f"vm-{x['vmid']}", **x, "status": "unknown"}
+                    )
+        return list(vus.values())
+
+    def _noeud_de(self, vm_id: str) -> str:
+        """Où demander ce qui touche cette VM (archives, restauration) : son nœud actuel."""
+        noeud, _, vmid = vm_id.partition("/")
+        if not self.grappe:
+            return noeud
+        vivants = [n["node"] for n in self._noeuds()]
+        actuel = self._position(vmid) or noeud
+        return actuel if actuel in vivants or not vivants else vivants[0]
+
+    @cached_property
+    def _stockage(self) -> dict[str, Any]:
+        """Ce que Proxmox dit du stockage des disques : `shared`, `plugintype`. Rien n'est supposé :
+        Ceph, ZFS local ou LVM se distinguent ici, sans réglage du portail."""
+        return next(
+            (x for x in self._ressources("storage") if x.get("storage") == self.cfg.stockage), {}
+        )
+
+    def _placer(self, groupe: str | None = None, sauf: str | None = None) -> str:
+        """Le nœud d'une VM neuve : celui qui porte le moins de VM du même groupe (les serveurs d'un
+        cluster k3s ne doivent pas tomber ensemble), puis celui qui a promis le moins de mémoire.
+
+        ponytail: deux créations simultanées peuvent choisir le même nœud ; Proxmox sait déplacer
+        ensuite, et un verrou ralentirait toutes les créations."""
+        if not self.grappe:
+            return self.cfg.noeud
+        noeuds = {
+            n["node"]: n
+            for n in self._noeuds()
+            if n["node"] != sauf and n.get("hastate") != "maintenance"
+        }
+        if not noeuds:
+            raise erreurs.amont_indisponible("proxmox", "Aucun nœud Proxmox disponible.")
+        promis = dict.fromkeys(noeuds, 0)
+        voisins = dict.fromkeys(noeuds, 0)
+        for x in self._vms():
+            if x["node"] in noeuds and not x.get("template"):
+                promis[x["node"]] += int(x.get("maxmem") or 0)
+                voisins[x["node"]] += bool(groupe and groupe in _etiquettes(x))
+        return min(
+            sorted(noeuds),
+            key=lambda n: (voisins[n], promis[n] / (noeuds[n].get("maxmem") or 1)),
+        )
+
+    def _attendre_etat(self, vm_id: str, voulu: str) -> None:
+        """Une VM surveillée par la haute disponibilité ne s'allume ni ne s'éteint dans la tâche
+        demandée : la tâche dépose le souhait, un nœud l'exécute quelques secondes après."""
+        if not self.grappe:
+            return
+        fin = time.monotonic() + _ATTENTE_TACHE_S
+        while True:
+            etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+            if etat.get("status") == voulu:
+                return
+            if (etat.get("ha") or {}).get("state") == "error" or time.monotonic() > fin:
+                raise erreurs.amont_indisponible(
+                    "proxmox", "La machine virtuelle n'a pas atteint l'état demandé."
+                )
+            time.sleep(1)
+
+    def _proteger(self, vm_id: str) -> None:
+        """Fait redémarrer la VM ailleurs si son nœud tombe. Il faut que son disque y soit : partagé
+        (Ceph), ou répliqué (ZFS). Sur un disque local, la surveillance déplacerait une VM vers un
+        nœud qui n'a rien d'elle : on ne la pose pas."""
+        if not self.grappe:
+            return
+        vmid = vm_id.partition("/")[2]
+        if not self._stockage.get("shared"):
+            if self._stockage.get("plugintype") != "zfspool":
+                return
+            ici = self._position(vmid)
+            # Vers tous les autres : une VM ne se déplace à chaud que vers un nœud qui a sa copie.
+            autres = [n["node"] for n in self._ressources("node") if n["node"] != ici]
+            for i, n in enumerate(autres):
+                self._api(
+                    "POST",
+                    "/cluster/replication",
+                    id=f"{vmid}-{i}",
+                    type="local",
+                    target=n,
+                    schedule=_REPLICATION,
+                )
+        self._api("POST", "/cluster/ha/resources", sid=f"vm:{vmid}", state="started")
+
+    def _deproteger(self, vm_id: str) -> None:
+        """Avant de détruire : sans cela la haute disponibilité rallume ce qu'on éteint, et les
+        copies ZFS restent sur les autres nœuds, où elles bloquent la VM qui reprendra ce VMID."""
+        if not self.grappe:
+            return
+        vmid = vm_id.partition("/")[2]
+        etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+        if (etat.get("ha") or {}).get("managed"):
+            self._api("DELETE", f"/cluster/ha/resources/vm:{vmid}")
+
+        def copies() -> list[dict]:
+            return [
+                j
+                for j in self._api("GET", "/cluster/replication") or []
+                if str(j.get("guest")) == vmid
+            ]
+
+        if self._stockage.get("plugintype") != "zfspool":
+            return
+        for j in copies():
+            self._tolerer_404(lambda j=j: self._api("DELETE", f"/cluster/replication/{j['id']}"))
+        fin = time.monotonic() + _ATTENTE_REPLICATION_S
+        # Au-delà (nœud cible éteint), la suppression continue : `purge` retire le reste.
+        while copies() and time.monotonic() < fin:
+            time.sleep(5)
+
+    # ── adresses : une zone EVPN n'a pas de DHCP, le portail les donne ───
+    def _sous_reseau(self, pont: str) -> dict | None:
+        """Le sous-réseau d'un VNet sans DHCP ; `None` : la VM demandera son adresse."""
+        if not self.grappe:
+            return None
+        try:
+            sous = self._api("GET", f"/cluster/sdn/vnets/{pont}/subnets") or []
+        except erreurs.AppError as exc:
+            if exc.statut != 404:
+                raise
+            return None  # un pont ordinaire (`vmbr0`), pas un VNet
+        return sous[0] if sous else None
+
+    def _adresses(self, sauf: str) -> set[str]:
+        """Celles des autres VM de la grappe, nœuds éteints compris, en une lecture : chaque VM porte
+        la sienne en étiquette. Rien à libérer, donc rien à perdre : l'adresse part avec la VM."""
+        return {
+            e.removeprefix(_ETIQUETTE_IP)
+            for x in self._ressources("vm")
+            if str(x["vmid"]) != sauf
+            for e in _etiquettes(x)
+            if e.startswith(_ETIQUETTE_IP)
+        }
+
+    def _donner_adresse(self, vm_id: str, carte: int, sous_reseau: dict, passerelle: bool) -> None:
+        vmid = vm_id.partition("/")[2]
+        reseau = ipaddress.ip_network(sous_reseau["cidr"])
+        hotes = [str(h) for h in itertools.islice(reseau.hosts(), 2, None)]
+        # Départ propre à chaque VM : deux créations simultanées ne visent pas la même adresse.
+        depart = (int(vmid) + 7 * carte) % max(1, len(hotes))
+        hotes = hotes[depart:] + hotes[:depart]
+        for _ in range(20):
+            prises = self._adresses(vmid)
+            conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
+            etiquettes = _etiquettes(conf) - _etiquettes_ip(conf, [carte])
+            prises |= {e.removeprefix(_ETIQUETTE_IP) for e in etiquettes}
+            ip = next((h for h in hotes if h not in prises), None)
+            if ip is None:
+                raise erreurs.conflit("Plus d'adresse libre dans ce réseau.", "reseau_plein")
+            gw = (
+                f",gw={sous_reseau['gateway']}" if passerelle and sous_reseau.get("gateway") else ""
+            )
+            self._api(
+                "PUT",
+                self._qemu(vm_id) + "/config",
+                tags=";".join(sorted(etiquettes | {f"{_ETIQUETTE_IP}{ip}"})),
+                **{f"ipconfig{carte}": f"ip={ip}/{reseau.prefixlen}{gw}"},
+            )
+            # Relire après avoir écrit : si une autre VM a pris la même au même moment, au moins
+            # l'une des deux le voit, et celle qui le voit change.
+            if ip not in self._adresses(vmid):
+                return
+        raise erreurs.conflit("Aucune adresse n'a pu être réservée.", "reseau_plein")
 
     def _attendre(self, upid: str | None, delai_s: float = _ATTENTE_TACHE_S) -> None:
         if not upid:
             return
         fin = time.monotonic() + delai_s
+        noeud = upid.split(":")[1]  # celui qui exécute, pas celui qui a répondu
         while time.monotonic() < fin:
-            t = self._api("GET", f"/nodes/{self.cfg.noeud}/tasks/{quote(upid, safe='')}/status")
+            t = self._api("GET", f"/nodes/{noeud}/tasks/{quote(upid, safe='')}/status")
             if t.get("status") == "stopped":
                 if t.get("exitstatus") != "OK":
                     if _ABSENT.search(str(t.get("exitstatus"))):
@@ -170,6 +450,66 @@ class _Pve:
 
     def _appliquer_sdn(self) -> None:
         self._tache("PUT", "/cluster/sdn")
+
+    def _avec_vni(self, parite: int, creer: Callable[[int], Any]) -> None:
+        """Crée avec le premier numéro VXLAN libre au-dessus de celui de la zone modèle. Zones en
+        pair, VNets en impair : Proxmox refuse un doublon parmi les zones ou parmi les VNets, pas
+        entre les deux. Un numéro pris entre la lecture et l'écriture se retente."""
+        refuses: set[int] = set()
+        for _ in range(10):
+            pris = refuses | {
+                int(x.get("tag") or x.get("vrf-vxlan") or 0)
+                for liste in ("zones", "vnets")
+                for x in self._api("GET", f"/cluster/sdn/{liste}") or []
+            }
+            debut = int(self._zone.get("vrf-vxlan") or 0) + 1
+            vni = next(n for n in itertools.count(debut + (debut + parite) % 2, 2) if n not in pris)
+            try:
+                creer(vni)
+                return
+            except erreurs.AppError as exc:
+                if not re.search(r"vxlan.* already", str(exc)):
+                    raise
+                refuses.add(vni)
+        raise erreurs.amont_indisponible("proxmox", "Aucun numéro de réseau libre.")
+
+    def _creer_vnet(self, vnet: str, zone: str, alias: str) -> None:
+        def creer(tag: int | None = None) -> None:
+            self._api("POST", "/cluster/sdn/vnets", vnet=vnet, zone=zone, alias=alias, tag=tag)
+
+        if self.grappe:
+            self._avec_vni(1, creer)
+        else:
+            creer()
+
+    def _creer_sous_reseau(self, vnet: str, reseau: Any, snat: int | None = None) -> None:
+        hotes = list(itertools.islice(reseau.hosts(), 2, None))
+        plage = f"start-address={hotes[0]},end-address={hotes[-1]}"
+        self._api(
+            "POST",
+            f"/cluster/sdn/vnets/{vnet}/subnets",
+            subnet=str(reseau),
+            type="subnet",
+            gateway=str(next(reseau.hosts())),
+            snat=snat,
+            **{"dhcp-range": None if self.grappe else plage},
+        )
+
+    def _exiger_plage_libre(self, reseau: Any) -> None:
+        """Un nœud de sortie EVPN relie les tables de tous les Espaces : deux plages qui se
+        recouvrent y perdraient leur accès à Internet.
+
+        ponytail: une lecture par réseau de la grappe ; à garder en base au-delà de quelques
+        centaines."""
+        if not self.grappe:
+            return
+        for x in self._api("GET", "/cluster/sdn/vnets") or []:
+            for s in self._api("GET", f"/cluster/sdn/vnets/{x['vnet']}/subnets") or []:
+                if ipaddress.ip_network(s["cidr"]).overlaps(reseau):
+                    raise erreurs.validation(
+                        "Cette plage d'adresses n'est pas disponible sur ce socle.",
+                        {"cidr": "Choisissez-en une autre."},
+                    )
 
     # ── dans l'invité, par l'agent QEMU : ni SSH, ni IP publique ─────────
     def executer(self, vm_id: str, script: str, delai_s: float = _ATTENTE_TACHE_S) -> str:
@@ -235,11 +575,24 @@ class _Pve:
         r = self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}
         return _utf8(r.get("content"))
 
+    def _gabarits(self) -> list[dict]:
+        """Un gabarit peut avoir une copie par nœud (étiquette `copie-de-<vmid>`) : le client voit
+        un système, sous le VMID de l'original, même quand le nœud de celui-ci est éteint."""
+        vus: dict[int, dict] = {}
+        for x in self._vms():
+            if x.get("template"):
+                copie = next((e for e in _etiquettes(x) if e.startswith(_COPIE_DE)), None)
+                if copie is None:
+                    vus[int(x["vmid"])] = x
+                elif (origine := copie.removeprefix(_COPIE_DE)).isdigit():
+                    vus.setdefault(int(origine), {**x, "vmid": int(origine)})
+        return list(vus.values())
+
     def _modele_linux(self) -> str:
         if self.cfg.modele_linux:
             return self.cfg.modele_linux
-        for x in self._api("GET", f"/nodes/{self.cfg.noeud}/qemu") or []:
-            if x.get("template") and re.search(r"ubuntu|debian", x.get("name") or "", re.I):
+        for x in self._gabarits():
+            if re.search(r"ubuntu|debian", x.get("name") or "", re.I):
                 return str(x["vmid"])
         raise erreurs.amont_indisponible(
             "proxmox", "Aucun gabarit Linux (ubuntu, debian) sur ce socle pour les appliances."
@@ -293,8 +646,62 @@ class _Pve:
         raise erreurs.amont_indisponible("proxmox", "L'agent QEMU ne donne pas d'adresse.")
 
 
+class SocleProxmox(_Pve):
+    """Ce que l'exploitant lit de son socle : la place, et ce qui manque pour tenir une panne."""
+
+    def capacite(self) -> dict[str, float]:
+        """Celle de tous les nœuds utilisés, pas de ce qui reste si l'un tombe : garder la part
+        d'un nœud libre est une décision de vente (cf. le guide de la grappe)."""
+        noms = {n["node"] for n in self._noeuds()}
+        if self.grappe:  # un nœud éteint pendant le test fait partie du socle
+            noms = {n["node"] for n in self._ressources("node")}
+        noeuds = [n for n in self._ressources("node") if n["node"] in noms]
+        disques = [
+            x
+            for x in self._ressources("storage")
+            if x.get("storage") == self.cfg.stockage and x["node"] in noms and x.get("maxdisk")
+        ]
+        octets = sum(x["maxdisk"] for x in disques)
+        if disques and disques[0].get("shared"):
+            octets = max(x["maxdisk"] for x in disques)  # le même, vu de chaque nœud
+        elif self.grappe and self._stockage.get("plugintype") == "zfspool":
+            octets /= len(noms)  # chaque disque est copié sur tous les nœuds
+        return {
+            "noeuds": len(noms),
+            "vcpu": sum(int(n["maxcpu"]) for n in noeuds if n.get("maxcpu")),
+            "ram_go": round(sum(n.get("maxmem") or 0 for n in noeuds) / 2**30),
+            "stockage_to": round(octets / 2**40, 3),
+        }
+
+    def diagnostic(self) -> str:
+        tous = self._ressources("node")
+        if not self.grappe:
+            suite = (
+                " Le socle a d'autres nœuds, mais son réseau ne les traverse pas : tout reste ici."
+                if len(tous) > 1
+                else ""
+            )
+            return f"Nœud {self.cfg.noeud}.{suite}"
+        allumes = [n for n in tous if n.get("status") == "online"]
+        dit = [f"{len(allumes)} nœud(s) sur {len(tous)} en ligne."]
+        if len(tous) < 3:
+            dit.append("Il en faut trois pour survivre à la perte d'un nœud.")
+        genre = self._stockage.get("plugintype")
+        if not self._stockage:
+            dit.append(f"Stockage {self.cfg.stockage} introuvable.")
+        elif not self._stockage.get("shared") and genre != "zfspool":
+            dit.append("Stockage local : si un nœud tombe, ses machines ne repartent pas ailleurs.")
+        archives = self.cfg.stockage_sauvegarde
+        if archives and not any(
+            x.get("shared") for x in self._ressources("storage") if x.get("storage") == archives
+        ):
+            dit.append("Stockage de sauvegarde local : les copies partent avec leur nœud.")
+        return " ".join(dit)
+
+
 class VmProxmox(_Pve):
-    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.TAILLE_LIBRE})
+    # `MIGRER` : seulement sur une grappe, cf. `cibles._absentes`.
+    capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.TAILLE_LIBRE, v.MIGRER})
     instantane_memoire = True
 
     # ── catalogue ────────────────────────────────────────────────────────
@@ -302,11 +709,8 @@ class VmProxmox(_Pve):
         return list(self.cfg.gabarits)
 
     def images(self) -> list[v.ImageOs]:
-        vms = self._api("GET", f"/nodes/{self.cfg.noeud}/qemu") or []
         return [
-            v.ImageOs(str(x["vmid"]), x.get("name") or str(x["vmid"]))
-            for x in vms
-            if x.get("template")
+            v.ImageOs(str(x["vmid"]), x.get("name") or str(x["vmid"])) for x in self._gabarits()
         ]
 
     # ── cycle de vie ─────────────────────────────────────────────────────
@@ -320,12 +724,16 @@ class VmProxmox(_Pve):
             raise erreurs.validation(
                 "Image inconnue sur ce backend Proxmox.", {"imageId": "VMID d'un gabarit attendu."}
             )
-        n = self.cfg.noeud
+        k8s = spec.etiquettes.get("k8s")
+        cible = self._placer(f"k8s-{k8s}" if k8s else None)
+        n, source = self._origine(spec.image_id, cible)
         vmid = int(self._api("GET", "/cluster/nextid"))
         vm_id = f"{n}/{vmid}"
+        pont = spec.reseau_id or self.cfg.pont
+        sous_reseau = self._sous_reseau(pont)
         self._tache(
             "POST",
-            f"/nodes/{n}/qemu/{spec.image_id}/clone",
+            f"/nodes/{n}/qemu/{source}/clone",
             newid=vmid,
             name=_nom_dns(spec.nom),
             full=1,
@@ -334,19 +742,28 @@ class VmProxmox(_Pve):
             description=f"{_MARQUE}{marque}" if (marque := marque_courante.get()) else None,
         )
         try:
+            if n != cible:
+                # Éteinte. `clone?target=` éviterait ce pas, mais seulement si le gabarit lui-même
+                # est sur un stockage partagé.
+                self._tache(
+                    "POST", self._qemu(vm_id) + "/migrate", _ATTENTE_ARCHIVE_S, target=cible
+                )
+                vm_id = f"{cible}/{vmid}"
             self._api(
                 "PUT",
                 self._qemu(vm_id) + "/config",
                 cores=spec.gabarit.vcpu,
                 memory=spec.gabarit.ram_go * 1024,
-                net0=f"virtio,bridge={spec.reseau_id or self.cfg.pont},firewall=1",
-                ipconfig0="ip=dhcp",
+                net0=_carte(pont, sous_reseau),
+                ipconfig0=None if sous_reseau else "ip=dhcp",
                 # Proxmox attend `sshkeys` encodé URL *dans* la valeur du formulaire.
                 sshkeys=quote("\n".join(spec.cles_ssh_publiques), safe="")
                 if spec.cles_ssh_publiques
                 else None,
                 tags=";".join(f"{k}-{val}" for k, val in spec.etiquettes.items() if val) or None,
             )
+            if sous_reseau:
+                self._donner_adresse(vm_id, 0, sous_reseau, passerelle=True)
             self._tache(
                 "PUT",
                 self._qemu(vm_id) + "/resize",
@@ -364,6 +781,7 @@ class VmProxmox(_Pve):
                     enable=1,
                 )
             self._tache("POST", self._qemu(vm_id) + "/status/start")
+            self._proteger(vm_id)
         except Exception:
             # Même règle que Nova (`compute.py`) : pas d'orphelin dont personne n'a l'id.
             try:
@@ -372,6 +790,23 @@ class VmProxmox(_Pve):
                 pass
             raise
         return v.VmAmont(vm_id, v.StatutVm.en_marche, self.ip_privee(vm_id))
+
+    def _origine(self, image_id: str, cible: str) -> tuple[str, str]:
+        """(nœud, VMID) à cloner : la copie du gabarit déjà sur le nœud visé, sinon l'original."""
+        if not self.grappe:
+            return cible, image_id
+        vms = self._vms()
+        for x in vms:
+            if x["node"] == cible and x.get("template"):
+                if str(x["vmid"]) == image_id or f"{_COPIE_DE}{image_id}" in _etiquettes(x):
+                    return cible, str(x["vmid"])
+        copies = {f"{_COPIE_DE}{image_id}"}
+        vivants = {n["node"] for n in self._noeuds()}
+        # L'original d'abord ; une copie d'un autre nœud si le sien est éteint.
+        for x in sorted(vms, key=lambda x: str(x["vmid"]) != image_id):
+            if x["node"] in vivants and (str(x["vmid"]) == image_id or copies & _etiquettes(x)):
+                return x["node"], str(x["vmid"])
+        raise erreurs.introuvable("Image", image_id)
 
     def statut(self, vm_id: str) -> v.StatutVm:
         try:
@@ -406,13 +841,16 @@ class VmProxmox(_Pve):
         cible = {"demarrage": "start", "arret": "shutdown"}[action]
         params = {"forceStop": 1, "timeout": 120} if cible == "shutdown" else {}
         self._tache("POST", self._qemu(vm_id) + f"/status/{cible}", **params)
+        self._attendre_etat(vm_id, "running" if cible == "start" else "stopped")
 
     def supprimer(self, vm_id: str) -> None:
         statut = self.statut(vm_id)
         if statut == v.StatutVm.absente:
             return  # déjà supprimée : succès de fait, comme `NotFound` côté Nova
+        self._deproteger(vm_id)
         if statut != v.StatutVm.arretee:
             self._tache("POST", self._qemu(vm_id) + "/status/stop")
+            self._attendre_etat(vm_id, "stopped")
         self._tache("DELETE", self._qemu(vm_id), purge=1, **{"destroy-unreferenced-disks": 1})
 
     def supprimer_marquees(self, marque: str) -> None:
@@ -420,25 +858,30 @@ class VmProxmox(_Pve):
         chez Proxmox, et sa VM ne porte ni nom ni description avant la fin : on attend donc les
         clones en cours, sinon elle passerait inaperçue.
 
-        ponytail: relit la configuration de chaque VM du nœud (la liste ne donne pas la
-        description) ; ne sert qu'après un échec."""
-        n = self.cfg.noeud
+        ponytail: relit la configuration de chaque VM (la liste ne donne pas la description) ; ne
+        sert qu'après un échec. Un nœud éteint n'est pas fouillé : l'orphelin qu'il porterait
+        reste visible dans Proxmox."""
+        noeuds = [n["node"] for n in self._noeuds()]
         fin = time.monotonic() + _ATTENTE_TACHE_S
         attendus: set[str] | None = None
         while True:
-            taches = self._api("GET", f"/nodes/{n}/tasks", source="active")
             # `qmrestore` : la copie qu'un exercice de reprise essaie.
-            actifs = {t["upid"] for t in taches or [] if t.get("type") in ("qmclone", "qmrestore")}
+            actifs = {
+                t["upid"]
+                for n in noeuds
+                for t in self._api("GET", f"/nodes/{n}/tasks", source="active") or []
+                if t.get("type") in ("qmclone", "qmrestore")
+            }
             attendus = actifs if attendus is None else attendus & actifs
             if not attendus:
                 break
             if time.monotonic() > fin:
                 raise erreurs.amont_indisponible("proxmox", "Clones Proxmox non terminés à temps.")
             time.sleep(2)
-        for x in self._api("GET", f"/nodes/{n}/qemu") or []:
-            if x.get("template"):
+        for x in self._vms():
+            if x.get("template") or x["node"] not in noeuds:
                 continue
-            vm_id = f"{n}/{x['vmid']}"
+            vm_id = f"{x['node']}/{x['vmid']}"
             try:
                 conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
             except erreurs.AppError as exc:
@@ -469,15 +912,24 @@ class VmProxmox(_Pve):
         voulues = set(range(2, nombre + 1))
         posees = {int(k[3:]) for k in conf if re.fullmatch(r"net\d+", k)} - {0, 1}
         params: dict[str, str] = {}
+        nom_pont = pont[1] if pont else self.cfg.pont
+        sous_reseau = self._sous_reseau(nom_pont)
         for i in sorted(voulues - posees):
-            params[f"net{i}"] = f"virtio,bridge={pont[1] if pont else self.cfg.pont},firewall=1"
-            params[f"ipconfig{i}"] = "ip=dhcp"
+            params[f"net{i}"] = _carte(nom_pont, sous_reseau)
+            if not sous_reseau:
+                params[f"ipconfig{i}"] = "ip=dhcp"
         if en_trop := sorted(posees - voulues):
             params["delete"] = ",".join(
                 k for i in en_trop for k in (f"net{i}", f"ipconfig{i}") if k in conf
             )
+            if partent := _etiquettes_ip(conf, en_trop):
+                params["tags"] = ";".join(sorted(_etiquettes(conf) - partent))
         if params:
             self._config_avant_redemarrage(vm_id, **params)
+        if sous_reseau:
+            for i in sorted(voulues):  # rejoué, il complète une carte restée sans adresse
+                if i not in posees or f"ipconfig{i}" not in conf:
+                    self._donner_adresse(vm_id, i, sous_reseau, passerelle=False)
         # Même sans changement : un essai précédent a pu poser la configuration puis rater le
         # redémarrage, sans lequel cloud-init ne configure pas les cartes.
         ReseauProxmox(self.cfg, self._http)._redemarrer_si_allumee(vm_id)
@@ -489,9 +941,11 @@ class VmProxmox(_Pve):
         etat = (self._api("GET", chemin) or {}).get("vmstate")
         if not etat:
             return 0.0, False
-        noeud, _, vmid = vm_id.partition("/")
+        vmid = vm_id.partition("/")[2]
         volumes = self._api(
-            "GET", f"/nodes/{noeud}/storage/{etat.partition(':')[0]}/content", vmid=vmid
+            "GET",
+            f"/nodes/{self._noeud_de(vm_id)}/storage/{etat.partition(':')[0]}/content",
+            vmid=vmid,
         )
         octets = next((x.get("size") or 0 for x in volumes or [] if x.get("volid") == etat), 0)
         return round(octets / 2**30, 2), True
@@ -511,7 +965,7 @@ class VmProxmox(_Pve):
         vmid = vm_id.partition("/")[2]
         self._tache(
             "POST",
-            f"/nodes/{self.cfg.noeud}/vzdump",
+            f"/nodes/{self._noeud_de(vm_id)}/vzdump",
             _ATTENTE_ARCHIVE_S,
             vmid=vmid,
             storage=st,
@@ -519,31 +973,37 @@ class VmProxmox(_Pve):
             compress="zstd",  # sans effet vers PBS ; ailleurs, l'archive brute pèse le disque écrit
             **{"notes-template": nom[:100]},
         )
-        archives = self._archives(vmid)
+        archives = self._archives(vm_id)
         if not archives:
             raise erreurs.amont_indisponible("proxmox", "vzdump terminé sans archive visible.")
         return max(archives, key=lambda a: a.get("ctime", 0))["volid"]
 
-    def _archives(self, vmid: str) -> list[dict]:
-        st = self.cfg.stockage_sauvegarde
-        return (
-            self._api(
-                "GET", f"/nodes/{self.cfg.noeud}/storage/{st}/content", content="backup", vmid=vmid
-            )
-            or []
-        )
+    def _archives(self, vm_id: str) -> list[dict]:
+        chemin = f"/nodes/{self._noeud_de(vm_id)}/storage/{self.cfg.stockage_sauvegarde}/content"
+        return self._api("GET", chemin, content="backup", vmid=vm_id.partition("/")[2]) or []
 
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
         if ":" not in instantane_id:
-            self._tache("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback")
+            try:
+                self._tache("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback")
+            except erreurs.AppError as exc:
+                if "not most recent snapshot" not in str(exc):
+                    raise
+                raise erreurs.conflit(
+                    "Sur ce stockage (ZFS), seul l'instantané le plus récent se restaure : "
+                    "supprimez d'abord les plus récents que lui.",
+                    "instantane_ancien",
+                ) from None
             # Sans mémoire figée, la VM revient éteinte. `rollback?start=1` ne sert pas : il
             # lance l'allumage à part, sans qu'on puisse l'attendre.
             if self.statut(vm_id) == v.StatutVm.arretee:
                 self._tache("POST", self._qemu(vm_id) + "/status/start")
+                self._attendre_etat(vm_id, "running")
             return
-        noeud, _, vmid = vm_id.partition("/")
+        noeud, vmid = self._noeud_de(vm_id), vm_id.partition("/")[2]
         if self.statut(vm_id) != v.StatutVm.arretee:
             self._tache("POST", self._qemu(vm_id) + "/status/stop")
+            self._attendre_etat(vm_id, "stopped")
         self._tache(
             "POST",
             f"/nodes/{noeud}/qemu",
@@ -555,9 +1015,19 @@ class VmProxmox(_Pve):
             pool=self.cfg.pool,
         )
         self._tache("POST", self._qemu(vm_id) + "/status/start")
+        self._attendre_etat(vm_id, "running")
 
     def essayer_copie(self, vm_id: str, instantane_id: str) -> bool:
-        n = self.cfg.noeud
+        n = self._noeud_de(vm_id)
+        if (
+            ":" not in instantane_id
+            and self.grappe
+            and self._stockage.get("plugintype") == "zfspool"
+        ):
+            raise erreurs.non_porte(
+                "Sur un stockage ZFS, un instantané ne se copie pas : l'exercice de reprise demande "
+                "un stockage de sauvegarde."
+            )
         vmid = int(self._api("GET", "/cluster/nextid"))
         essai = f"{n}/{vmid}"
         nom = f"essai-reprise-{vmid}"
@@ -626,9 +1096,7 @@ class VmProxmox(_Pve):
 
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
         if ":" in instantane_id:
-            return any(
-                a.get("volid") == instantane_id for a in self._archives(vm_id.partition("/")[2])
-            )
+            return any(a.get("volid") == instantane_id for a in self._archives(vm_id))
         try:
             snaps = self._api("GET", self._qemu(vm_id) + "/snapshot") or []
         except erreurs.AppError as exc:
@@ -641,7 +1109,7 @@ class VmProxmox(_Pve):
         """Celle de l'archive ; Proxmox ne mesure pas un instantané, qui vit dans le disque."""
         if ":" not in instantane_id:
             return None
-        archives = self._archives(vm_id.partition("/")[2])
+        archives = self._archives(vm_id)
         octets = next((a.get("size") for a in archives if a.get("volid") == instantane_id), None)
         return round(octets / 1e9, 1) if octets else None
 
@@ -651,7 +1119,8 @@ class VmProxmox(_Pve):
             self._tolerer_404(
                 lambda: self._api(
                     "DELETE",
-                    f"/nodes/{self.cfg.noeud}/storage/{st}/content/{quote(instantane_id, safe='')}",
+                    f"/nodes/{self._noeud_de(vm_id)}/storage/{st}/content/"
+                    + quote(instantane_id, safe=""),
                 )
             )
             return
@@ -671,8 +1140,29 @@ class VmProxmox(_Pve):
         raise erreurs.non_porte("Proxmox : la sortie console série n'est pas exposée par l'API.")
 
     def migrer(self, vm_id: str) -> str:
-        # ponytail: placement fixé par la config ; `POST …/migrate` quand le multi-nœud arrive.
-        raise erreurs.non_porte("Proxmox : migration entre nœuds non portée (nœud unique).")
+        if not self.grappe:
+            raise erreurs.non_porte("Ce socle Proxmox n'a qu'un nœud : rien où migrer.")
+        vmid = vm_id.partition("/")[2]
+        cible = self._placer(sauf=self._noeud_de(vm_id))
+        en_marche = self.statut(vm_id) == v.StatutVm.en_marche
+        self._tache(
+            "POST",
+            self._qemu(vm_id) + "/migrate",
+            _ATTENTE_ARCHIVE_S,
+            target=cible,
+            online=1 if en_marche else None,
+            **{"with-local-disks": 1 if en_marche and not self._stockage.get("shared") else None},
+        )
+        # Sous haute disponibilité, la tâche ne fait que demander : seul le nœud d'arrivée prouve.
+        fin = time.monotonic() + _ATTENTE_ARCHIVE_S
+        while self._position(vmid) != cible:
+            etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+            if (etat.get("ha") or {}).get("state") == "error" or time.monotonic() > fin:
+                raise erreurs.amont_indisponible(
+                    "proxmox", "La migration n'a pas abouti : la machine est restée sur son nœud."
+                )
+            time.sleep(2)
+        return cible
 
 
 class EspaceProxmox(_Pve):
@@ -688,46 +1178,83 @@ class EspaceProxmox(_Pve):
         hotes = list(itertools.islice(reseau.hosts(), 2, None))
         if len(hotes) < 4:
             raise erreurs.validation("Réseau trop petit.", {"cidr": "Au moins un /29."})
+        self._exiger_plage_libre(reseau)
         fait: list[str] = []
+        zone = None
         try:
             self._api("POST", "/pools", poolid=pool, comment=f"Espace {spec.code} ({spec.org_id})")
             fait.append("pool")
             self._api("POST", "/access/groups", groupid=pool, comment=f"Espace {spec.code}")
             fait.append("groupe")
             self._api("PUT", "/access/acl", path=f"/pool/{pool}", roles="PVEVMUser", groups=pool)
-            self._api("POST", "/cluster/sdn/vnets", vnet=vnet, zone=self.cfg.zone_sdn, alias=pool)
+            if self.grappe:
+                zone = self._creer_zone(spec.code)
+            self._creer_vnet(vnet, zone or self.cfg.zone_sdn, pool)
             fait.append("vnet")
-            self._api(
-                "POST",
-                f"/cluster/sdn/vnets/{vnet}/subnets",
-                subnet=str(reseau),
-                type="subnet",
-                gateway=str(next(reseau.hosts())),
-                snat=1,
-                **{"dhcp-range": f"start-address={hotes[0]},end-address={hotes[-1]}"},
-            )
+            self._creer_sous_reseau(vnet, reseau, snat=1)
             self._appliquer_sdn()
         except Exception:
-            self._defaire(pool, vnet, fait)
+            self._defaire(pool, vnet, fait, zone)
             raise
-        return {"proxmox_pool": pool, "reseau_id": vnet, "proxmox_zone": self.cfg.zone_sdn}
+        return {
+            "proxmox_pool": pool,
+            "reseau_id": vnet,
+            "proxmox_zone": zone or self.cfg.zone_sdn,
+        }
+
+    def _creer_zone(self, code: str) -> str:
+        """Une zone par Espace, donc une table de routage par Espace : dans une même zone EVPN, tous
+        les VNets se joignent."""
+        zone = "z" + _nom_vnet(code)[1:]
+        noeuds = str(self._zone.get("exitnodes") or "").split(",")
+        self._avec_vni(
+            0,
+            lambda vni: self._api(
+                "POST",
+                "/cluster/sdn/zones",
+                zone=zone,
+                type="evpn",
+                **{"vrf-vxlan": vni},
+                **{k: self._zone.get(k) for k in _ZONE_COPIEE},
+                # Une seule sortie à la fois, sans quoi une réponse revient par un nœud qui n'a pas
+                # traduit l'aller ; répartie d'un Espace à l'autre, et relayée si elle tombe.
+                **{"exitnodes-primary": noeuds[int(zone[1:], 16) % len(noeuds)]}
+                if len(noeuds) > 1
+                else {},
+            ),
+        )
+        return zone
 
     def supprimer(self, secrets: dict[str, str]) -> None:
         pool, vnet = secrets.get("proxmox_pool"), secrets.get("reseau_id")
         if pool and vnet:
-            self._defaire(pool, vnet, ["pool", "groupe", "vnet"], strict=True)
+            zone = secrets.get("proxmox_zone")
+            propre = zone if zone != self.cfg.zone_sdn else None
+            self._defaire(pool, vnet, ["pool", "groupe", "vnet"], propre, strict=True)
 
-    def _defaire(self, pool: str, vnet: str, fait: list[str], strict: bool = False) -> None:
+    def _defaire(
+        self, pool: str, vnet: str, fait: list[str], zone: str | None = None, strict: bool = False
+    ) -> None:
         etapes = []
-        if "vnet" in fait:
-            etapes += [
-                lambda: [
-                    self._api("DELETE", f"/cluster/sdn/vnets/{vnet}/subnets/{s['subnet']}")
-                    for s in self._api("GET", f"/cluster/sdn/vnets/{vnet}/subnets") or []
-                ],
-                lambda: self._api("DELETE", f"/cluster/sdn/vnets/{vnet}"),
-                self._appliquer_sdn,
+        vnets = [vnet] if "vnet" in fait else []
+        if zone:  # Proxmox refuse de retirer une zone qui porte encore un VNet
+            vnets += [
+                x["vnet"]
+                for x in self._api("GET", "/cluster/sdn/vnets") or []
+                if x.get("zone") == zone and x["vnet"] != vnet
             ]
+        for n in vnets:
+            etapes += [
+                lambda n=n: [
+                    self._api("DELETE", f"/cluster/sdn/vnets/{n}/subnets/{s['subnet']}")
+                    for s in self._api("GET", f"/cluster/sdn/vnets/{n}/subnets") or []
+                ],
+                lambda n=n: self._api("DELETE", f"/cluster/sdn/vnets/{n}"),
+            ]
+        if zone:
+            etapes.append(lambda: self._api("DELETE", f"/cluster/sdn/zones/{zone}"))
+        if etapes:
+            etapes.append(self._appliquer_sdn)
         if "groupe" in fait:
             etapes.append(lambda: self._api("DELETE", f"/access/groups/{pool}"))
         if "pool" in fait:
@@ -767,11 +1294,15 @@ class ReseauProxmox(_Pve):
 
     def associer_ip(self, ip_id: str, vm_id: str) -> None:
         cidr, _, passerelle = ip_id.partition("@")
+        conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
+        prive = str(conf.get("ipconfig0") or "")
         self._api(
             "PUT",
             self._qemu(vm_id) + "/config",
             net1=f"virtio,bridge={self.cfg.pont_public},firewall=1",
             ipconfig1=f"ip={cidr},gw={passerelle}",
+            # Adresse privée fixe : deux passerelles par défaut se disputeraient la route.
+            ipconfig0=prive.partition(",gw=")[0] if ",gw=" in prive else None,
         )
         self._redemarrer_si_allumee(vm_id)
 
@@ -779,7 +1310,13 @@ class ReseauProxmox(_Pve):
         if not vm_id:
             return
         try:
-            self._config_avant_redemarrage(vm_id, delete="net1,ipconfig1")
+            conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
+            prive = re.fullmatch(r"ip=([\d.]+/\d+)", str(conf.get("ipconfig0") or ""))
+            rendue = None
+            if prive:  # la passerelle retirée par `associer_ip` : première adresse du réseau
+                passerelle = next(ipaddress.ip_interface(prive[1]).network.hosts())
+                rendue = f"{prive[0]},gw={passerelle}"
+            self._config_avant_redemarrage(vm_id, delete="net1,ipconfig1", ipconfig0=rendue)
         except erreurs.AppError as exc:
             if exc.statut == 404:
                 return
@@ -794,17 +1331,10 @@ class ReseauProxmox(_Pve):
     def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
         vnet = _nom_vnet(f"{espace.get('proxmox_pool')}/{nom}")
         reseau = ipaddress.ip_network(cidr)
-        hotes = list(itertools.islice(reseau.hosts(), 2, None))
-        self._api("POST", "/cluster/sdn/vnets", vnet=vnet, zone=self.cfg.zone_sdn, alias=nom[:60])
+        self._exiger_plage_libre(reseau)
+        self._creer_vnet(vnet, espace.get("proxmox_zone") or self.cfg.zone_sdn, nom[:60])
         try:
-            self._api(
-                "POST",
-                f"/cluster/sdn/vnets/{vnet}/subnets",
-                subnet=str(reseau),
-                type="subnet",
-                gateway=str(next(reseau.hosts())),
-                **{"dhcp-range": f"start-address={hotes[0]},end-address={hotes[-1]}"},
-            )
+            self._creer_sous_reseau(vnet, reseau)
             self._appliquer_sdn()
         except Exception:
             self._tolerer_absent(lambda: self.supprimer_reseau(vnet))
@@ -907,6 +1437,37 @@ class ReseauProxmox(_Pve):
                 return False
             raise
         return True
+
+
+_COPIE_DE = "copie-de-"
+_ETIQUETTE_IP = "ip-"
+# Ce que la zone d'un Espace reprend de la zone modèle.
+_ZONE_COPIEE = (
+    "controller",
+    "exitnodes",
+    "exitnodes-local-routing",
+    "advertise-subnets",
+    "disable-arp-nd-suppression",
+    "mtu",
+    "nodes",
+    "ipam",
+)
+
+
+def _etiquettes(x: dict) -> set[str]:
+    return {e for e in re.split(r"[;, ]+", str(x.get("tags") or "")) if e}
+
+
+def _etiquettes_ip(conf: dict, cartes: list[int]) -> set[str]:
+    """Les étiquettes d'adresse que portent ces cartes."""
+    lues = (re.match(r"ip=([\d.]+)/", str(conf.get(f"ipconfig{i}") or "")) for i in cartes)
+    return {f"{_ETIQUETTE_IP}{m_[1]}" for m_ in lues if m_} & _etiquettes(conf)
+
+
+def _carte(pont: str, sous_reseau: dict | None) -> str:
+    # `mtu=1` : celui du pont. Le réseau entre nœuds est encapsulé, donc un peu plus étroit ; une
+    # VM qui l'ignore perd ses gros paquets sans message.
+    return f"virtio,bridge={pont},firewall=1" + (",mtu=1" if sous_reseau else "")
 
 
 def _nom_vnet(code: str) -> str:
@@ -1050,6 +1611,7 @@ class K8sProxmox(_Pve):
                     role = serveur
                 # Le contrôleur d'entrée est un module que le client choisit, pas un acquis.
                 self._installer(ids[-1], nom, version, jeton, role + " --disable traefik")
+            self._separer(ids)
             for p in spec.pools:
                 self.regler_pool(";".join(ids), spec, p, ())
         except Exception:
@@ -1060,6 +1622,23 @@ class K8sProxmox(_Pve):
                     pass
             raise
         return {"id": ";".join(ids), "statut": "CREATE_COMPLETE"}
+
+    def _separer(self, ids: list[str]) -> None:
+        """Trois serveurs sur trois nœuds, même après une reprise : etcd survit à la perte d'un
+        serveur, pas de deux."""
+        if len(ids) < 2 or not self.grappe:
+            return
+        sids = [f"vm:{i.partition('/')[2]}" for i in ids]
+        surveillees = {x.get("sid") for x in self._api("GET", "/cluster/ha/resources") or []}
+        if surveillees >= set(sids):
+            self._api(
+                "POST",
+                "/cluster/ha/rules",
+                rule=f"k3s-{sids[0].removeprefix('vm:')}",
+                type="resource-affinity",
+                affinity="negative",
+                resources=",".join(sids),
+            )
 
     def _vm(self, spec: Any, nom: str, g: v.Gabarit, etiquettes: dict[str, str]) -> str:
         vms = VmProxmox(self.cfg, self._http)
@@ -1098,14 +1677,14 @@ class K8sProxmox(_Pve):
         """(serveurs, workers), chaque VM avec `id`, `name` et son jeu d'étiquettes."""
         serveurs = cluster_id.split(";")
         marque = f"k8scp-{serveurs[0].partition('/')[2]}"
-        vus = {}
-        for x in self._api("GET", f"/nodes/{self.cfg.noeud}/qemu") or []:
-            tags = set(re.split(r"[;, ]+", x.get("tags") or ""))
-            vus[f"{self.cfg.noeud}/{x['vmid']}"] = {**x, "tags": tags}
-        for vm_id, x in vus.items():
-            x["id"] = vm_id
-        workers = [x for i, x in vus.items() if marque in x["tags"] and i not in serveurs]
-        return [vus[i] for i in serveurs if i in vus], sorted(workers, key=lambda x: int(x["vmid"]))
+        # Par VMID : le nœud écrit dans l'identifiant est celui de naissance.
+        vus = {
+            str(x["vmid"]): {**x, "id": f"{x['node']}/{x['vmid']}", "tags": _etiquettes(x)}
+            for x in self._vms()
+        }
+        connus = [i.partition("/")[2] for i in serveurs]
+        workers = [x for i, x in vus.items() if marque in x["tags"] and i not in connus]
+        return [vus[i] for i in connus if i in vus], sorted(workers, key=lambda x: int(x["vmid"]))
 
     def statut(self, cluster_id: str) -> str:
         serveurs, workers = self._inventaire(cluster_id)
@@ -1429,7 +2008,7 @@ class VolumeProxmox(_Pve):
         m_ = re.search(r":(?:[^/]*/)?vm-(\d+)-disk-", volid)
         if not m_:
             raise erreurs.introuvable("Volume", volid)
-        return f"{self.cfg.noeud}/{m_.group(1)}"
+        return f"{self.cfg.noeud}/{m_.group(1)}"  # `_api` la retrouve si elle est ailleurs
 
     def _emplacement(self, vm_id: str, volid: str) -> str | None:
         conf = self._api("GET", self._qemu(vm_id) + "/config") or {}
@@ -1446,7 +2025,7 @@ class VolumeProxmox(_Pve):
         if volume_id.startswith("attente:"):
             valeur = f"{self.cfg.stockage}:{volume_id.partition(':')[2]}"
         else:
-            if self._proprietaire(volume_id) != vm_id:
+            if self._proprietaire(volume_id).partition("/")[2] != vm_id.partition("/")[2]:
                 raise erreurs.non_porte(
                     "Sur ce socle, un volume ne se rattache qu'à la VM qui l'a créé.",
                     "volume_detache",
@@ -1570,7 +2149,8 @@ class HoteProxmox(_Pve):
 
 class LbProxmox(_Pve):
     """Répartiteur Traefik : une VM clonée, configurée par l'agent QEMU, qui lit ses routeurs
-    et ses membres sur le portail (fournisseur HTTP). Sans haute disponibilité : une VM."""
+    et ses membres sur le portail (fournisseur HTTP). Une seule VM : sur une grappe, elle
+    redémarre sur un autre nœud si le sien tombe, avec une coupure de quelques minutes."""
 
     est_reel = True
     capacites = frozenset({LB})

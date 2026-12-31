@@ -206,12 +206,14 @@ async def cible_espace(ctx: Contexte, espace_id: str | None) -> Cible:
 def _absentes(b: m.Backend, sec: dict[str, str]) -> frozenset[str]:
     """Les capacités du type que ce socle-ci n'a pas. OpenStack : les services que son dernier
     test n'a pas trouvés (Octavia, Magnum, réseau externe…). Proxmox : IP publique et
-    passerelle VPN passent par le pont public, elles n'existent pas sans lui."""
+    passerelle VPN passent par le pont public, elles n'existent pas sans lui ; migrer demande un
+    second nœud (`hosts`, relevé par le test : 1 tant que le réseau ne traverse pas les nœuds)."""
     if b.type == "openstack":
         return frozenset((sec.get("absentes") or "").split())
-    if b.type != "proxmox" or sec.get("pont_public"):
+    if b.type != "proxmox":
         return frozenset()
-    return frozenset({"ip_dediee", "vpn"})
+    sans_pont = frozenset() if sec.get("pont_public") else frozenset({"ip_dediee", "vpn"})
+    return sans_pont | (frozenset({"vm.migrer"}) if b.hosts < 2 else frozenset())
 
 
 # ── socles : ce que le super admin déclare, ce qu'une organisation peut choisir ──
@@ -340,6 +342,47 @@ async def placer_espace(
     return b
 
 
+async def exiger_plage_libre(ctx: Contexte, espace_id: str, cidr: str, neuf: bool) -> None:
+    """Sur Proxmox, deux réseaux d'un même socle ne peuvent pas se recouvrir, même entre clients :
+    le refuser à la demande, avec une plage libre, plutôt qu'au milieu de la création. `neuf` :
+    `cidr` est celui de l'Espace lui-même, déjà inscrit ; sinon, un réseau de plus."""
+    import ipaddress
+
+    b = await backend_de_l_espace(ctx, espace_id)
+    if b is None or b.type != "proxmox" or ctx.reglages.simuler_socles:
+        return
+    voisins = {p.espaceId for p in await depot_placement.tous(ctx) if p.backendId == b.id}
+    async with rls.sans_org(ctx.session):
+        lignes = (
+            await ctx.session.execute(
+                select(Ressource.id, Ressource.donnees).where(
+                    Ressource.type.in_(("espace", "reseau")), Ressource.supprime_le.is_(None)
+                )
+            )
+        ).all()
+    pris = [
+        ipaddress.ip_network(d["cidr"], strict=False)
+        for i, d in lignes
+        if not (neuf and i == espace_id) and (d.get("espaceId") or i) in voisins and d.get("cidr")
+    ]
+    voulu = ipaddress.ip_network(cidr, strict=False)
+    if not any(voulu.overlaps(r) for r in pris):
+        return
+    libre = next(
+        (
+            r
+            for r in ipaddress.ip_network("10.0.0.0/8").subnets(new_prefix=max(16, voulu.prefixlen))
+            if not any(r.overlaps(x) for x in pris)
+        ),
+        None,
+    )
+    raise erreurs.validation(
+        "Cette plage d'adresses n'est pas disponible sur ce socle."
+        + (f" Essayez {libre}." if libre else ""),
+        {"cidr": f"Libre : {libre}" if libre else "Indisponible."},
+    )
+
+
 async def socle_de_l_espace(ctx: Contexte, e: m.EspaceCloud) -> m.EspaceCloud:
     b = await backend_de_l_espace(ctx, e.id) or await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
     if b is None:
@@ -401,12 +444,13 @@ async def purger_travail(ctx: Contexte, travail: Travail, marque: str) -> None:
 
 async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
     """Un appel réel, en lecture, avec la connexion déposée : `424` si l'amont ne répond pas."""
-    from synelia_fournisseurs.proxmox import VmProxmox
+    from synelia_fournisseurs.proxmox import SocleProxmox
 
     if b.type == "proxmox":
-        conf = config_proxmox(await depot_backend.secrets(ctx, b.id))
-        v = await asyncio.to_thread(VmProxmox(conf)._api, "GET", "/version")
-        return {"ok": True, "version": (v or {}).get("version"), "message": f"Nœud {conf.noeud}"}
+        socle = SocleProxmox(config_proxmox(await depot_backend.secrets(ctx, b.id)))
+        v = await asyncio.to_thread(socle._api, "GET", "/version")
+        dit = await asyncio.to_thread(socle.diagnostic)
+        return {"ok": True, "version": (v or {}).get("version"), "message": dit}
     if b.type == "openstack":
         with fabrique.sur(await openstack_du_socle(ctx, b)):
             if fabrique.mode() == "simule":
@@ -474,25 +518,19 @@ async def capacite_openstack(ctx: Contexte, b: m.Backend) -> dict[str, object]:
 
 
 async def capacite_proxmox(ctx: Contexte, b: m.Backend) -> dict[str, object]:
-    """Capacité du nœud d'accueil et de son stockage. Vide si le jeton n'a pas le droit de la
-    lire : la connexion reste bonne, la capacité se saisit alors à la main."""
-    from synelia_fournisseurs.proxmox import VmProxmox
+    """Capacité du nœud d'accueil, ou de toute la grappe, et de son stockage. Vide si le jeton n'a
+    pas le droit de la lire : la connexion reste bonne, la capacité se saisit alors à la main."""
+    from synelia_fournisseurs.proxmox import SocleProxmox
 
     conf = config_proxmox(await depot_backend.secrets(ctx, b.id))
-    api = VmProxmox(conf)._api
     try:
-        n = await asyncio.to_thread(api, "GET", f"/nodes/{conf.noeud}/status")
-        st = await asyncio.to_thread(
-            api, "GET", f"/nodes/{conf.noeud}/storage/{conf.stockage}/status"
-        )
-        quota = m.Quota(
-            vcpu=int(n["cpuinfo"]["cpus"]),
-            ramGo=round(n["memory"]["total"] / 2**30),
-            stockageTo=round(st["total"] / 2**40, 3),
-        )
+        c = await asyncio.to_thread(SocleProxmox(conf).capacite)
     except (erreurs.AppError, KeyError, TypeError):
         return {}
-    return {"hosts": 1, "capacite": quota.model_dump(mode="json")}
+    if not (c["vcpu"] and c["ram_go"] and c["stockage_to"]):
+        return {}
+    quota = m.Quota(vcpu=int(c["vcpu"]), ramGo=int(c["ram_go"]), stockageTo=c["stockage_to"])
+    return {"hosts": int(c["noeuds"]), "capacite": quota.model_dump(mode="json")}
 
 
 async def plage_avec_usage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:

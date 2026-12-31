@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Gabarit Linux cloud-init + qemu-guest-agent. Usage : gabarit.sh VMID URL_QCOW2
+# Sur une grappe aux processeurs différents : CPU=x86-64-v3, sans quoi une VM ne migre pas à chaud.
 set -euo pipefail
 VMID=$1 IMAGE=$2 NOM=${3:-debian-13}
+STOCKAGE=${STOCKAGE:-local-lvm} CPU=${CPU:-host}
 export DEBIAN_FRONTEND=noninteractive
 T=$(mktemp -d /var/tmp/gabarit.XXXX)
 trap 'umount -R "$T/m" 2>/dev/null || true; losetup -D; rm -rf "$T"' EXIT
@@ -19,9 +21,9 @@ rm "$T/m/etc/resolv.conf"
 : >"$T/m/etc/machine-id"
 umount -R "$T/m"
 losetup -d "$BOUCLE"
-qm create "$VMID" --name "$NOM" --memory 1024 --cores 1 --cpu host --ostype l26 \
+qm create "$VMID" --name "$NOM" --memory 1024 --cores 1 --cpu "$CPU" --ostype l26 \
   --scsihw virtio-scsi-single --net0 virtio,bridge=vmbr0 --agent enabled=1 \
   --serial0 socket --vga serial0
-qm set "$VMID" --scsi0 "local-lvm:0,import-from=$T/i.raw,discard=on" \
-  --ide2 local-lvm:cloudinit --boot order=scsi0 --ciuser synelia --ipconfig0 ip=dhcp
+qm set "$VMID" --scsi0 "$STOCKAGE:0,import-from=$T/i.raw,discard=on${FORMAT:+,format=$FORMAT}" \
+  --ide2 "$STOCKAGE:cloudinit" --boot order=scsi0 --ciuser synelia --ipconfig0 ip=dhcp
 qm template "$VMID"
