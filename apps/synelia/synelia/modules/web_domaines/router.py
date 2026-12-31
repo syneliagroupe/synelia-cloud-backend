@@ -4,7 +4,6 @@ import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
-from pydantic import BaseModel, Field
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 from synelia_kernel.dates import dans
@@ -20,23 +19,14 @@ from synelia.travaux import demarrer_travail
 router = APIRouter(prefix="/web/domaines", tags=["Web Cloud — domaines & DNS"])
 
 
-class ParametresEntreeWeb(BaseModel):
-    """DNS publics à viser pour un domaine externe (alignés sur `SYNELIA_DOMAINE_DNS_*`)."""
-
-    dnsEntreeA: str | None = Field(default=None, description="Apex `@` — entrée edge IPv4")
-    dnsEntreeWildcardCname: str | None = Field(
-        default=None, description="Wildcard `*` — CNAME vers le vhost edge"
-    )
-
-
 @router.get(
     "/parametres-entree",
-    response_model=ParametresEntreeWeb,
+    response_model=m.WebDomainesParametresEntreeGetResponse,
     response_model_exclude_none=True,
 )
 async def parametres_entree_web(ctx: Contexte = Depends(exige(None))) -> Any:
     r = ctx.reglages
-    return ParametresEntreeWeb(
+    return m.WebDomainesParametresEntreeGetResponse(
         dnsEntreeA=r.domaine_dns_entree_a,
         dnsEntreeWildcardCname=r.domaine_dns_entree_wildcard_cname,
     )

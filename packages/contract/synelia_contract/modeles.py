@@ -4704,6 +4704,49 @@ class AdminFacturationMargesGetResponse(RootModel[list[MargeBackend]]):
     root: list[MargeBackend]
 
 
+class AdminFacturationVentilationGetResponseItem(BaseModel):
+    famille: str
+    montant: Annotated[int, Field(description="FCFA hors taxes.")]
+    pct: float
+
+
+class AdminFacturationVentilationGetResponse(
+    RootModel[list[AdminFacturationVentilationGetResponseItem]]
+):
+    root: list[AdminFacturationVentilationGetResponseItem]
+
+
+class Organisation2(BaseModel):
+    org: Annotated[str, Field(description="Nom de l’organisation.")]
+    agents: int
+    publies: Annotated[int, Field(description="Agents publiés.")]
+    flux: int
+    cles: int
+    jetons: int
+
+
+class Modele(BaseModel):
+    slug: str
+    nom: str
+    hebergement: str
+    agents: int
+
+
+class AdminIaGetResponse(BaseModel):
+    jetons: int
+    organisations: list[Organisation2]
+    modeles: list[Modele]
+
+
+class AdminJetonsGetResponse(BaseModel):
+    donnees: list[CleApi]
+    pagination: Pagination
+
+
+class AdminJetonsJetonIdRotationPostRequest(BaseModel):
+    delaiGraceHeures: int | None = None
+
+
 class AdminLeadsGetResponse(BaseModel):
     donnees: list[Lead]
     pagination: Pagination
@@ -4768,6 +4811,10 @@ class AdminOrganisationsOrgIdNotificationPostRequest(BaseModel):
 
 class AdminOrganisationsOrgIdNotificationPostResponse(BaseModel):
     destinataires: int
+
+
+class AdminOrganisationsOrgIdTicketsGetResponse(RootModel[list[Ticket]]):
+    root: list[Ticket]
 
 
 class AdminPlacementsGetResponse(RootModel[list[Placement]]):
@@ -5163,6 +5210,15 @@ class FacturationPaystackPrepayerPostRequest(BaseModel):
 class FacturationPaystackVerifierReferenceGetResponse(BaseModel):
     reference: str
     statut: Literal["payee", "en_attente"]
+
+
+class FacturationPaystackWebhookPostRequest(BaseModel):
+    event: str | None = None
+    data: dict[str, Any] | None = None
+
+
+class FacturationPaystackWebhookPostResponse(BaseModel):
+    statut: Literal["recu", "signature_invalide"]
 
 
 class FacturationPrepayeRechargementPostResponse(BaseModel):
@@ -5574,6 +5630,24 @@ class ProjetsProjetIdVariablesPutResponse(BaseModel):
     servicesARedeployer: list[str] | None = None
 
 
+class ProjetsServicesGetResponse(RootModel[list[ServiceProjet]]):
+    root: list[ServiceProjet]
+
+
+class PublicCapaciteGetResponseItem(BaseModel):
+    site: str
+    vcpu: int
+    ramGo: int
+    stockageTo: float
+    chargePct: int
+    hotes: int
+    socles: list[str]
+
+
+class PublicCapaciteGetResponse(RootModel[list[PublicCapaciteGetResponseItem]]):
+    root: list[PublicCapaciteGetResponseItem]
+
+
 class PublicCatalogueServicesGetResponse(BaseModel):
     donnees: list[FicheCatalogue]
     pagination: Pagination
@@ -5929,6 +6003,12 @@ class VpnTunnelIdProfilsPostResponse(BaseModel):
     expire: AwareDatetime | None = None
 
 
+class VpnTunnelIdProfilsProfilNomGetResponse(BaseModel):
+    nom: str
+    configuration: str
+    expire: AwareDatetime | None = None
+
+
 class WebBackupGetResponse(BaseModel):
     donnees: list[SauvegardeWeb]
     pagination: Pagination
@@ -5976,6 +6056,10 @@ class WebBasesServeurIdBasesBaseNomExportPostRequest(BaseModel):
 
 class WebBasesServeurIdBasesBaseNomImportPostRequest(BaseModel):
     archiveId: Annotated[str, Field(description="Identifiant de l’archive téléversée.")]
+
+
+class WebBasesServeurIdRotationMotDePassePostResponse(BaseModel):
+    motDePasse: str
 
 
 class WebBasesServeurIdUtilisateursPostRequest(BaseModel):
@@ -6049,6 +6133,13 @@ class WebDomainesDomaineIdCodeAuthPostResponse(BaseModel):
 
 class WebDomainesDomaineIdRenouvellementPostRequest(BaseModel):
     dureeAnnees: int
+
+
+class WebDomainesParametresEntreeGetResponse(BaseModel):
+    dnsEntreeA: Annotated[str | None, Field(description="Adresse IPv4 pour l’apex `@`.")] = None
+    dnsEntreeWildcardCname: Annotated[
+        str | None, Field(description="Nom que vise l’enregistrement générique `*`.")
+    ] = None
 
 
 class WebDriveGetResponse(BaseModel):
@@ -6789,6 +6880,18 @@ class SyntheseClient(BaseModel):
 class AdminBackendsGetResponse(BaseModel):
     donnees: list[Backend]
     pagination: Pagination
+
+
+class AdminEspacesGetResponse(RootModel[list[EspaceCloud]]):
+    root: list[EspaceCloud]
+
+
+class AdminOrganisationsOrgIdEspacesGetResponse(RootModel[list[EspaceCloud]]):
+    root: list[EspaceCloud]
+
+
+class AdminOrganisationsOrgIdMembresGetResponse(RootModel[list[Membre]]):
+    root: list[Membre]
 
 
 class EspacesGetResponse(BaseModel):
