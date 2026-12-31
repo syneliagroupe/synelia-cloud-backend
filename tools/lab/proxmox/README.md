@@ -11,6 +11,7 @@ Un vrai Proxmox VE 9 dans une VM iximiuz Labs, pour essayer les pilotes de
 | `gabarit.sh` | gabarit Debian 13 cloud-init avec `qemu-guest-agent` |
 | `essai.sh` | `test_lab_proxmox.py` contre ce Proxmox (~10 min) ; accepte les arguments de pytest |
 | `portail.sh` | l'application, socle Proxmox réel et OpenStack simulé ; `portail.sh api` la laisse sur :4000 |
+| `portail.sh bases postgresql 16 17` | une base managée, de la création à la montée de version, vérifiée en SQL |
 
 ## Démarrer
 

@@ -108,7 +108,6 @@ def ecarts() -> Counter[tuple[str, str]]:
 # Écarts constatés au 2026-12-03 (master 87a6a46), à faire disparaître : phases 2 à 4 de
 # la revue de structure. Abaisser un compte dès qu'un écart est corrigé.
 TOLERES: dict[tuple[str, str], int] = {
-    ("isinstance-sur-pilote", "bases/router.py"): 1,
     ("isinstance-sur-pilote", "espaces/openvpn.py"): 1,
     ("isinstance-sur-pilote", "kubernetes/service.py"): 1,
     ("isinstance-sur-pilote", "projets/service.py"): 4,
@@ -121,7 +120,6 @@ TOLERES: dict[tuple[str, str], int] = {
     ("routeur-importe-sql-ou-amont", "admin_jetons/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "audit/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "auth/router.py"): 2,
-    ("routeur-importe-sql-ou-amont", "bases/router.py"): 1,
     ("routeur-importe-sql-ou-amont", "catalogue/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "compte/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "facturation/router.py"): 1,

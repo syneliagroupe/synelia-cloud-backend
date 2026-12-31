@@ -38,6 +38,7 @@ class FauxPve:
         self.vnets: dict[str, list[str]] = {}
         self.groupes: dict[str, list[dict]] = {}
         self.archives: list[dict] = []
+        self.clones: list[str] = []
         self.restaurations: list[str] = []
         self.executions: list[tuple[int, str]] = []  # (vmid, script) passés à l'agent QEMU
         self.fichiers: dict[str, bytes] = {}  # écrits par `agent/file-write`
@@ -143,6 +144,7 @@ class FauxPve:
             return httpx.Response(500, json={"data": None, "message": f"VM {vmid} does not exist"})
         vm, reste = self.vms[vmid], p[4:]
         if reste == ["clone"]:
+            self.clones.append(p[3])
             self.vms[int(corps["newid"])] = {
                 "name": corps["name"],
                 "status": "stopped",
@@ -617,6 +619,11 @@ def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
     assert scripts[-1].startswith("cat /srv/b/gros.part* >/srv/b/gros")
 
     assert hote.mesurer(h["hote_id"]) == {"cpu": 25.0, "ram": 25.0}
+    copie = hote.creer("copie", Gabarit("p", "p", 1, 2, 80), "evnet", {}, h["hote_id"])
+    assert faux.clones[-1] == h["hote_id"].split("/")[1]  # la VM, pas le gabarit
+    hote.redimensionner(copie["hote_id"], Gabarit("p", "p", 2, 4, 90))
+    vm = faux.vms[int(copie["hote_id"].split("/")[1])]
+    assert str(vm["config"]["cores"]) == "2" and vm["status"] == "running"
     faux.tronquee = 1
     with pytest.raises(erreurs.AppError):  # jamais un export amputé pris pour entier
         hote.executer(h["hote_id"], "cat gros")
