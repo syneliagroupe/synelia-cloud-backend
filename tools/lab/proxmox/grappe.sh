@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Labo à trois nœuds, après `installer.sh` sur chacun. À jouer en root sur le premier.
-#   ./grappe.sh monter pve2 pve3    grappe, zone EVPN, partage, rôle, jeton, gabarit
+# Labo à trois nœuds, après `installer.sh` sur chacun et `modules.sh` sur le premier. À jouer en
+# root sur le premier.
+#   ./grappe.sh monter pve2 pve3    grappe, zone EVPN, ZFS, sauvegardes, rôle, jeton, gabarit
 #   ./grappe.sh essai | relance | panne   les pilotes contre cette grappe (grappe.py)
 # Pour une vraie grappe : docs/runbooks/proxmox-grappe.md.
 set -euo pipefail
@@ -36,17 +37,31 @@ net.ipv4.ip_forward = 1
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 S
-sysctl -q --system; ifreload -a || true; systemctl enable --now frr; apt-get install -qy nfs-common >/dev/null'
+sysctl -q --system; ifreload -a || true; systemctl enable --now frr
+DEBIAN_FRONTEND=noninteractive apt-get install -qy nfs-common zfsutils-linux >/dev/null'
+  # Les modules que ce noyau n'a pas, compilés ici une fois (cf. modules.sh).
+  if [ -e /root/modules.tgz ] && [ "$n" != "$MOI" ]; then
+    scp -q /root/modules.tgz "$ICI/modules.sh" "root@$n:/root/"
+    ssh "root@$n" '/root/modules.sh /root/modules.tgz'
+  fi
+  # La même réserve ZFS partout, au même nom : la réplication le demande. Mémoire de ZFS bornée.
+  ssh "root@$n" 'echo "options zfs zfs_arc_max=268435456" >/etc/modprobe.d/zfs.conf
+echo 268435456 >/sys/module/zfs/parameters/zfs_arc_max
+zpool list vmdata >/dev/null 2>&1 || zpool create -o ashift=12 -O compression=lz4 vmdata /dev/vdb
+systemctl enable zfs-import-cache zfs-import.target zfs.target >/dev/null 2>&1 || true
+systemctl restart watchdog-mux; systemctl restart pve-ha-crm pve-ha-lrm'
 done
+pvesm status --storage vmdata >/dev/null 2>&1 ||
+  pvesm add zfspool vmdata --pool vmdata --content images --sparse 1
 
-# ── stockage : un partage NFS sur ce nœud, que Proxmox dit « shared » comme il le dit de Ceph
+# ── sauvegardes : un partage NFS sur ce nœud, qui tient lieu de serveur hors des trois
 DEBIAN_FRONTEND=noninteractive apt-get install -qy nfs-kernel-server >/dev/null
 mkdir -p /srv/partage
 echo '/srv/partage *(rw,sync,no_subtree_check,no_root_squash)' >/etc/exports.d/synelia.exports
 systemctl restart nfs-server
 exportfs -ra
 pvesm status --storage partage >/dev/null 2>&1 ||
-  pvesm add nfs partage --server "$IP" --export /srv/partage --content images,backup,import
+  pvesm add nfs partage --server "$IP" --export /srv/partage --content backup
 
 pvesh set /cluster/firewall/options --enable 1 --policy_in ACCEPT
 pvesh get /cluster/sdn/controllers/evpn >/dev/null 2>&1 ||
@@ -65,7 +80,7 @@ SECRET=$(pveum user token add synelia@pve portail --privsep 0 --output-format js
 
 # Une copie sur le deuxième nœud, aucune sur le troisième : les deux chemins du pilote sont joués.
 if ! qm config 9000 >/dev/null 2>&1; then
-  STOCKAGE=partage FORMAT=qcow2 "$ICI/gabarit.sh" 9000 \
+  CPU=x86-64-v3 STOCKAGE=vmdata "$ICI/gabarit.sh" 9000 \
     "${IMAGE:-https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2}"
   "$ICI/copier-gabarit.sh" 9000 "$1"
 fi
@@ -76,7 +91,7 @@ PVE_URL=$(for a in ${PAIRS//,/ }; do printf 'https://%s:8006,' "$a"; done | sed 
 PVE_JETON_ID=synelia@pve!portail
 PVE_JETON_SECRET=$SECRET
 PVE_NOEUD=$MOI
-PVE_STOCKAGE=partage
+PVE_STOCKAGE=vmdata
 PVE_STOCKAGE_SAUVEGARDE=partage
 PVE_PONT=vmbr0
 PVE_PONT_PUBLIC=vmbr1

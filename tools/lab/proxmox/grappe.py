@@ -93,6 +93,26 @@ def joint(cfg: ConfigProxmox, depuis: str, ip: str) -> bool:
     return lu.strip() == "3000000"
 
 
+def copies(pil: VmProxmox, i: str) -> list[dict]:
+    vmid = i.partition("/")[2]
+    return pil._api("GET", f"/nodes/{pil._noeud_de(i)}/replication", guest=vmid) or []
+
+
+def copier(pil: VmProxmox, i: str) -> None:
+    """Demande la réplication maintenant et l'attend, sur les deux autres nœuds."""
+    avant = int(time.time())
+    for j in copies(pil, i):
+        subprocess.run(  # noqa: S603, S607 — au portail, seule l'horloge de Proxmox la lance
+            ["ssh", f"root@{pil._noeud_de(i)}", f"pvesr schedule-now {j['id']}"], check=True
+        )
+    fin = time.monotonic() + 300
+    while not all(int(j.get("last_sync") or 0) >= avant - 1 for j in copies(pil, i)):
+        if time.monotonic() > fin:
+            raise SystemExit(f"ÉCHEC : copies de {i} : {copies(pil, i)}")
+        time.sleep(3)
+    exiger(len(copies(pil, i)) == 2, f"{i} copiée sur les deux autres nœuds")
+
+
 def essai(t: Essai) -> None:
     socle = SocleProxmox(BASE)
     dire(socle.diagnostic())
@@ -117,7 +137,20 @@ def essai(t: Essai) -> None:
         pil.executer(vms[0][0], "cat /proc/sys/kernel/random/boot_id") == boot, "sans redémarrer"
     )
     exiger(all(joint(a, vms[0][0], ip) for _, ip in vms), "le réseau l'a suivie")
-    copie = pil.sauvegarder(vms[0][0], "essai")
+    v0 = vms[0][0]
+    un, deux = pil.instantane(v0, "un"), pil.instantane(v0, "deux")
+    try:
+        pil.restaurer(v0, un)
+        raise SystemExit("ÉCHEC : un instantané ancien s'est restauré sur ZFS")
+    except erreurs.AppError as exc:
+        exiger(exc.statut == 409, f"instantané ancien refusé : {exc}")
+    pil.executer(v0, "echo apres >/srv/temoin && sync")
+    pil.restaurer(v0, deux)
+    pil._attendre_ip(v0)
+    exiger("non" in pil.executer(v0, "test -e /srv/temoin || echo non"), "le dernier se restaure")
+    pil.supprimer_instantane(v0, un)
+    copier(pil, v0)
+    copie = pil.sauvegarder(v0, "essai")
     exiger(pil.essayer_copie(vms[0][0], copie), "sa sauvegarde démarre")
     pil.supprimer_instantane(vms[0][0], copie)
 
@@ -179,6 +212,15 @@ def panne(t: Essai) -> None:
     perdue, ip = next(x for x in vms if pil._noeud_de(x[0]) != BASE.noeud)
     temoin = next(i for i, _ in vms if pil._noeud_de(i) == BASE.noeud)
     noeud = pil._noeud_de(perdue)
+    copier(pil, perdue)
+    # Un témoin par seconde, forcé sur le disque : ce qui manquera au réveil est la perte.
+    pil.executer(
+        perdue,
+        "(setsid nohup sh -c 'while :; do date +%s >>/srv/temoin; sync; sleep 1; done' "
+        ">/dev/null 2>&1 </dev/null &)",
+    )
+    time.sleep(90)
+    mort = int(pil.executer(perdue, "tail -n1 /srv/temoin"))
     subprocess.run(  # noqa: S603, S607 — l'arrêt brutal, comme une coupure de courant
         ["ssh", f"root@{noeud}", "echo o >/proc/sysrq-trigger"], timeout=15, check=False
     )
@@ -196,6 +238,8 @@ def panne(t: Essai) -> None:
         time.sleep(5)
     exiger(pil._position(perdue.partition("/")[2]) != noeud, "la VM est repartie ailleurs")
     dire(f"coupure : {time.monotonic() - debut:.0f} s")
+    reste = pil.executer(perdue, "tail -n1 /srv/temoin 2>/dev/null || true").strip()
+    dire(f"perdu : {mort - int(reste) if reste else 'plus de 90'} s d'écritures")
     exiger(pil.ip_privee(perdue) == ip, "avec la même adresse")
     code = pil.executer(
         temoin, "curl -sS -m 20 -o /dev/null -w '%{http_code}' https://deb.debian.org/debian/"
