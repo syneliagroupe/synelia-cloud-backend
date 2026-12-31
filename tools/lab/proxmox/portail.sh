@@ -7,7 +7,7 @@
 # `./portail.sh reprise` : sauvegarde planifiée, exercice de reprise, restauration, expiration.
 # `./portail.sh reseau` : adresses, load balancer, VPN et IPsec, vérifiés par du vrai trafic.
 set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$(cd "$(dirname "$0")" && pwd)/bin:$HOME/.local/bin:$PATH"  # bin/qm : toute la grappe
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 set -a; . /root/synelia-lab.env; set +a
 cd "$(dirname "$0")/../../.."

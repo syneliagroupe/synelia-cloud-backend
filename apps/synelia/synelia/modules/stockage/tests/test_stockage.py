@@ -238,6 +238,8 @@ async def test_volume_quota_depasse(client_org):
         "chiffre": False,
     }
     r = await client_org.post("/v1/volumes", json=corps)
+    assert r.status_code == 402, r.text
+    r = await client_org.post("/v1/volumes", json={**corps, "tailleGo": 2000})
     assert r.status_code == 202, r.text
     vid = (await client_org.get("/v1/volumes")).json()["donnees"][0]["id"]
 

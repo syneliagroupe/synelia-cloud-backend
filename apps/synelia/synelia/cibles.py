@@ -76,8 +76,16 @@ async def exiger_espace(ctx: Contexte, espace_id: str) -> m.EspaceCloud:
     """L'Espace où créer une ressource, à demander avant tout appel au socle : `cible_espace`
     tolère un Espace introuvable (ressource orpheline à nettoyer) et suit son placement."""
     from synelia.modules.espaces.service import depot as depot_espaces
+    from synelia.travaux.moteur import travail_en_cours
 
-    return await depot_espaces.obtenir(ctx, espace_id)
+    e = await depot_espaces.obtenir(ctx, espace_id)
+    en_cours = await travail_en_cours(ctx, espace_id)
+    if e.statut != "active" or (en_cours and en_cours.type.startswith("espace.")):
+        raise erreurs.conflit(
+            f"L'Espace « {e.code} » n'est pas en service : on ne peut rien y créer pour l'instant.",
+            "espace_indisponible",
+        )
+    return e
 
 
 async def backend_de_l_espace(ctx: Contexte, espace_id: str) -> m.Backend | None:

@@ -11,12 +11,12 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.cibles import exiger_espace
-from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import verifier_quota
 from synelia.modules.stockage import service
 from synelia.modules.stockage.service import depot_bucket, depot_cle, depot_volume
 from synelia.travaux import demarrer_travail
+from synelia.travaux.moteur import travail_en_cours
 
 router = APIRouter(prefix="/volumes", tags=["Stockage"])
 
@@ -55,9 +55,11 @@ async def creer_volume(
     corps: m.VolumeCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot_volume.exiger_nom_libre(ctx, corps.nom)
-    await exiger_espace(ctx, corps.espaceId)
+    if corps.tailleGo < 1:
+        raise erreurs.validation("Taille invalide.", {"tailleGo": "Au moins 1 Go."})
+    await verifier_quota(ctx, corps.espaceId, disk_go=corps.tailleGo)
     if corps.attacherA:
-        await Depot("vm", m.Vm).obtenir(ctx, corps.attacherA)
+        await service.exiger_vm_du_meme_espace(ctx, corps.espaceId, corps.attacherA)
     await service.exiger_attache_si_besoin(ctx, corps.espaceId, corps.attacherA)
     vol = m.Volume(
         id=nouvel_id(),
@@ -103,15 +105,32 @@ async def obtenir_volume(
 async def modifier_volume(
     volumeId: str, corps: m.VolumeCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:  # noqa: N803
-    await depot_volume.obtenir(ctx, volumeId)
-    await depot_volume.modifier(ctx, volumeId, corps.model_dump(exclude_none=True))
-    await journaliser(
-        ctx,
-        action="volume.modification",
-        cible_type="volume",
-        cible_id=volumeId,
-        details=corps.model_dump(mode="json", exclude_none=True),
-    )
+    vol = await depot_volume.obtenir(ctx, volumeId)
+    fixes = {
+        "tailleGo": (vol.tailleGo, "Passe par POST /volumes/{id}/extension."),
+        "attacherA": (vol.attachedTo, "Passe par PUT /volumes/{id}/attachement."),
+        "montage": (vol.montage, "Se choisit à l'attachement."),
+        "espaceId": (vol.espaceId, "Non modifiable."),
+        "classe": (vol.classe, "Non modifiable."),
+        "chiffre": (vol.chiffre, "Non modifiable."),
+    }
+    refus = {
+        champ: raison
+        for champ, (actuel, raison) in fixes.items()
+        if getattr(corps, champ) not in (None, actuel)
+    }
+    if refus:
+        raise erreurs.validation("Seul le nom d'un volume se modifie ici.", refus)
+    if corps.nom != vol.nom:
+        await depot_volume.exiger_nom_libre(ctx, corps.nom)
+        await depot_volume.modifier(ctx, volumeId, {"nom": corps.nom})
+        await journaliser(
+            ctx,
+            action="volume.modification",
+            cible_type="volume",
+            cible_id=volumeId,
+            details={"nom": corps.nom},
+        )
     return await depot_volume.obtenir(ctx, volumeId)
 
 
@@ -125,6 +144,8 @@ async def supprimer_volume(
     exiger_confirmation(vol.nom, confirmation)
     if vol.attachedTo:
         raise erreurs.conflit("Le volume est encore attaché à une machine.", code="volume_attache")
+    if t := await travail_en_cours(ctx, volumeId):
+        raise erreurs.conflit(f"Opération en cours : « {t.label} ».", "operation_en_cours")
     await journaliser(
         ctx, action="volume.suppression", cible_type="volume", cible_id=volumeId, cible=vol.nom
     )
@@ -155,7 +176,7 @@ async def attacher_volume(
     ctx: Contexte = Depends(exige("vm.hardware.update")),
 ) -> Any:  # noqa: N803
     vol = await depot_volume.obtenir(ctx, volumeId)
-    await Depot("vm", m.Vm).obtenir(ctx, corps.vmId)
+    await service.exiger_vm_du_meme_espace(ctx, vol.espaceId, corps.vmId)
     if vol.attachedTo:
         raise erreurs.conflit(
             "Le volume est déjà attaché à une machine.", code="volume_deja_attache"

@@ -15,6 +15,8 @@ from typing import Any
 from portail import PROXMOX, image, travail
 
 DEBUT = time.monotonic()
+_STOCKAGE = os.environ.get("PVE_STOCKAGE_SAUVEGARDE", "local")
+DEPOT = "/var/lib/vz/dump" if _STOCKAGE == "local" else f"/mnt/pve/{_STOCKAGE}/dump"
 
 
 def sh(*args: str, entree: str | None = None) -> str:
@@ -73,7 +75,7 @@ def archives() -> list[str]:
     """Les copies de machines gardées par le socle."""
     if PROXMOX:
         suffixes = (".zst", ".vma", ".gz", ".lzo")
-        return [x for x in sh("ls", "/var/lib/vz/dump").split() if x.endswith(suffixes)]
+        return [x for x in sh("ls", DEPOT).split() if x.endswith(suffixes)]
     images = _nova().image.images()
     return [i.id for i in images if (i.properties or {}).get("image_type") == "snapshot"]
 
