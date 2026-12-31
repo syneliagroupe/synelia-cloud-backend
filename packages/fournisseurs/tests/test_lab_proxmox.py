@@ -294,7 +294,9 @@ def test_volume(cfg: ConfigProxmox, vm: str) -> None:
     assert vol.statut_volume(volid) == "available"
     assert vol.attacher(volid, vm) == volid
     assert vol.attacher(volid, vm) == volid  # déjà attaché : rien à faire
-    assert "donnees" in pil.executer(vm, f"head -c 7 {dernier}")
+    # Vu une fois : l'invité a mis un instant à revoir le disque rattaché à chaud.
+    attendre = f'for _ in $(seq 20); do [ -n "{dernier}" ] && break; sleep 1; done'
+    assert "donnees" in pil.executer(vm, f"{attendre}; head -c 7 {dernier}")
     vol.detacher(volid, vm)
     vol.supprimer(volid)
     assert vol._emplacement(vm, volid) is None

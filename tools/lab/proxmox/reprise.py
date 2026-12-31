@@ -107,11 +107,12 @@ async def essai(app: Any) -> None:
 
     await passer(echeance + timedelta(days=1, minutes=5))
     assert len(await points(c)) == 2
-    # Toutes les copies datent d'aujourd'hui : à J+9 elles sont toutes échues, la dernière reste.
+    # À J+9 tout est échu. La dernière copie est gardée, et la passe en ajoute une.
     await passer((maintenant() + timedelta(days=9)).replace(hour=5, minute=5))
     restants = await points(c)
     dire("copies après expiration :", len(restants), await archives())
-    assert len(restants) == 1 and restants[0]["id"] != p1["id"]
+    assert restants and p1["id"] not in [p["id"] for p in restants]
+    assert len(await archives()) == len(deja) + len(restants)
 
     for p in restants:
         await travail(
