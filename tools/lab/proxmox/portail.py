@@ -92,7 +92,7 @@ async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
     """Client connecté et Espace sur le socle du labo."""
     c = await client(app, "admin@synelia.cloud", "Synelia!2026")
     declarer = declarer_proxmox if PROXMOX else declarer_openstack
-    declare = PROXMOX or "OS_LABO_URL" in os.environ
+    declare = PROXMOX or "OS_LABO_DECLARE" in os.environ
     socle = {"backendId": await declarer(c)} if declare else {}
     offre = next(
         o

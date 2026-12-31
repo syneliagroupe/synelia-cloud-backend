@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import subprocess
 import time
 from typing import Any
@@ -23,9 +24,17 @@ def sh(*args: str, entree: str | None = None) -> str:
 
 
 def _nova() -> Any:
-    from synelia_openstack.fabrique import connexion
+    import openstack
 
-    return connexion()
+    e = os.environ
+    return openstack.connect(
+        load_yaml_config=False,
+        load_envvars=False,
+        auth_type="v3applicationcredential",
+        auth_url=e["OS_LABO_URL"],
+        application_credential_id=e["OS_LABO_ID"],
+        application_credential_secret=e["OS_LABO_SECRET"],
+    )
 
 
 def machines() -> dict[str, str]:

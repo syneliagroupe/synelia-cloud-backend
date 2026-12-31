@@ -15,12 +15,12 @@ uv sync -q --extra openstack
 base=$(mktemp -d)
 export SYNELIA_ENV=test SYNELIA_TEMPORAL_ADRESSE=
 export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
+export OS_LABO_URL=$SYNELIA_OS_AUTH_URL OS_LABO_ID=$SYNELIA_OS_APPLICATION_CREDENTIAL_ID
+export OS_LABO_SECRET=$SYNELIA_OS_APPLICATION_CREDENTIAL_SECRET
 if [ "${1:-}" = declare ]; then
   shift
-  export OS_LABO_URL=$SYNELIA_OS_AUTH_URL OS_LABO_ID=$SYNELIA_OS_APPLICATION_CREDENTIAL_ID
-  export OS_LABO_SECRET=$SYNELIA_OS_APPLICATION_CREDENTIAL_SECRET
   unset "${!SYNELIA_OS_@}"
-  export SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0
+  export OS_LABO_DECLARE=1 SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0
 fi
 [ "${1:-}" = api ] && exec uv run --no-sync synelia api --hote 0.0.0.0 --port 4000
 case "${1:-}" in bases | reprise | reseau)
