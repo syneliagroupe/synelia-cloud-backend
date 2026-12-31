@@ -53,9 +53,7 @@ async def verifier_disponibilite_domaine(
         e if e.startswith(".") else f".{e}"
         for e in (extensions.split(",") if extensions else [service.tld_de(nom) or "com"])
     ]
-    candidats = [f"{base}{e}" for e in liste]
-    for c in candidats:
-        service.exiger_nom_valide(c)
+    candidats = [service.exiger_nom_valide(f"{base}{e}") for e in liste]
     dispo = []
     for c in candidats:
         deja_a_nous = await Depot("web_domaine", m.Domaine).par_nom(ctx, c) is not None
@@ -102,7 +100,7 @@ async def verifier_disponibilite_domaine(
 async def commander_domaine(
     corps: m.CommandeDomaine, ctx: Contexte = Depends(exige("marketplace.subscribe"))
 ) -> Any:
-    service.exiger_nom_valide(corps.nom)
+    corps.nom = service.exiger_nom_valide(corps.nom)
     await service.exiger_nom_libre_global(ctx, corps.nom)
     extension = service.tld_de(corps.nom)
     domaine = m.Domaine(
@@ -168,7 +166,7 @@ async def lister_domaines(
 async def transferer_domaine(
     corps: m.TransfertDomaine, ctx: Contexte = Depends(exige("marketplace.subscribe"))
 ) -> Any:
-    service.exiger_nom_valide(corps.nom)
+    corps.nom = service.exiger_nom_valide(corps.nom)
     await service.exiger_nom_libre_global(ctx, corps.nom)
     extension = service.tld_de(corps.nom)
     domaine = m.Domaine(

@@ -203,3 +203,13 @@ async def test_code_auth_transfert_absent_du_travail(client_org, registrar):
     travail = await _transferer(client_org, code="TRES-SECRET")
     async with fabrique()() as session:
         assert "TRES-SECRET" not in str((await session.get(Travail, travail["id"])).entree)
+
+
+async def test_nom_unique_sans_egard_a_la_casse(client_org, registrar):
+    await _transferer(client_org, nom="Casse.com")
+    assert (await _domaine(client_org, "casse.com")) is not None
+    r = await client_org.post(
+        "/v1/web/domaines/transferts", json={"nom": "CASSE.com", "codeAuth": "CODE"}
+    )
+    assert r.status_code == 409, r.text
+    assert len(registrar.commandes) == 1

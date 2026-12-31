@@ -5,8 +5,9 @@ import re
 from datetime import date, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from synelia_contract import modeles as m
+from synelia_db import rls
 from synelia_db.modeles import Ressource, Travail
 from synelia_kernel import erreurs
 from synelia_kernel.dates import depuis_iso, iso, maintenant
@@ -46,22 +47,30 @@ _NOM_DOMAINE = re.compile(
 )
 
 
-def exiger_nom_valide(nom: str) -> None:
-    """Le nom part tel quel dans les adresses appelées chez le registrar."""
+def exiger_nom_valide(nom: str) -> str:
+    """Le nom part tel quel dans les adresses appelées chez le registrar. Rendu en minuscules :
+    le DNS ignore la casse, l'unicité du nom doit l'ignorer aussi."""
     if not _NOM_DOMAINE.fullmatch(nom):
         raise erreurs.validation(
             "Nom de domaine invalide.",
             {"nom": "Lettres sans accent, chiffres et tirets, avec une extension."},
         )
+    return nom.lower()
 
 
 async def exiger_nom_libre_global(ctx: Contexte, nom: str) -> None:
-    r = await ctx.session.execute(
-        select(Ressource).where(
-            Ressource.type == "web_domaine", Ressource.nom == nom, Ressource.supprime_le.is_(None)
+    """Un nom n'appartient qu'à une organisation : la recherche les traverse toutes."""
+    async with rls.sans_org(ctx.session):
+        r = await ctx.session.execute(
+            select(Ressource.id)
+            .where(
+                Ressource.type == "web_domaine",
+                func.lower(Ressource.nom) == nom.lower(),
+                Ressource.supprime_le.is_(None),
+            )
+            .limit(1)
         )
-    )
-    if r.scalars().first() is not None or await depot.par_nom(ctx, nom) is not None:
+    if r.first() is not None:
         raise erreurs.nom_deja_pris(nom)
 
 
