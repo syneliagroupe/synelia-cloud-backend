@@ -408,7 +408,7 @@ def _ip_privee(vm: m.Vm) -> str | None:
     return next((ip.adresse for ip in vm.ips if ip.type == "privee"), None)
 
 
-async def appliquer_lb(ctx: Contexte, lb: m.LoadBalancer) -> None:
+async def appliquer_lb(ctx: Contexte, lb: m.LoadBalancer, *, creation: bool = False) -> None:
     """Amène le répartiteur réel à l'état de `lb`, avant que la base ne le dise. Octavia est
     configuré ici ; Traefik relit le portail, il ne reste qu'à l'admettre sur les cibles."""
     from synelia.modules.vms.service import serveur_id
@@ -418,6 +418,11 @@ async def appliquer_lb(ctx: Contexte, lb: m.LoadBalancer) -> None:
     p_lb = await pilote_lb(ctx, lb.espaceId) if secrets.get("lb_ip_privee") else None
     if not oid and p_lb is None:
         return
+    if oid and not creation and "ports_ouverts" not in secrets:
+        # Un load balancer d'avant : la page `/health` qu'affichait sa fiche par défaut n'a jamais
+        # été demandée à Octavia. L'exiger maintenant couperait les applications qui n'en ont pas.
+        if lb.healthCheck.chemin == "/health":
+            lb.healthCheck = sante(None, lb.layer)
     port = traefik.port_membres(lb)
     ports = [(port, "udp" if any(x.protocole.lower() == "udp" for x in lb.listeners) else "tcp")]
     if oid:  # Octavia ne déchiffre pas HTTPS : la cible l'écoute elle-même
@@ -562,7 +567,7 @@ class ExecuteurLbCreate(Executeur):
                 secrets_lb["octavia_fip_id"] = res["fip_id"]
             await depot_lb.definir_secrets(ctx, lb.id, secrets_lb)
             await _cibles_initiales(ctx, travail)
-            await appliquer_lb(ctx, await depot_lb.obtenir(ctx, lb.id))
+            await appliquer_lb(ctx, await depot_lb.obtenir(ctx, lb.id), creation=True)
             c = dict(travail.contexte)
             c["vip"] = res["vip"]
             travail.contexte = c
@@ -583,7 +588,7 @@ class ExecuteurLbCreate(Executeur):
         res = await p.creer(await spec_traefik(ctx, lb, sec))
         await depot_lb.definir_secrets(ctx, lb.id, res)
         await _cibles_initiales(ctx, travail)
-        await appliquer_lb(ctx, await depot_lb.obtenir(ctx, lb.id))
+        await appliquer_lb(ctx, await depot_lb.obtenir(ctx, lb.id), creation=True)
         travail.contexte = {**travail.contexte, "vip": res["vip"]}
         return f"Répartiteur Traefik {res['lb_vm_id']} créé"
 

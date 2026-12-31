@@ -114,3 +114,20 @@ async def test_regles_sans_ecouteur_http_refusees(client, lb):
     assert r.status_code == 200, r.text
     r = await client.put(f"{url}/regles-l7", json={"regles": [{"chemin": "/v1", "cible": VM}]})
     assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+
+
+async def test_ancienne_page_health_jamais_exigee_d_un_coup(client, lb, monkeypatch):
+    """Les fiches d'avant affichent `/health` sans qu'Octavia l'ait jamais su."""
+    url, corps, recus, _ = lb
+    sante = {"protocole": "http", "chemin": "/health"}
+    assert (await client.patch(url, json={**corps, "healthCheck": sante})).status_code == 200
+    assert recus[-1].sante.chemin == "/health"  # demandé en connaissance de cause : appliqué
+    lire = service.depot_lb.secrets
+
+    async def d_avant(*a, **kw):
+        return {k: v for k, v in (await lire(*a, **kw)).items() if k != "ports_ouverts"}
+
+    monkeypatch.setattr(service.depot_lb, "secrets", d_avant)
+    r = await client.patch(url, json={**corps, "algo": "least_conn"})
+    assert r.status_code == 200 and r.json()["healthCheck"]["protocole"] == "tcp", r.text
+    assert recus[-1].sante.protocole == "tcp"
