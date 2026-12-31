@@ -360,6 +360,12 @@ class Bucket(BaseModel):
         ),
     ]
     nom: str
+    nomReel: Annotated[
+        str | None,
+        Field(
+            description="Nom à donner à un client S3 (aws-cli, rclone) : préfixé, donc différent de `nom`."
+        ),
+    ] = None
     region: Literal["ABJ", "GBM"]
     classe: Literal["chaud", "froid"]
     tailleGo: float
@@ -377,6 +383,10 @@ class ObjectLock1(BaseModel):
 
 
 class Replication1(BaseModel):
+    """
+    À la modification, `null` arrête la réplication.
+    """
+
     cible: Literal["ABJ", "GBM"] | None = None
 
 
@@ -387,7 +397,9 @@ class BucketCreation(BaseModel):
     classe: Literal["chaud", "froid"]
     versioning: bool | None = None
     objectLock: ObjectLock1 | None = None
-    replication: Replication1 | None = None
+    replication: Annotated[
+        Replication1 | None, Field(description="À la modification, `null` arrête la réplication.")
+    ] = None
     accessLogs: bool | None = None
     policy: Literal["prive", "lecture_publique", "json"] | None = None
     policyJson: Annotated[
@@ -5314,6 +5326,9 @@ class MoiClesSshPostRequest(BaseModel):
 class MoiMfaPostRequest(BaseModel):
     methode: Literal["totp", "webauthn", "sms"]
     telephone: str | None = None
+    avecConfirmation: Annotated[
+        bool | None, Field(description="Attendre un premier code avant d’activer.")
+    ] = None
 
 
 class MoiMfaPostResponse(BaseModel):
@@ -5324,6 +5339,16 @@ class MoiMfaPostResponse(BaseModel):
     secret: str | None = None
     urlOtpauth: str | None = None
     codesSecours: list[str] | None = None
+    aConfirmer: Annotated[
+        bool | None,
+        Field(description="Vrai quand le second facteur attend son premier code pour être actif."),
+    ] = None
+
+
+class MoiMfaConfirmationPostRequest(BaseModel):
+    code: Annotated[
+        str, Field(description="Code à six chiffres de l’application d’authentification.")
+    ]
 
 
 class MoiMotDePassePutRequest(BaseModel):
