@@ -9,6 +9,17 @@ until [ "$(openstack compute service list --service nova-compute -f value -c Sta
   sleep 10
 done
 
+# DevStack ne lance qu'un processus par API : Glance se tait pendant qu'il reçoit une image, et Nova,
+# qui attend Neutron, ne peut plus en recevoir la réponse.
+for f in $(grep -l '^processes = 1$' /etc/{nova/nova-api,glance/glance,neutron/neutron-api,cinder/cinder-api}-uwsgi.ini \
+  /etc/keystone/keystone-uwsgi-public.ini); do
+  sed -i 's/^processes = 1$/processes = 3/' "$f"
+  systemctl restart $(case $f in
+    *nova*) echo devstack@n-api ;; *glance*) echo devstack@g-api ;; *cinder*) echo devstack@c-api ;;
+    *neutron*) echo devstack@neutron-api ;; *) echo devstack@keystone ;;
+  esac)
+done
+
 # Redimensionner et migrer passent par SSH de calcul à calcul : `stack` (Nova) et root (libvirtd).
 [ -f /root/.ssh/labo ] || ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/labo
 for n in comp1 comp2; do
