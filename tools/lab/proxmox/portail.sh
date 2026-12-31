@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Joue `portail.py` : API réelle, socle Proxmox réel ; OpenStack reste simulé.
+# `./portail.sh api` lance l'API sur :4000 au lieu de l'essai (admin@synelia.cloud / Synelia!2026).
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+set -a; . /root/synelia-lab.env; set +a
+cd "$(dirname "$0")/../../.."
+base=$(mktemp -d)
+export SYNELIA_ENV=test SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0 SYNELIA_TEMPORAL_ADRESSE=
+export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
+[ "${1:-}" = api ] && exec uv run synelia api --hote 0.0.0.0 --port 4000
+exec uv run python -u tools/lab/proxmox/portail.py
