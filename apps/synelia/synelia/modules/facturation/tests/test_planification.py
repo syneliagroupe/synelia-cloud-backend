@@ -44,6 +44,7 @@ def courriels(monkeypatch):
         envois.append((destinataire, sujet))
 
     monkeypatch.setattr(courriel, "envoyer", _envoyer)
+    monkeypatch.setattr(courriel, "configure", lambda: True)
     return envois
 
 
@@ -314,10 +315,33 @@ async def test_relances_par_palier_une_seule_fois(client, auto, courriels):
         "Rappel : facture TEST-f-1 — Synelia Cloud",
         "Rappel : facture TEST-f-8 — Synelia Cloud",
     ]
+    statuts = {f["id"]: f["statut"] for f in await _factures("2026-01")}
+    assert statuts == {
+        "f-0": "emise",  # échéance le jour même : pas encore en retard
+        "f-1": "impayee",
+        "f-5": "impayee",
+        "f-8": "impayee",
+        "f-payee": "payee",
+        "f-vieille": "impayee",
+        "f-nulle": "emise",
+    }
     courriels.clear()
     # Lendemain : mêmes paliers déjà envoyés ; f-0 vient d'atteindre J+1.
     await _passer(_le(2027, 1, 21, 6))
     assert [s for _, s in courriels] == ["Rappel : facture TEST-f-0 — Synelia Cloud"]
+
+
+async def test_relance_sans_smtp_reste_due(client, auto, courriels, monkeypatch):
+    """Rien n'est noté comme envoyé tant que rien ne peut partir ; la reprise relance."""
+    await _facture("f-1", client.org_id, date(2027, 1, 19))
+    monkeypatch.setattr(courriel, "configure", lambda: False)
+    await _passer(_le(2027, 1, 19, 12))
+    [t] = [t for t in await _passer(_le(2027, 1, 20, 6)) if t.type == "facturation.relances"]
+    assert t.statut == "failed" and "SMTP" in t.erreur["message"] and courriels == []
+
+    monkeypatch.setattr(courriel, "configure", lambda: True)
+    await _passer(_le(2027, 1, 21, 6))
+    assert [s for _, s in courriels] == ["Rappel : facture TEST-f-1 — Synelia Cloud"]
 
 
 # ── métrologie ───────────────────────────────────────────────────────────────
@@ -366,6 +390,130 @@ async def test_releve_horaire_alimente_la_consommation(client):
     assert jours["2026-09-10"] == (socle + vm.vcpu / 2) * 24
     assert jours["2026-09-11"] == jours["2026-09-10"]
     assert jours["2026-09-09"] == socle * 24
+
+
+async def test_releve_trafic_sans_le_facturer_et_bases_facturees(client, monkeypatch):
+    """Le trafic se lit par différence de compteurs, à cheval sur minuit et malgré un redémarrage ;
+    sans prix, il ne change pas le montant. Une base se paie comme des VM de sa taille."""
+    from synelia_fournisseurs.metriques import MetriquesSimulees
+
+    vm = m.Vm(
+        id=nouvel_id(),
+        espaceId="espace-test",
+        nom="vm-bavarde",
+        os="ubuntu-24.04",
+        vcpu=1,
+        ramGo=2,
+        diskGo=20,
+        ips=[],
+        statut="running",
+        hardware=m.MateielVirtuel(scsiControllers=1, nics=1, usb=False, secureBoot=False),
+        site="ABJ",
+    )
+    base = m.BaseManagee(
+        id=nouvel_id(),
+        espaceId="espace-test",
+        nom="base-relevee",
+        moteur="postgresql",
+        version="16",
+        palier="xl1",
+        ha=False,
+        tailleGo=100,
+        connexions=m.Connexions(actives=0, max=100),
+        replicas=1,
+        statut="running",
+        pitr=False,
+        host="10.0.0.5",
+    )
+    en_creation = base.model_copy(update={"id": nouvel_id(), "nom": "base-a-venir", "host": ""})
+    compteur: dict[str, int | None] = {}
+    monkeypatch.setattr(
+        MetriquesSimulees, "octets_sortants", lambda _s, spec: compteur.get(spec.id)
+    )
+
+    async def _ajouter(type_: str, x) -> None:
+        async with fabrique()() as s:
+            s.add(
+                Ressource(
+                    id=x.id,
+                    org_id=client.org_id,
+                    type=type_,
+                    nom=x.nom,
+                    donnees=x.model_dump(mode="json"),
+                )
+            )
+            await s.commit()
+
+    async def _conso() -> dict:
+        async with fabrique()() as s:
+            ctx = contexte_travail(s, Travail(id="x", type="x", org_id=client.org_id, contexte={}))
+            return await metrologie.consommation(ctx, "2026-09")
+
+    await _ajouter("vm", vm)
+    montant = (await _conso())["total"]
+    await _ajouter("base_managee", en_creation)
+    assert (await _conso())["total"] == montant
+    await _ajouter("base_managee", base)
+    avec_base = (await _conso())["total"]
+    # Primaire et réplica : deux fois 16 vCPU, 64 Go de RAM et 100 Go, sur les 30 jours de septembre.
+    assert avec_base - montant == pytest.approx(2 * metrologie.mensuel(16, 64, 100), abs=30)
+    estimee = await client.post(
+        "/v1/facturation/estimation",
+        json={"type": "base", "specification": {"palier": "xl1", "tailleGo": 100, "replicas": 1}},
+    )
+    assert estimee.json()["lignes"][0]["prixUnitaire"] == 2 * metrologie.mensuel(16, 64, 100)
+
+    await _passer(_le(2026, 9, 10, 20, 5))
+    for heure, lu in [
+        (_le(2026, 9, 10, 21, 5), 5_000_000_000),  # premier passage : point de départ
+        (_le(2026, 9, 10, 22, 5), 7_000_000_000),
+        (_le(2026, 9, 10, 23, 5), None),  # socle muet : rattrapé au passage suivant
+        (_le(2026, 9, 11, 0, 5), 8_000_000_000),  # minuit : encore le 10
+        (_le(2026, 9, 11, 1, 5), 500_000_000),  # redémarrée
+    ]:
+        compteur[vm.id] = lu
+        [t] = [t for t in await _passer(heure) if t.type == "metrologie.releve"]
+        assert t.statut == "done", t.erreur
+
+    cons = await _conso()
+    jours = {j["date"].isoformat(): j["egressGo"] for j in cons["jours"]}
+    assert jours["2026-09-10"] == 3 and jours["2026-09-11"] == 0.5
+    assert jours["2026-09-12"] is None
+    assert cons["nonFacture"]["traficSortantGo"] == 3.5
+    assert cons["total"] == avec_base
+
+    r = await client.get("/v1/facturation/consommation", params={"periode": "2026-09"})
+    par_jour = {j["date"]: j for j in r.json()["jours"]}
+    assert par_jour["2026-09-10"]["egressGo"] == 3 and "egressGo" not in par_jour["2026-09-12"]
+    apercu = await planification.apercu(_le(2026, 9, 20))
+    assert any(x.endswith(" : 3.5 Go") for x in apercu)
+
+
+async def test_ventilation_suit_l_usage_releve(client):
+    """Une ressource disparue garde sa part, sous son application, dans le mois où elle a tourné."""
+    ligne = {"espace": "parti", "site": "ABJ", "application": "Ancienne", "vcpu": 1, "ram": 0}
+    ligne |= {"go": 0, "Calcul": 6000, "Stockage": 0, "Réseau": 2000}
+    async with fabrique()() as s:
+        s.add(
+            Ressource(
+                id=nouvel_id(),
+                org_id=client.org_id,
+                type=metrologie.TYPE_RELEVE,
+                nom="2026-09-01",
+                donnees={"heures": [0], "postes": [ligne]},
+            )
+        )
+        await s.commit()
+    total = (await client.get("/v1/facturation/consommation?periode=2026-09")).json()["total"]
+    for axe, attendu in [
+        ("application", {"Ancienne": total}),
+        ("espace", {"parti": total}),
+        ("famille", {"Calcul": total * 3 // 4, "Stockage": 0, "Réseau": total // 4}),
+    ]:
+        r = await client.get(f"/v1/facturation/ventilation?axe={axe}&periode=2026-09")
+        obtenu = {x["label"]: x["montant"] for x in r.json()["lignes"]}
+        assert obtenu.keys() == attendu.keys()
+        assert all(abs(obtenu[k] - v) <= 1 for k, v in attendu.items()), (axe, obtenu)
 
 
 # ── certificats ──────────────────────────────────────────────────────────────

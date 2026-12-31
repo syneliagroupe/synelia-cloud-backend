@@ -5774,6 +5774,12 @@ class ServicesServiceManageIdExportsGetResponse(RootModel[list[ExportService]]):
     root: list[ExportService]
 
 
+class ServicesServiceManageIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
+
+
 class ServicesServiceManageIdMetriquesGetResponse(BaseModel):
     tuiles: list[Tuile] | None = None
     series: list[Serie]
