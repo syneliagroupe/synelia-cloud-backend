@@ -22,6 +22,8 @@ fi
 
 install -d -o stack -g stack /opt/stack/.kube
 install -m 600 -o stack -g stack $KUBECONFIG /opt/stack/.kube/config
+# Depuis un dossier que `stack` peut lire : pip suit les paquets éditables de DevStack.
+cd /opt/stack
 sudo -u stack /opt/stack/data/venv/bin/pip install -q "magnum-cluster-api==$pilote"
 crudini --set /etc/magnum/magnum.conf cluster_template kubernetes_allowed_network_drivers calico,cilium
 crudini --set /etc/magnum/magnum.conf cluster_template kubernetes_default_network_driver calico
@@ -30,6 +32,7 @@ crudini --set /etc/magnum/magnum.conf certificates cert_manager_type x509keypair
 crudini --set /etc/magnum/magnum.conf trust cluster_user_trust True
 systemctl restart devstack@magnum-api devstack@magnum-cond
 
+cd /root
 openstack flavor show g1.k8s >/dev/null 2>&1 ||
   openstack flavor create g1.k8s --vcpus 2 --ram 3072 --disk 20 >/dev/null
 until openstack coe cluster template list >/dev/null 2>&1; do sleep 5; done
