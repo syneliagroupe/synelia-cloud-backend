@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import date
 from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
+from fastapi.responses import PlainTextResponse
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
@@ -18,6 +18,8 @@ from synelia.modules.web_ssl.service import depot, offre
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/web/ssl", tags=["Web Cloud — SSL"])
+# Hors contrat : l'entrée web y relaie `/.well-known/acme-challenge/` pour l'autorité.
+router_interne = APIRouter(prefix="/interne/acme", include_in_schema=False)
 
 
 @router.get("/offres", response_model=m.WebSslOffresGetResponse, response_model_exclude_none=True)
@@ -58,9 +60,8 @@ async def lister_certificats(
 async def commander_certificat(
     corps: m.CertificatCommande, ctx: Contexte = Depends(exige("marketplace.subscribe"))
 ) -> Any:
-    await depot.exiger_nom_libre(ctx, corps.hote)
+    await service.verifier_commande(ctx, corps)
     o = offre(corps.type)
-    duree = service.duree_jours(corps.type, corps.dureeAnnees)
     cert = m.Certificat(
         id=nouvel_id(),
         hote=corps.hote,
@@ -73,7 +74,7 @@ async def commander_certificat(
         prixAnnuel=o["prixAnnuel"],
         etat="en_emission",
         hebergementId=corps.hebergementId,
-        algorithme="RSA-2048",
+        algorithme=service.ALGORITHME,
         validationDomaine=corps.validationDomaine,
     )
     await depot.creer(ctx, cert)
@@ -93,7 +94,6 @@ async def commander_certificat(
         cible_id=cert.id,
         entree=corps.model_dump(mode="json"),
         etapes=service.ETAPES_COMMANDE,
-        contexte={"duree_jours": duree},
     )
 
 
@@ -109,6 +109,8 @@ async def modifier_certificat(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     await depot.obtenir(ctx, certificatId)
+    if corps.hebergementId:
+        await service.depot_hebergements.obtenir(ctx, corps.hebergementId)
     modifs = {
         k: v for k, v in corps.model_dump(mode="json", exclude_unset=True).items() if v is not None
     }
@@ -131,8 +133,7 @@ async def revoquer_certificat(
 ) -> Any:  # noqa: N803
     cert = await depot.obtenir(ctx, certificatId)
     exiger_confirmation(cert.hote, confirmation)
-    await asyncio.to_thread(service.amont().revoquer, cert.hote)
-    await depot.modifier(ctx, certificatId, {"etat": "revoque"})
+    await service.revoquer(ctx, cert)
     await journaliser(
         ctx,
         action="web.ssl.revocation",
@@ -155,8 +156,7 @@ async def renouveler_certificat(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     cert = await depot.obtenir(ctx, certificatId)
-    duree = service.duree_jours(cert.type, corps.dureeAnnees)
-    await depot.modifier(ctx, certificatId, {"etat": "en_emission"})
+    travail = await service.demarrer_renouvellement(ctx, cert)
     await journaliser(
         ctx,
         action="web.ssl.renouvellement",
@@ -165,14 +165,7 @@ async def renouveler_certificat(
         cible=cert.hote,
         details=corps.model_dump(mode="json", exclude_none=True),
     )
-    return await demarrer_travail(
-        ctx,
-        "web.ssl.renew",
-        cert.hote,
-        cible_type="web_certificat",
-        cible_id=cert.id,
-        contexte={"duree_jours": duree},
-    )
+    return travail
 
 
 @router.post(
@@ -186,10 +179,8 @@ async def relancer_validation_certificat(
     cert = await depot.obtenir(ctx, certificatId)
     if cert.etat == "actif":
         raise erreurs.conflit("Ce certificat est déjà valide.", code="certificat_deja_valide")
-    resultat = await asyncio.to_thread(service.amont().valider, cert.hote)
-    enregistrement = m.EnregistrementDnsCreation(
-        type="TXT", nom=f"_acme-challenge.{cert.hote}", valeur=f"tok-{nouvel_id()[:8]}"
-    )
+    if cert.etat == "revoque":
+        raise erreurs.conflit("Ce certificat est révoqué.", code="certificat_revoque")
     await journaliser(
         ctx,
         action="web.ssl.validation",
@@ -197,9 +188,12 @@ async def relancer_validation_certificat(
         cible_id=cert.id,
         cible=cert.hote,
     )
-    return {
-        "etat": resultat.get("etat", "ok"),
-        "methode": cert.validationDomaine,
-        "enregistrement": enregistrement,
-        "detail": resultat.get("detail"),
-    }
+    return await service.relancer_validation(ctx, cert)
+
+
+@router_interne.get("/{jeton}")
+async def repondre_defi_acme(jeton: str) -> PlainTextResponse:
+    reponse = service.reponse_defi(jeton)
+    if reponse is None:
+        raise erreurs.introuvable("Défi")
+    return PlainTextResponse(reponse)
