@@ -437,13 +437,14 @@ async def _valider_modification(
     if c.get("pitr") and base.moteur not in inst.MOTEURS_PITR:
         raise erreurs.non_porte(f"Restauration à un instant non proposée pour {base.moteur}.")
     if await hote(ctx, base.espaceId) is None and amont().est_reel:
-        # Pas d'agent invité sur OpenStack : seul ce que Nova fait de l'extérieur est possible.
-        if hors := [k for k in ("version", "tailleGo", "pitr") if k in c]:
+        # Pas d'agent invité sur OpenStack : seul ce que Nova fait de l'extérieur est possible,
+        # un gabarit plus grand, dont l'image agrandit elle-même le disque au redémarrage.
+        if hors := [k for k in ("version", "pitr") if k in c]:
             raise erreurs.non_porte(
-                f"Sur ce socle, une base en service change de palier seulement ({', '.join(hors)} "
-                "demandé). Créez une nouvelle base et importez-y vos données."
+                "Sur ce socle, une base en service change de palier ou de disque seulement "
+                f"({', '.join(hors)} demandé). Créez une nouvelle base et importez-y vos données."
             )
-        await gabarit_pour_palier(c["palier"], base.tailleGo)
+        await gabarit_pour_palier(c.get("palier", base.palier), c.get("tailleGo", base.tailleGo))
     return c
 
 
@@ -720,9 +721,10 @@ class ExecuteurBaseUpdate(Executeur):
                 if p is not None:
                     await p.redimensionner(sid, _gabarit_pve(palier, taille))
                 else:
-                    await asyncio.to_thread(
-                        amont().redimensionner, sid, await gabarit_pour_palier(palier, taille)
-                    )
+                    gabarit = await gabarit_pour_palier(palier, taille)
+                    # Le gabarit en place contient déjà la nouvelle taille : Nova refuserait.
+                    if gabarit != await gabarit_pour_palier(base.palier, base.tailleGo):
+                        await asyncio.to_thread(amont().redimensionner, sid, gabarit)
                 _noter(travail, redimensionnes=[*faits, sid])
             await attendre_instance(ctx, base, sid, None, depuis=int(time.time()))
         await depot.modifier(

@@ -88,32 +88,37 @@ async def lignes_type(ctx: Contexte, type_: str, org_id: str | None = None) -> l
     return list((await ctx.session.execute(q)).scalars().all())
 
 
+async def semer_socle_par_defaut(ctx: Contexte) -> None:
+    """Inscrit l'OpenStack du processus sur une base neuve, dès le démarrage : sans cette ligne,
+    un Espace créé avant qu'un exploitant ouvre /admin n'aurait ni socle ni fonctions connues.
+    En production sans OpenStack il n'y a rien à inscrire : les socles se déclarent."""
+    reel = cibles.openstack_vise()
+    if (ctx.reglages.env == "production" and not reel) or await depot_backend.tous(ctx):
+        return
+    # Un vrai OpenStack annonce zéro jusqu'au premier relevé, jamais une capacité inventée.
+    hotes, vcpu, ram, stockage = (0, 0, 0, 0) if reel else (24, 1024, 8192, 1024)
+    await depot_backend.creer(
+        ctx,
+        m.Backend(
+            id=BACKEND_REEL_ID,
+            code="openstack-abj",
+            type="openstack",
+            site="ABJ",
+            hosts=hotes,
+            statut="en_ligne",
+            usage=m.Usage(vcpuPct=0, ramPct=0, stockagePct=0),
+            capacite=m.Quota(vcpu=vcpu, ramGo=ram, stockageTo=stockage),
+            souverain=True,
+        ),
+    )
+
+
 async def amacer_backends(ctx: Contexte, *, tolerer_panne: bool = False) -> list[m.Backend]:
-    """Les socles avec leur occupation mesurée. Crée `backend-abj` si la table est vide, puis
-    rafraîchit sa capacité depuis la statistique Nova réelle (`None` en simulation : la capacité
-    enregistrée reste). `tolerer_panne` garde la dernière capacité connue quand OpenStack ne
-    répond pas, pour les écrans qui doivent justement s'afficher pendant une panne."""
+    """Les socles avec leur occupation mesurée, et leur capacité relevée par Nova (simulé : la
+    capacité enregistrée reste). `tolerer_panne` garde la dernière capacité connue quand
+    OpenStack ne répond pas, pour les écrans qui doivent justement s'afficher pendant une panne."""
+    await semer_socle_par_defaut(ctx)
     existants = await depot_backend.tous(ctx)
-    if not existants:
-        base = [
-            ("backend-abj", "openstack-abj", "ABJ", 24, "en_ligne", 1024, 8192, 1024),
-        ]
-        for id_, code, site, hosts, statut, vcpu, ram, stockage in base:
-            await depot_backend.creer(
-                ctx,
-                m.Backend(
-                    id=id_,
-                    code=code,
-                    type="openstack",
-                    site=site,
-                    hosts=hosts,
-                    statut=statut,
-                    usage=m.Usage(vcpuPct=0, ramPct=0, stockagePct=0),
-                    capacite=m.Quota(vcpu=vcpu, ramGo=ram, stockageTo=stockage),
-                    souverain=True,
-                ),
-            )
-        existants = await depot_backend.tous(ctx)
 
     # Nettoyage d'une base déjà amorcée avant le 2026-09-09 : `backend-gbm` a pu y être créé
     # par un amorçage antérieur, avant le retrait ci-dessus — on le supprime pour de bon plutôt

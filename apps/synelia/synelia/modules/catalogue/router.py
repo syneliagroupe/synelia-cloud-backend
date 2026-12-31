@@ -35,7 +35,7 @@ async def _socle(ctx: Contexte, espace_id: str | None, site: str | None) -> m.Ba
     if espace_id:
         return await cibles.backend_de_l_espace(ctx, espace_id)
     org = ctx.principal.org_id if ctx.principal else None
-    socles = [b for b in await cibles.socles_autorises(ctx, org) if b.site == site]
+    socles = [b for b in await cibles.socles_autorises(ctx, org) if site in (None, b.site)]
     return next((b for b in socles if b.type == "openstack"), socles[0] if socles else None)
 
 

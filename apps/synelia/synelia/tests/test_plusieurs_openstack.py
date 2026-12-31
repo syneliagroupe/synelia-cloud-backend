@@ -100,6 +100,9 @@ async def test_chaque_openstack_a_sa_connexion(client, nuages):
         assert (c.type, c.config.auth_url) == ("openstack", "https://os-gbm:5000/v3")
         assert (await cibles.cible_espace(ctx, "espace-ailleurs")).type == "simule"
 
+        # Base neuve, sans que personne ait ouvert /admin : le socle par défaut est connu.
+        assert await cibles.depot_backend.trouver(ctx, cibles.BACKEND_PAR_DEFAUT)
+
     # La région se relit, le secret jamais.
     vus = {x["id"]: x for x in (await client.get("/v1/admin/backends")).json()["donnees"]}
     assert vus[a]["connexion"]["region"] == "RegionTwo"
@@ -145,10 +148,19 @@ async def test_catalogue_de_chaque_socle(client, nuages, monkeypatch):
 
 
 async def test_un_socle_imite_ne_se_propose_pas_en_production(client, nuages):
-    await client.get("/v1/admin/backends")  # amorce le socle par défaut
     b = await _declarer(client, "os-gbm")
     async with sessions()() as s:
         hors_prod = {x.id for x in await cibles.socles_autorises(_ctx(s), None)}
         prod = await cibles.socles_autorises(_ctx(s, env="production", simuler_socles=False), None)
         assert cibles.BACKEND_PAR_DEFAUT in hors_prod
         assert [x.id for x in prod] == [b]
+
+
+async def test_la_zone_web_refuse_un_openstack_a_connexion_propre(client, nuages, monkeypatch):
+    """Hébergements et projets partagés appellent l'OpenStack du processus : les placer ailleurs
+    les créerait au mauvais endroit."""
+    monkeypatch.setattr(reglages(), "vps_zone_espace_id", "zone")
+    b = await _declarer(client, "os-gbm")
+    pl = [{"id": "x", "espaceId": "zone", "backendId": b, "percent": 100}]
+    r = await client.put("/v1/admin/placements", json={"placements": pl})
+    assert r.status_code == 422 and "zone web" in r.text, r.text

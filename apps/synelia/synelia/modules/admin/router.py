@@ -1296,6 +1296,13 @@ async def _refuser_demenagement(ctx: Contexte, placements: list) -> None:
 
     for p in placements:
         actuel = await backend_de_l_espace(ctx, p.espaceId)
+        if p.espaceId == ctx.reglages.vps_zone_espace_id and await cibles.openstack_du_socle(
+            ctx, await depot_backend.trouver(ctx, p.backendId)
+        ):
+            raise erreurs.non_porte(
+                "La zone web partagée vit sur l'OpenStack de la plateforme ou sur Proxmox VE, "
+                "pas sur un OpenStack déclaré avec sa propre connexion."
+            )
         ancien = actuel.id if actuel else service.BACKEND_REEL_ID
         vms = select(func.count()).where(
             Ressource.type == "vm",
