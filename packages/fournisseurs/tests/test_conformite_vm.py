@@ -172,6 +172,9 @@ class FauxPve:
             return ok()
         if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
             vm.setdefault("config", {}).update(corps)
+            if str(corps.get("delete", "")).startswith("net"):  # gardé pour le redémarrage
+                message = "net2 : hotplug problem - still busy in guest?"
+                return httpx.Response(400, json={"message": message})
             return tache() if reste == ["resize"] else ok()
         if reste == ["status", "current"]:
             etat = vm["status"]
@@ -599,6 +602,7 @@ def test_proxmox_cartes_reseau_et_instantane_avec_memoire() -> None:
     pve.cartes_reseau(vm, 1)
     retrait = [c for m_, ch, c in faux.appels if ch.endswith("/config") and "delete" in c]
     assert retrait == [{"delete": "net2,ipconfig2,net3,ipconfig3"}]
+    assert sum(a[1].endswith("/status/reboot") for a in faux.appels) == 2
 
     ref = pve.instantane(vm, "chaud", memoire=True)
     assert pve.details_instantane(vm, ref) == (5.0, True)

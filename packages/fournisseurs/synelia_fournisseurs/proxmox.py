@@ -226,6 +226,15 @@ class _Pve:
             "proxmox", "Aucun gabarit Linux (ubuntu, debian) sur ce socle pour les appliances."
         )
 
+    def _config_avant_redemarrage(self, vm_id: str, **params: Any) -> None:
+        """Un invité qui démarre ne rend pas une carte retirée à chaud : Proxmox répond en
+        erreur mais garde le changement en attente, et le redémarrage qui suit l'applique."""
+        try:
+            self._api("PUT", self._qemu(vm_id) + "/config", **params)
+        except erreurs.AppError as exc:
+            if "hotplug problem" not in str(exc):
+                raise
+
     def _redemarrer(self, vm_id: str) -> None:
         """La tâche de redémarrage finit à l'extinction ; l'hôte rallume ensuite, à part. Rendre
         la main plus tôt laisse l'opération suivante trouver la VM éteinte et bloquer l'allumage."""
@@ -397,7 +406,7 @@ class VmProxmox(_Pve):
                 k for i in en_trop for k in (f"net{i}", f"ipconfig{i}") if k in conf
             )
         if params:
-            self._api("PUT", self._qemu(vm_id) + "/config", **params)
+            self._config_avant_redemarrage(vm_id, **params)
         # Même sans changement : un essai précédent a pu poser la configuration puis rater le
         # redémarrage, sans lequel cloud-init ne configure pas les cartes.
         ReseauProxmox(self.cfg, self._http)._redemarrer_si_allumee(vm_id)
@@ -620,7 +629,7 @@ class ReseauProxmox(_Pve):
         if not vm_id:
             return
         try:
-            self._api("PUT", self._qemu(vm_id) + "/config", delete="net1,ipconfig1")
+            self._config_avant_redemarrage(vm_id, delete="net1,ipconfig1")
         except erreurs.AppError as exc:
             if exc.statut == 404:
                 return
