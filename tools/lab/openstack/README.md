@@ -12,6 +12,7 @@ Designate, et deux calculs (`comp1`, `comp2`).
 | `reveil.sh` | posé en service : adresses, NAT et mode de virtualisation après un redémarrage |
 | `essai.sh` | `test_lab_openstack.py` contre cet OpenStack ; accepte les arguments de pytest |
 | `kubernetes.sh` | sur `ctrl` installé avec `MAGNUM=1` : k3s, Cluster API, pilote Magnum, deux versions proposées |
+| `portail.sh declare socle` | l'essai de mise en service d'un socle neuf, étape par étape ; il ne laisse rien |
 | `portail.sh` | l'application contre cet OpenStack ; `portail.sh api` la laisse sur :4000 |
 
 ## Démarrer

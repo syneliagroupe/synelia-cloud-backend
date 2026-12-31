@@ -7,10 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+from types import SimpleNamespace
 from typing import Any
 
 from synelia.app import creer_app
+from synelia.cibles import depot_backend
+from synelia.deps.contexte import Contexte
 from synelia.graine import attendre_travail, client
+from synelia_db.session import fabrique as sessions
+from synelia_kernel.config import reglages
 
 
 async def travail(c: Any, r: Any) -> dict:
@@ -29,6 +34,27 @@ async def travail(c: Any, r: Any) -> dict:
 
 PROXMOX = "PVE_URL" in os.environ
 CODE, SITE = ("lab-pve", "GBM") if PROXMOX else ("lab-os", "ABJ")
+
+
+async def mettre_en_service(c: Any, backend_id: str) -> None:
+    """Sans `ESSAI_SOCLE`, ouvre le socle sans l'essayer : ces scripts sont des essais à eux seuls."""
+    if "ESSAI_SOCLE" not in os.environ:
+        async with sessions()() as s:
+            etat = SimpleNamespace(correlation_id="labo")
+            contexte = Contexte(SimpleNamespace(state=etat), s, reglages(), "labo")  # type: ignore[arg-type]
+            ouverte = {"miseEnService": {"statut": "ouverte"}}
+            await depot_backend.modifier(contexte, backend_id, ouverte)
+            await s.commit()
+        return
+    chemin = f"/admin/backends/{backend_id}/essais"
+    r = await c.post(chemin)
+    assert r.status_code == 202, r.text
+    while (vu := (await c.get(chemin)).json()[0])["statut"] == "en_cours":
+        await asyncio.sleep(5)
+    for e in vu["etapes"]:
+        print(f"  {e['statut']:12} {e.get('dureeS', 0):4} s  {e['nom']} : {e.get('detail', '')}")
+    print("Essai du socle :", vu["statut"], vu.get("message") or "", vu.get("dureeS"), "s")
+    assert vu["statut"] == "reussi" and not vu["resteANettoyer"], vu
 
 
 async def declarer_proxmox(c: Any) -> str:
@@ -61,6 +87,7 @@ async def declarer_proxmox(c: Any) -> str:
     # Un socle à pont public pose une passerelle VPN par Espace : il lui faut une plage.
     r = await c.post(f"/admin/backends/{socle['id']}/plages-ip", json={"cidr": "203.0.113.0/24"})
     await travail(c, r)
+    await mettre_en_service(c, socle["id"])
     return socle["id"]
 
 
@@ -85,6 +112,7 @@ async def declarer_openstack(c: Any, code: str = "os-lab", acces: str = "OS_LABO
     assert t["ok"], t
     fiche = (await c.get(f"/admin/backends/{socle['id']}")).json()
     print("Socle :", {k: fiche.get(k) for k in ("capacites", "capacite", "statut")})
+    await mettre_en_service(c, socle["id"])
     return socle["id"]
 
 

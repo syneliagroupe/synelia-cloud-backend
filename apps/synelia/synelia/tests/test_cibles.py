@@ -106,6 +106,13 @@ async def test_socle_declare_affecte_et_plages(client_org):
     assert all(s["id"] != b["id"] for s in r.json())
     r = await c.put(f"/v1/admin/backends/{b['id']}/affectation", json={"mode": "toutes"})
     assert r.status_code == 200, r.text
+    # Affecté mais pas essayé : toujours invisible (`test_essai_socle.py` mène l'essai).
+    r = await c.get("/v1/catalogue/socles", qui="org")
+    assert all(s["id"] != b["id"] for s in r.json())
+    async with fabrique()() as sess:
+        ouverte = {"miseEnService": {"statut": "ouverte"}}
+        await depot_backend.modifier(_ctx(sess), b["id"], ouverte)
+        await sess.commit()
     r = await c.patch(
         f"/v1/admin/backends/{b['id']}", json={"capacitesDesactivees": ["vm.instantane"]}
     )

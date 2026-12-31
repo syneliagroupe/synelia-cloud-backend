@@ -181,6 +181,11 @@ Un seul backend de type Proxmox pour les trois nœuds :
 Tester la connexion : le message donne les nœuds en ligne et ce qui manque pour tenir une panne ; la
 capacité devient celle des trois nœuds.
 
+Déclarer ensuite une plage d'adresses publiques, puis lancer l'**essai de mise en service** :
+il crée de vraies ressources sur le socle, vérifie que chaque nœud a son gabarit, que les machines de
+deux nœuds se parlent, que les copies partent et qu'une machine se déplace allumée, puis supprime tout.
+Les clients ne voient le socle qu'une fois l'essai passé (détail : `lab-openstack.md`, « Déclarer »).
+
 ## 7. Quand un nœud tombe
 
 1. Pendant deux à trois minutes, Proxmox attend d'être sûr. Le portail répond que ces machines sont

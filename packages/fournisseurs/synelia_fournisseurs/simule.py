@@ -163,6 +163,9 @@ class EspaceSimule:
     def supprimer(self, secrets: dict[str, str]) -> None:
         return None
 
+    def vider(self, code: str) -> None:
+        return None  # les VM simulées partent par leur marque
+
 
 class ReseauSimule:
     """Sans état : les tests du module réseau patchent déjà l'amont là où ils ont besoin."""
