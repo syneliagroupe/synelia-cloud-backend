@@ -61,6 +61,18 @@ async def test_cycle_drive(client_org):
     r = await client_org.patch(f"/v1/web/drive/{did}", json={"palier": "starter"})
     assert r.status_code == 200 and r.json()["palier"] == "starter"
 
+    # Un réglage partiel ne touche que lui.
+    avant = r.json()
+    corps = {
+        "partage": {"motDePasseObligatoire": not avant["partage"]["motDePasseObligatoire"]},
+        "versionsFichiers": {"retentionJours": 7},
+        "corbeille": {"retentionJours": 9},
+    }
+    r = await client_org.patch(f"/v1/web/drive/{did}", json=corps)
+    assert r.status_code == 200, r.text
+    for cle, recu in corps.items():
+        assert r.json()[cle] == avant[cle] | recu
+
     r = await client_org.post(f"/v1/web/drive/{did}/ouverture")
     assert r.status_code == 201, r.text
     ouv = r.json()
