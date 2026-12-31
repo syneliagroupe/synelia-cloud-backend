@@ -1,6 +1,7 @@
-"""Le portail de bout en bout sur ce Proxmox : l'application en mémoire, base SQLite neuve,
-socle Proxmox réel déclaré comme le ferait le super admin, puis Espace → VM → arrêt → suppression
-par l'API. Lancé par `portail.sh`."""
+"""Le portail de bout en bout sur un socle réel : l'application en mémoire, base SQLite neuve,
+puis Espace → VM → arrêt → suppression par l'API. Avec `PVE_URL`, le socle est un Proxmox déclaré
+comme le ferait le super admin ; sans, c'est l'OpenStack de `SYNELIA_OS_*`. Lancé par `portail.sh`
+(`tools/lab/proxmox/` ou `tools/lab/openstack/`)."""
 
 from __future__ import annotations
 
@@ -26,9 +27,11 @@ async def travail(c: Any, r: Any) -> dict:
     return corps
 
 
-async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
-    """Client connecté et Espace sur ce Proxmox."""
-    c = await client(app, "admin@synelia.cloud", "Synelia!2026")
+PROXMOX = "PVE_URL" in os.environ
+CODE, SITE = ("lab-pve", "GBM") if PROXMOX else ("lab-os", "ABJ")
+
+
+async def declarer_proxmox(c: Any) -> str:
     e = os.environ
     socle = await travail(
         c,
@@ -58,6 +61,13 @@ async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
     # Un socle à pont public pose une passerelle VPN par Espace : il lui faut une plage.
     r = await c.post(f"/admin/backends/{socle['id']}/plages-ip", json={"cidr": "203.0.113.0/24"})
     await travail(c, r)
+    return socle["id"]
+
+
+async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
+    """Client connecté et Espace sur le socle du labo."""
+    c = await client(app, "admin@synelia.cloud", "Synelia!2026")
+    socle = {"backendId": await declarer_proxmox(c)} if PROXMOX else {}
     offre = next(
         o
         for o in (await c.get("/admin/catalogue/offres?parPage=50")).json()["donnees"]
@@ -66,35 +76,40 @@ async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
     r = await c.post(
         "/espaces",
         json={
-            "code": "lab-pve",
+            "code": CODE,
             "offerId": offre["id"],
-            "site": "GBM",
+            "site": SITE,
             "cidr": "10.79.0.0/24",
             "quota": {"vcpu": 8, "ramGo": 16, "stockageTo": 1},
-            "backendId": socle["id"],
+            **socle,
         },
     )
     await travail(c, r)
     espaces = (await c.get("/espaces?parPage=200")).json()["donnees"]
-    esp = next(x for x in espaces if x["code"] == "lab-pve")
+    esp = next(x for x in espaces if x["code"] == CODE)
     print("Espace :", esp["backendType"], esp["capacites"])
     return c, esp
 
 
 async def fermer_espace(c: Any, esp: dict) -> None:
-    await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": "lab-pve"}))
+    await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": CODE}))
 
 
 async def essai(app: Any) -> None:
     c, esp = await ouvrir_espace(app)
     images = await c.get(f"/catalogue/images?espaceId={esp['id']}")
     print("Images :", images.status_code, images.text[:300])
+    liste = images.json()
+    liste = liste["donnees"] if isinstance(liste, dict) else liste
+    image = os.environ.get("PVE_MODELE_LINUX") or next(
+        i["id"] for i in liste if i["nom"].startswith("ubuntu")
+    )
     r = await c.post(
         "/vms",
         json={
             "espaceId": esp["id"],
             "nom": "web-01",
-            "imageId": os.environ["PVE_MODELE_LINUX"],
+            "imageId": image,
             "vcpu": 1,
             "ramGo": 1,
             "diskGo": 10,
@@ -124,11 +139,11 @@ async def essai(app: Any) -> None:
     ligne = next(i for i in await ips() if i["adresse"] == publique)
     assert ligne["attachedTo"] == x["id"] and x["hardware"]["nics"] == 2
     await travail(c, await c.put(f"/vms/{x['id']}/materiel", json={**x["hardware"], "nics": 1}))
-    corps = {"nom": "chaud", "avecMemoire": True}
+    corps = {"nom": "chaud", "avecMemoire": PROXMOX}  # refusé sur OpenStack
     await travail(c, await c.post(f"/vms/{x['id']}/instantanes", json=corps))
     (snap,) = (await c.get(f"/vms/{x['id']}/instantanes")).json()
     print("Instantané :", snap)
-    assert snap["avecMemoire"] and snap["tailleGo"] > 0
+    assert snap["avecMemoire"] is PROXMOX and snap["tailleGo"] > 0
     x = (await c.get(f"/vms/{x['id']}")).json()
     print("VM :", x["statut"], x["ips"], x["hardware"])
     assert x["hardware"]["nics"] == 1 and len(x["ips"]) == 2
