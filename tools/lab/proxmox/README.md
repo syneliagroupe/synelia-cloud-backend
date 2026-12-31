@@ -12,6 +12,7 @@ Un vrai Proxmox VE 9 dans une VM iximiuz Labs, pour essayer les pilotes de
 | `essai.sh` | `test_lab_proxmox.py` contre ce Proxmox (~10 min) ; accepte les arguments de pytest |
 | `portail.sh` | l'application, socle Proxmox réel et OpenStack simulé ; `portail.sh api` la laisse sur :4000 |
 | `web.sh` | hébergement web, bases, SFTP, Drive et projets Docker : `web.sh prepare` puis `web.sh <étapes>` (fonctions de `web.py`), `web.sh relancer` après une correction |
+| `portail.sh k8s [ha\|modules]` | un cluster Kubernetes par l'API (pools, modules, montée de version), vérifié avec le kubeconfig du client |
 
 ## Démarrer
 
