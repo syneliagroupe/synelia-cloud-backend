@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import Depends
 from synelia_contract import rbac
+from synelia_db import rls
 from synelia_kernel import erreurs
 
 from synelia.audit import journaliser
@@ -60,6 +61,11 @@ def exige_admin(action: str | None = None) -> Callable[..., Coroutine[Any, Any, 
             await _refuser(ctx, action, "Ce jeton n'a pas cette action dans sa portée.")
         if action and not rbac.autorise(p.role_equipe or p.role, action, lecture=True):
             await _refuser(ctx, action, rbac.message_refus(action))
+        # `/admin/**` traverse les organisations : scellée sur celle de la session, la RLS
+        # Postgres cachait à l'équipe les tickets, travaux et audits de tous les clients.
+        # Le ContextVar couvre les transactions suivantes de la requête, `poser` celle-ci.
+        rls.org_id_transaction.set(None)
+        await rls.poser(ctx.session, None)
         return ctx
 
     return _dep

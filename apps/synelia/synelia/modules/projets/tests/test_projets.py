@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
 
 import pytest
+from synelia_db.modeles import Ressource
+from synelia_db.session import fabrique
 from synelia_kernel import erreurs
 from synelia_testing import ignorer_si_fip_epuise
 
@@ -240,8 +242,18 @@ async def test_identifiants_journaux_metriques(client_org):
     r = await client_org.get(f"/v1/projets/{pid}/services/{sid}/journaux")
     assert r.status_code == 200 and r.json() == {"lignes": [], "tronque": False}
 
+    # Sans image, le service est arrêté : aucune mesure. En marche, le simulateur en donne.
     r = await client_org.get(f"/v1/projets/{pid}/services/{sid}/metriques")
-    assert r.status_code == 200 and r.json()["series"] == []
+    assert r.status_code == 200 and all(s["points"] == [] for s in r.json()["series"])
+    async with fabrique()() as session:
+        ligne = await session.get(Ressource, sid)
+        ligne.donnees = {**ligne.donnees, "statut": "running"}
+        await session.commit()
+    r = await client_org.get(f"/v1/projets/{pid}/services/{sid}/metriques")
+    assert r.status_code == 200, r.text
+    series = r.json()["series"]
+    assert {s["metrique"] for s in series} == {"cpu", "ram", "reseau_entrant"}
+    assert all(len(s["points"]) == 24 for s in series)
 
 
 async def test_variables_projet(client_org):

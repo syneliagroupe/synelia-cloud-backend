@@ -42,10 +42,15 @@ class Planification:
     heure: int | None = None  # None : toutes les heures
     jour: int | None = None  # None : tous les jours
     rattrapage: int = 1  # échéances manquées rejouées au plus, la plus récente comprise
+    pas_min: int | None = None  # toutes les N minutes ; remplace minute, heure et jour
+    retention: timedelta = RETENTION
     facturation: bool = False  # écrit aux clients : exige SYNELIA_FACTURATION_AUTO
 
     def precedente(self, quand: datetime) -> datetime:
         """Dernière échéance ≤ `quand`."""
+        if self.pas_min:
+            d = quand.replace(second=0, microsecond=0)
+            return d - timedelta(minutes=(d.hour * 60 + d.minute) % self.pas_min)
         d = quand.replace(minute=self.minute, second=0, microsecond=0)
         if self.heure is None:
             return d if d <= quand else d - timedelta(hours=1)
@@ -56,6 +61,8 @@ class Planification:
         return d if d <= quand else (d.replace(day=1) - timedelta(days=1)).replace(day=self.jour)
 
     def suivante(self, quand: datetime) -> datetime:
+        if self.pas_min:
+            return self.precedente(quand) + timedelta(minutes=self.pas_min)
         pas = {"hours": 1} if self.heure is None else {"days": 1 if self.jour is None else 31}
         return self.precedente(self.precedente(quand) + timedelta(**pas))
 
@@ -94,6 +101,13 @@ PLANIFICATIONS = [
         "web.ssl.renouvellement_auto",
         "Renouvellement automatique des certificats",
         heure=3,
+    ),
+    Planification(
+        "supervision-alertes",
+        "supervision.alertes",
+        "Relevé des mesures et règles d'alerte",
+        pas_min=5,
+        retention=timedelta(days=1),
     ),
 ]
 
@@ -189,7 +203,7 @@ async def passer(quand: datetime | None = None) -> list[str]:
                             Travail.cible_type == CIBLE,
                             Travail.cible_id == p.ident,
                             Travail.statut == "done",
-                            Travail.started_at < quand - RETENTION,
+                            Travail.started_at < quand - p.retention,
                             Travail.id != _id(p, dues[-1]),
                         )
                     )
