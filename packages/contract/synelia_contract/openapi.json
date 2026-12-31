@@ -42303,6 +42303,10 @@
           "nom": {
             "type": "string"
           },
+          "nomReel": {
+            "type": "string",
+            "description": "Nom à donner à un client S3 (aws-cli, rclone) : préfixé, donc différent de `nom`."
+          },
           "region": {
             "type": "string",
             "enum": [
@@ -42424,6 +42428,7 @@
           },
           "replication": {
             "type": "object",
+            "description": "À la modification, `null` arrête la réplication.",
             "properties": {
               "cible": {
                 "type": "string",
@@ -42432,7 +42437,8 @@
                   "GBM"
                 ]
               }
-            }
+            },
+            "nullable": true
           },
           "accessLogs": {
             "type": "boolean"

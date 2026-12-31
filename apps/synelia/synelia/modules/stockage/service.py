@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
+from synelia_kernel import erreurs
 from synelia_openstack import fournisseur
 from synelia_openstack.block_storage import BlockStorageOpenStack, BlockStorageSimule
 from synelia_openstack.minio import MinioSimule, choisir_minio
@@ -42,8 +44,6 @@ async def exiger_attache_si_besoin(ctx: Contexte, espace_id: str, vm_id: str | N
 
     cible = await cible_espace(ctx, espace_id)
     if not vm_id and "volume_detache" not in capacites_du_type(cible.type) - cible.desactivees:
-        from synelia_kernel import erreurs
-
         raise erreurs.non_porte(
             "Sur ce socle, un volume se crée attaché à une machine : choisissez-la.",
             "volume_detache",
@@ -72,6 +72,144 @@ async def nom_reel_bucket_existant(ctx: Contexte, bucket_id: str, nom: str) -> s
     except Exception:  # noqa: BLE001
         secrets = {}
     return str(secrets.get("bucket_reel") or nom_reel_bucket(ctx, nom))
+
+
+async def nom_reel_pour_cle(ctx: Contexte, nom: str) -> str:
+    """Bucket réel que vise une clé S3 : celui du bucket existant de ce nom (il a pu être
+    renommé depuis sa création), sinon le nom qu'il aurait."""
+    b = await depot_bucket.par_nom(ctx, nom)
+    return await nom_reel_bucket_existant(ctx, b.id, nom) if b else nom_reel_bucket(ctx, nom)
+
+
+async def exiger_nom_reel_libre(ctx: Contexte, nom_reel: str) -> None:
+    """Le nom réel est tronqué à 63 caractères et mis en minuscules : deux noms affichés
+    distincts peuvent donner le même bucket, dont la suppression viderait l'autre."""
+    for b in await depot_bucket.tous(ctx):
+        if await nom_reel_bucket_existant(ctx, b.id, b.nom) == nom_reel:
+            raise erreurs.conflit(
+                f"Ce nom est trop proche de celui du bucket « {b.nom} » : ils désigneraient le "
+                "même espace de stockage. Choisissez un nom qui diffère dès les premiers "
+                "caractères.",
+                "nom_deja_pris",
+            )
+
+
+RETENTION_MAX_JOURS = 3650
+# Site de l'unique instance de stockage objet ; l'autre site ne peut être qu'une cible de réplication.
+SITE_OBJET = "ABJ"
+
+
+def exiger_region_servie(region: str, actuelle: str | None = None) -> None:
+    """Accepter une région que le stockage ne sert pas mentirait sur le lieu des données."""
+    if actuelle and region != actuelle:
+        raise erreurs.validation(
+            "La région d'un bucket est définitive : elle dit où ses objets résident.",
+            {"region": f"Doit rester {actuelle}."},
+        )
+    if not actuelle and region != SITE_OBJET:
+        raise erreurs.non_porte(
+            f"Le stockage objet n'existe pas encore sur le site {region} : choisissez {SITE_OBJET}."
+        )
+
+
+def reglages_voulus(corps: m.BucketCreation, actuel: m.Bucket | None = None) -> dict[str, Any]:
+    """État visé d'un bucket (versioning, verrou, réplication, journaux), une fois refusé ce
+    qu'aucun stockage ne permet. Un verrou posé ne se retire pas et ne se raccourcit pas ;
+    verrou et réplication imposent le versioning."""
+    verrou = actuel.objectLock if actuel and actuel.objectLock and actuel.objectLock.actif else None
+    if corps.objectLock is not None:
+        jours = corps.objectLock.retentionJours or (verrou.retentionJours if verrou else None)
+        if not corps.objectLock.actif:
+            if verrou:
+                raise erreurs.conflit(
+                    "Le verrouillage d'un bucket est définitif : il ne peut pas être désactivé.",
+                    "bucket_verrouille",
+                )
+        elif not jours or not 1 <= jours <= RETENTION_MAX_JOURS:
+            raise erreurs.validation(
+                f"La rétention se donne en jours, de 1 à {RETENTION_MAX_JOURS}.",
+                {"objectLock.retentionJours": f"Entre 1 et {RETENTION_MAX_JOURS}."},
+            )
+        elif verrou and jours < verrou.retentionJours:
+            raise erreurs.conflit(
+                f"La rétention de ce bucket est de {verrou.retentionJours} jours : elle peut être "
+                "allongée, jamais raccourcie.",
+                "bucket_verrouille",
+            )
+        else:
+            verrou = m.ObjectLock(actif=True, retentionJours=jours)
+
+    replication = actuel.replication if actuel else None
+    # `replication: null` explicite l'arrête ; un champ absent ne change rien.
+    if "replication" in corps.model_fields_set:
+        replication = None
+        if corps.replication and corps.replication.cible:
+            if corps.replication.cible == corps.region:
+                raise erreurs.validation(
+                    "La réplication vise l'autre site, pas celui du bucket.",
+                    {"replication.cible": "Doit différer de la région du bucket."},
+                )
+            replication = m.Replication(cible=corps.replication.cible)
+
+    versioning = bool(actuel and actuel.versioning)
+    if corps.versioning is not None:
+        versioning = corps.versioning
+    if verrou or replication:
+        if actuel and corps.versioning is False:
+            raise erreurs.conflit(
+                "Le versioning ne peut pas être désactivé sur un bucket verrouillé ou répliqué.",
+                "versioning_requis",
+            )
+        versioning = True
+    return {
+        "versioning": versioning,
+        "objectLock": verrou,
+        "replication": replication,
+        # Aucun des stockages pris en charge n'écrit de journaux d'accès.
+        "accessLogs": False,
+    }
+
+
+def appliquer_reglages(
+    nom_reel: str, voulu: dict[str, Any], actuel: m.Bucket | None, corps: m.BucketCreation
+) -> None:
+    """Porte l'état visé dans le stockage (bloquant). L'ordre compte : verrou et réplication
+    exigent un bucket déjà versionné, la copie distante reprend le verrou."""
+    amont = amont_objet()
+    verrou, replication = voulu["objectLock"], voulu["replication"]
+    if voulu["versioning"] or corps.versioning is False:
+        amont.definir_versioning(nom_reel, voulu["versioning"])
+    if verrou and corps.objectLock is not None:
+        amont.verrouiller_bucket(nom_reel, verrou.retentionJours)
+    if replication and (corps.replication or corps.objectLock is not None):
+        amont.repliquer_bucket(
+            nom_reel, replication.cible, verrou.retentionJours if verrou else None
+        )
+    elif actuel and actuel.replication and not replication:
+        amont.arreter_replication(nom_reel)
+
+
+async def presenter(ctx: Contexte, b: m.Bucket) -> m.Bucket:
+    """Ajoute le nom réel, celui qu'un client S3 doit employer."""
+    return b.model_copy(update={"nomReel": await nom_reel_bucket_existant(ctx, b.id, b.nom)})
+
+
+async def mesurer(ctx: Contexte, buckets: list[m.Bucket]) -> list[m.Bucket]:
+    """Pose le volume et le nombre d'objets mesurés. La liste reste lisible sans l'amont."""
+    buckets = [await presenter(ctx, b) for b in buckets]
+    if not buckets:
+        return buckets
+    try:
+        tailles = await asyncio.to_thread(amont_objet().tailles)
+    except erreurs.AppError as exc:
+        logger.warning("tailles des buckets illisibles : %s", exc)
+        return buckets
+    return [
+        b.model_copy(update={"tailleGo": t["taille_go"], "objets": t["objets"]})
+        if (t := tailles.get(b.nomReel or ""))
+        else b
+        for b in buckets
+    ]
 
 
 def iops_pour(classe: str) -> int:
