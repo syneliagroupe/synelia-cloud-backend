@@ -477,7 +477,7 @@ class ComputeOpenStack(ComputeSimule):
             c = self._c()
             # Le projet de la plateforme aussi : `essayer_image` y crée ses serveurs.
             filtres = (
-                [{"project_id": p} for p in {projet_id, c.current_project_id}]
+                [{"project_id": p} for p in dict.fromkeys((projet_id, c.current_project_id))]
                 if projet_id
                 else [{}]
             )
