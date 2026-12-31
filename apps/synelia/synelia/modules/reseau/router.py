@@ -146,8 +146,11 @@ async def modifier_reseau(
     r = await depot_reseau.obtenir(ctx, reseauId)
     if corps.nom and corps.nom != r.nom:
         await depot_reseau.exiger_nom_libre(ctx, corps.nom)
-    if corps.cidr:
-        _valider_cidr(corps.cidr)
+    if corps.cidr and corps.cidr != r.cidr:
+        raise erreurs.validation(
+            "La plage d'un réseau ne se change pas : créez un autre réseau.",
+            {"cidr": f"Doit rester {r.cidr}."},
+        )
     await depot_reseau.modifier(ctx, reseauId, corps)
     await journaliser(
         ctx,

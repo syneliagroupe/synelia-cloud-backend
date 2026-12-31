@@ -142,13 +142,11 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         (await pilote_espace(ctx, corps.espaceId, PiloteReseau)).exiger(
             IP_DEDIEE, "IP publique dédiée"
         )
-    espace = await verifier_quota(
-        ctx, corps.espaceId, corps.vcpu or 0, corps.ramGo or 0, corps.diskGo or 0
-    )
+    flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
+    espace = await verifier_quota(ctx, corps.espaceId, vcpu, ram_go, disk_go)
     exiger_site(espace, corps.site)
     if corps.reseauId:
         await exiger_reseau(ctx, corps.espaceId, corps.reseauId)
-    flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
     image = await _image_par_id(ctx, corps.espaceId, corps.imageId)
     await depot.exiger_nom_libre(ctx, corps.nom, parent_id=corps.espaceId)
     await service.exiger_plan(ctx, corps.backupPlanId)
@@ -224,6 +222,7 @@ async def supprimer_vm(
 ) -> Any:  # noqa: N803
     vm = await _vm(ctx, vmId)
     exiger_confirmation(vm.nom, confirmation)
+    await service.exiger_sans_volume(ctx, vm)
     await journaliser(ctx, action="vm.suppression", cible_type="vm", cible_id=vmId, cible=vm.nom)
     return await demarrer_travail(
         ctx, "vm.delete", vm.nom, cible_type="vm", cible_id=vmId, etapes=service.ETAPES_SUPPRESSION

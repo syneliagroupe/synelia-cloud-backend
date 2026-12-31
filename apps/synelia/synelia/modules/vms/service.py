@@ -24,6 +24,7 @@ from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.modules.compte import cles_ssh
 from synelia.travaux import Executeur, demarrer_travail, executeur
+from synelia.travaux.moteur import travail_en_cours
 
 depot = Depot("vm", m.Vm, champs_recherche=("nom", "os"))
 instantane_depot = Depot(
@@ -330,6 +331,9 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
         # que de laisser l'exception remonter nue (elle traverserait alors `CORSMiddleware` sans
         # en-têtes CORS, un client web la verrait comme un blocage CORS plutôt qu'un vrai 5xx).
         return vm
+    casse = statut_amont in (StatutVm.absente, StatutVm.erreur)
+    if casse and (t := await travail_en_cours(ctx, vm.id)) and t.type != "vm.delete":
+        return vm  # une restauration ou une migration retire la machine un instant
     if statut_amont == StatutVm.absente:
         # `ABSENTE` : Nova ignore le serveur (purgé) ; `DELETED` : ligne soft-delete encore
         # visible de Nova (purge asynchrone) — dans les deux cas l'objet n'existe plus
@@ -356,6 +360,19 @@ def _suppression_automatique_interdite(vm: m.Vm) -> bool:
     from synelia.modules.espaces.service import ESPACE_ZONE_VPS_ID
 
     return vm.espaceId == ESPACE_ZONE_VPS_ID
+
+
+async def exiger_sans_volume(ctx: Contexte, vm: m.Vm) -> None:
+    """Un volume attaché a sa vie propre : on ne le perd pas en supprimant la machine. Sur
+    Proxmox, un volume détaché reste un disque de sa machine et disparaîtrait avec elle."""
+    from synelia.modules.stockage.service import volumes_de_la_vm
+
+    if noms := [v.nom for v in await volumes_de_la_vm(ctx, vm)]:
+        raise erreurs.conflit(
+            f"Cette machine porte encore des volumes : {', '.join(noms)}. Détachez-les, ou "
+            "supprimez-les si le volume ne peut pas exister sans sa machine.",
+            "volumes_attaches",
+        )
 
 
 async def _suppression_en_cours(ctx: Contexte, cible_id: str, type_travail: str) -> bool:
@@ -725,9 +742,6 @@ class ExecuteurVmMigrate(Executeur):
             return f"Migré vers l'hôte {hote}"
         return None
 
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        await depot.definir_statut(ctx, travail.cible_id or "", "running")
-
 
 @executeur("vm.snapshot")
 class ExecuteurVmSnapshot(Executeur):
@@ -819,7 +833,11 @@ class ExecuteurVmRestore(Executeur):
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        await depot.definir_statut(ctx, travail.cible_id or "", "running")
+        vm = await depot.obtenir(ctx, travail.cible_id or "")
+        p = await pilote_vm(ctx, vm.espaceId)
+        # Nova laisse éteinte une machine qui l'était.
+        eteinte = await p.statut(await serveur_id(ctx, vm.id, travail)) == StatutVm.arretee
+        await depot.definir_statut(ctx, vm.id, "stopped" if eteinte else "running")
 
 
 @executeur("vm.delete")
@@ -836,6 +854,10 @@ class ExecuteurVmDelete(Executeur):
                 await instantane_depot.supprimer(ctx, i.id, logique=False)
             await p.supprimer(sid)
         await _rendre_ips_publiques(ctx, travail.cible_id or "")
+        # Machine disparue hors du portail : ses volumes ne doivent pas rester attachés à rien.
+        from synelia.modules.stockage.service import liberer_volumes
+
+        await liberer_volumes(ctx, travail.cible_id or "")
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)
 
 

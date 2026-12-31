@@ -42,7 +42,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from synelia_contract import workflows
 from synelia_db import rls
-from synelia_db.modeles import Travail
+from synelia_db.modeles import Ressource, Travail
 from synelia_db.session import fabrique
 from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
@@ -214,6 +214,47 @@ def _mode_worker() -> bool:
     return os.environ.get("SYNELIA_TRAVAUX_WORKER", "").lower() in {"1", "true", "oui"}
 
 
+# Au-delà, le travail est tenu pour mort : il ne retient plus sa ressource.
+DELAI_FIGE = timedelta(hours=6)
+
+
+async def travail_en_cours(ctx: Contexte, *ids: str) -> Travail | None:
+    """Le travail en file ou en cours qui agit sur l'une de ces ressources : sa cible, ou la
+    machine qu'un travail de volume attache ou détache."""
+    q = select(Travail).where(
+        Travail.statut.in_(("queued", "running")), Travail.modifie_le > maintenant() - DELAI_FIGE
+    )
+    for t in (await ctx.session.execute(q)).scalars():
+        if not _ressources(t).isdisjoint(ids):
+            return t
+    return None
+
+
+def _ressources(t: Travail) -> set[str]:
+    ids = {t.cible_id}
+    if t.cible_type == "volume":
+        ids |= {(t.contexte or {}).get("vm_id"), (t.entree or {}).get("attacherA")}
+    return {i for i in ids if i}
+
+
+async def _exiger_ressource_libre(ctx: Contexte, travail: Travail) -> None:
+    """Une opération à la fois sur une machine, un volume ou un Espace : supprimer une machine
+    qui se crée, ou l'arrêter pendant qu'on la redimensionne, laisse le socle et la fiche en
+    désaccord. Un Espace porte plusieurs lots de machines à la fois : seules sa création et sa
+    suppression sont exclusives. Le verrou, tenu jusqu'au commit, fait passer deux demandes
+    simultanées l'une après l'autre."""
+    exclusif = travail.cible_type in ("vm", "volume") or travail.type.startswith("espace.")
+    if not exclusif:
+        return
+    ids = sorted(_ressources(travail))
+    await ctx.session.execute(select(Ressource.id).where(Ressource.id.in_(ids)).with_for_update())
+    if (autre := await travail_en_cours(ctx, *ids)) is not None:
+        raise erreurs.conflit(
+            f"Une opération est déjà en cours : « {autre.label} ». Attendez sa fin ou annulez-la.",
+            "operation_en_cours",
+        )
+
+
 async def demarrer_travail(
     ctx: Contexte,
     type_travail: str,
@@ -243,6 +284,7 @@ async def demarrer_travail(
         demande_par=ctx.utilisateur_id,
         correlation_id=ctx.correlation_id,
     )
+    await _exiger_ressource_libre(ctx, travail)
     ctx.session.add(travail)
     await ctx.session.flush()
 
@@ -625,6 +667,7 @@ async def relancer(ctx: Contexte, travail: Travail) -> Travail:
         raise erreurs.conflit(
             "Seul un travail en échec peut être relancé.", code="travail_non_relancable"
         )
+    await _exiger_ressource_libre(ctx, travail)
     taches = [dict(t) for t in travail.taches]
     # Si `compenser()` a réellement défait les étapes précédentes (ex. supprimé la VM créée à
     # l'étape 1), reprendre à l'étape échouée rejouerait les suivantes contre une ressource
