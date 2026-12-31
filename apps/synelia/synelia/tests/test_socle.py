@@ -106,3 +106,32 @@ async def test_un_amont_openstack_muet_rend_424_pas_500():
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
         r = await c.get("/")
     assert r.status_code == 424 and r.json()["erreur"]["code"] == "amont_indisponible"
+
+
+async def test_ecriture_validee_avant_la_reponse(client):
+    """« Créé » n'est annoncé qu'une fois écrit : sinon l'appel suivant, servi par un autre
+    processus, ne trouve rien, et une validation refusée passe pour un succès."""
+    from sqlalchemy import func, select
+    from synelia_db.modeles import Ressource
+    from synelia_db.session import fabrique
+
+    transport = client._transport
+    app, vus = transport.app, []
+
+    async def espion(scope, receive, send):
+        async def envoyer(message):
+            if message["type"] == "http.response.start":
+                async with fabrique()() as s:
+                    q = select(func.count()).where(Ressource.nom == "vu-avant")
+                    vus.append((await s.execute(q)).scalar())
+            await send(message)
+
+        await app(scope, receive, envoyer)
+
+    transport.app = espion
+    r = await client.post(
+        "/v1/reseaux",
+        json={"nom": "vu-avant", "cidr": "10.151.0.0/24", "espaceId": "espace-demo-abj"},
+    )
+    assert r.status_code == 201, r.text
+    assert vus == [1]

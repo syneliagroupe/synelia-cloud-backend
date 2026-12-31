@@ -104,9 +104,16 @@ async def _session() -> AsyncIterator[AsyncSession]:
             raise
 
 
+# `function` : valider avant d'envoyer la réponse. Par défaut, FastAPI (≥ 0.118) ne referme une
+# dépendance qu'après l'envoi : le client lisait « créé » avant l'écriture, ne retrouvait pas sa
+# ressource à l'appel suivant (session « expirée » juste après la connexion, avec plusieurs
+# processus), et ne savait rien d'une validation refusée par la base.
+SessionRequete = Annotated[AsyncSession, Depends(_session, scope="function")]
+
+
 async def contexte_public(
     request: Request,
-    session: Annotated[AsyncSession, Depends(_session)],
+    session: SessionRequete,
     accept_language: Annotated[str | None, Header(alias="Accept-Language")] = None,
 ) -> Contexte:
     limitation.verifier(request, publique=True)
@@ -119,9 +126,7 @@ async def contexte_public(
     )
 
 
-async def contexte_machine(
-    request: Request, session: Annotated[AsyncSession, Depends(_session)]
-) -> Contexte:
+async def contexte_machine(request: Request, session: SessionRequete) -> Contexte:
     """Appel d'une machine (répartiteur Traefik qui relit sa configuration toutes les 5 s) :
     ni session ni limitation par IP, plusieurs répartiteurs peuvent sortir par la même
     adresse. C'est la route qui vérifie le jeton."""
@@ -412,7 +417,7 @@ async def _exiger_quantites(request: Request) -> None:
 
 async def contexte(
     request: Request,
-    session: Annotated[AsyncSession, Depends(_session)],
+    session: SessionRequete,
     authorization: Annotated[str | None, Header()] = None,
     x_api_key: Annotated[str | None, Header(alias="X-Api-Key")] = None,
     x_organisation_id: Annotated[str | None, Header(alias="X-Organisation-Id")] = None,
