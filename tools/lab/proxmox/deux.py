@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from invites import dire, machines
-from portail import client, declarer_openstack, image, principal, travail
+from portail import SITE, client, declarer_openstack, image, principal, travail
 
 ACCES = {"nuage-a": "OS_LABO", "nuage-b": "OS_LABO2"}
 
@@ -17,7 +17,7 @@ async def espace(c: Any, code: str, socle: str, offre: str) -> dict:
     corps = {
         "code": code,
         "offerId": offre,
-        "site": "GBM",
+        "site": SITE,
         "cidr": "10.79.0.0/24",  # le même des deux côtés : rien ne les relie
         "quota": {"vcpu": 8, "ramGo": 16, "stockageTo": 1},
         "backendId": socle,

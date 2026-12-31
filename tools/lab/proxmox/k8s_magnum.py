@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from invites import dire, jusqu_a, machines
-from portail import fermer_espace, ouvrir_espace, principal
+from portail import SITE, fermer_espace, ouvrir_espace, principal
 
 DEPART, CIBLE = "1.33.12", "1.34.8"
 KC = Path(tempfile.mkdtemp()) / "kc"
@@ -74,7 +74,7 @@ async def essai(app: Any) -> None:
         "espaceId": esp["id"],
         "nom": "Essai",
         "version": DEPART,
-        "site": "GBM",
+        "site": SITE,
         "controlPlane": {"mode": "single"},
         "pools": [pool(1)],
         "modules": [],
