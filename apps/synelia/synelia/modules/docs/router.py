@@ -8,12 +8,17 @@ from fastapi import APIRouter, Response, status
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
-from synelia_kernel.ids import nouvel_id
 
+from synelia import fichiers
 from synelia.audit import journaliser
 from synelia.deps import Ctx, CtxPublic
-from synelia.modules.docs.service import PARCOURS, SECTIONS, detenteur_bac, detenteur_progression
-from synelia.travaux import demarrer_travail
+from synelia.modules.docs.service import (
+    PARCOURS,
+    SECTIONS,
+    certificat,
+    detenteur_bac,
+    detenteur_progression,
+)
 
 router = APIRouter(prefix="/docs", tags=["Documentation & formation"])
 
@@ -29,7 +34,8 @@ async def _ligne_progression(ctx: Ctx, parcours_slug: str) -> Any:
 
 @router.get("/bac-a-sable", response_model=m.BacASable, response_model_exclude_none=True)
 async def obtenir_bac_a_sable(ctx: Ctx) -> Any:
-    lignes = await detenteur_bac.lignes(ctx)
+    # Les lignes sans Espace datent d'avant : « actif » sans aucun environnement derrière.
+    lignes = [r for r in await detenteur_bac.lignes(ctx) if r.donnees.get("espaceId")]
     if not lignes:
         raise erreurs.introuvable("Bac à sable", ctx.org_id)
     return lignes[0].donnees
@@ -42,33 +48,9 @@ async def obtenir_bac_a_sable(ctx: Ctx) -> Any:
     response_model_exclude_none=True,
 )
 async def creer_bac_a_sable(corps: m.DocsBacASablePostRequest, ctx: Ctx) -> Any:
-    existants = await detenteur_bac.lignes(ctx)
-    if existants:
-        raise erreurs.conflit(
-            "Un bac à sable existe déjà pour cette organisation.", code="bac_a_sable_existant"
-        )
-    bac = m.BacASable(
-        id=nouvel_id(),
-        statut="en_preparation",
-        espaceId=None,
-        expire=None,
-        quota={"vcpu": 4, "ramGo": 8, "stockageTo": 0.05},
-        urlPortail=None,
-        reinitialisationsRestantes=3,
-    )
-    await detenteur_bac.creer(ctx, bac)
-    await journaliser(ctx, action="docs.bac_a_sable", cible_type="bac_a_sable", cible_id=bac.id)
-    return await demarrer_travail(
-        ctx,
-        "docs.bac_a_sable",
-        "Bac à sable",
-        cible_type="bac_a_sable",
-        cible_id=bac.id,
-        entree=corps.model_dump(mode="json"),
-        etapes=[
-            {"nom": "Préparer l'environnement isolé", "dureeS": 10},
-            {"nom": "Installer les outils de formation", "dureeS": 20},
-        ],
+    raise erreurs.non_porte(
+        "Le bac à sable de formation n'est pas encore proposé : aucun environnement isolé n'est "
+        "créé. Suivez les ateliers dans un de vos Espaces Cloud, aux tarifs habituels."
     )
 
 
@@ -106,7 +88,15 @@ def _parcours(slug: str) -> dict[str, Any]:
 
 async def _progression(ctx: Ctx, parcours_slug: str) -> m.ProgressionFormation | None:
     ligne = await _ligne_progression(ctx, parcours_slug)
-    return m.ProgressionFormation.model_validate(ligne.donnees) if ligne else None
+    return _vue(ctx, ligne.donnees) if ligne else None
+
+
+def _vue(ctx: Ctx, donnees: dict[str, Any]) -> m.ProgressionFormation:
+    """L'adresse de l'attestation se calcule à la lecture, jamais celle enregistrée."""
+    prog = m.ProgressionFormation.model_validate(donnees)
+    base = f"{ctx.reglages.url_publique}{ctx.reglages.prefixe_api}/docs/certificats"
+    prog.attestationUrl = f"{base}/{prog.parcoursSlug}" if prog.termine else None
+    return prog
 
 
 @router.get(
@@ -147,18 +137,13 @@ async def valider_module_formation(
         pctComplete=pct,
         commence=(existant.commence if existant else maintenant()),
         termine=(maintenant() if pct >= 100 else (existant.termine if existant else None)),
-        attestationUrl=(
-            f"/docs/certificats/{parcoursSlug}/{ctx.utilisateur_id}"
-            if pct >= 100
-            else (existant.attestationUrl if existant else None)
-        ),
     )
     if ligne:
         await detenteur_progression.remplacer(ctx, ligne.id, prog)
     else:
         await detenteur_progression.creer(ctx, prog, parent_id=ctx.utilisateur_id)
     await journaliser(ctx, action="docs.module", cible_type="docs_module", cible=moduleSlug)
-    return prog.model_dump(mode="json")
+    return _vue(ctx, prog.model_dump(mode="json"))
 
 
 @router.get(
@@ -166,7 +151,17 @@ async def valider_module_formation(
 )
 async def lister_ma_progression(ctx: Ctx) -> Any:
     lignes = await detenteur_progression.lignes(ctx, parent_id=ctx.utilisateur_id or "")
-    return [ligne.donnees for ligne in lignes]
+    return [_vue(ctx, ligne.donnees) for ligne in lignes]
+
+
+@router.get("/certificats/{parcoursSlug}")
+async def telecharger_certificat_formation(parcoursSlug: str, ctx: Ctx) -> Response:  # noqa: N803
+    p = _parcours(parcoursSlug)
+    prog = await _progression(ctx, parcoursSlug)
+    if prog is None or prog.termine is None or ctx.principal is None:
+        raise erreurs.introuvable("Attestation de suivi", parcoursSlug)
+    contenu = certificat(ctx.principal.nom, ctx.principal.email, p, prog)
+    return fichiers.telechargement(contenu, f"formation-{parcoursSlug}.pdf", "application/pdf")
 
 
 @router.get("/sections", response_model=m.DocsSectionsGetResponse, response_model_exclude_none=True)
