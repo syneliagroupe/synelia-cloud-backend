@@ -625,6 +625,13 @@ async def test_demandes_refusees_avant_tout_travail(client, monkeypatch):
         ("POST", "/pools", {**web, "nom": "x", "nodes": 500}, 422, "nodes"),
         ("POST", "/pools", {**web, "nom": "x", "flavor": "énorme"}, 422, "flavor"),
         ("POST", "/pools", {**web, "nom": "x", "labels": ["a=$(id)"]}, 422, "labels"),
+        (
+            "POST",
+            "/pools",
+            {**web, "nom": "x", "labels": ["node-role.kubernetes.io/x=1"]},
+            422,
+            "labels",
+        ),
         ("PATCH", "/pools/web", {**web, "nom": "autre"}, 422, "nom"),
     ):
         r = await client.request(methode, base + chemin, json=corps)
