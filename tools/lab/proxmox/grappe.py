@@ -1,5 +1,6 @@
 """Les pilotes contre une vraie grappe de trois nœuds. `essai` : placement, réseau entre nœuds,
-Internet, isolation entre Espaces, migration. `panne` : un nœud s'éteint, sa VM repart ailleurs.
+Internet, isolation entre Espaces, migration. `relance` : un nœud redémarre, ses VM se rallument
+sauf celles qu'on avait éteintes. `panne` : un nœud s'éteint, sa VM repart ailleurs.
 Lancé par `grappe.sh`, depuis le premier nœud. Supprime ce qu'il crée, même en cas d'échec."""
 
 from __future__ import annotations
@@ -121,6 +122,56 @@ def essai(t: Essai) -> None:
     pil.supprimer_instantane(vms[0][0], copie)
 
 
+def relance(t: Essai) -> None:
+    a = t.espace("r", "10.74.0.0/24")
+    pil = VmProxmox(a)
+    vms = [t.vm(a, f"r{i}")[0] for i in range(6)]
+    noeud = next(pil._noeud_de(i) for i in vms if pil._noeud_de(i) != BASE.noeud)
+    # Deux VM par nœud : le même nœud joue la VM surveillée, puis celle d'un serveur seul.
+    seule, surveillee = [i for i in vms if pil._noeud_de(i) == noeud][:2]
+    pil._api("DELETE", f"/cluster/ha/resources/vm:{seule.partition('/')[2]}")
+
+    def boot(i: str) -> str:
+        return pil.executer(i, "cat /proc/sys/kernel/random/boot_id")
+
+    def sur_le_noeud(commande: str) -> str:
+        try:
+            r = subprocess.run(  # noqa: S603, S607
+                ["ssh", "-o", "ConnectTimeout=5", f"root@{noeud}", commande],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:  # coupé en plein redémarrage
+            return ""
+        return r.stdout.strip()
+
+    def redemarrer() -> None:
+        avant = sur_le_noeud("cat /proc/sys/kernel/random/boot_id")
+        sur_le_noeud("systemctl reboot")
+        fin = time.monotonic() + 600
+        # `pve-guests` n'est actif qu'une fois les VM du nœud rallumées.
+        pret = "systemctl is-active -q pve-guests && cat /proc/sys/kernel/random/boot_id"
+        while sur_le_noeud(pret) in ("", avant):
+            if time.monotonic() > fin:
+                raise SystemExit(f"ÉCHEC : {noeud} n'est pas revenu")
+            time.sleep(5)
+        time.sleep(60)  # la haute disponibilité agit après coup
+        dire(f"{noeud} a redémarré")
+
+    avant = {i: boot(i) for i in (seule, surveillee)}
+    redemarrer()
+    for i, nom in ((seule, "seule"), (surveillee, "surveillée")):
+        pil._attendre_ip(i)
+        exiger(boot(i) != avant[i], f"la VM {nom} s'est rallumée")
+    for i in (seule, surveillee):
+        pil.action(i, "arret")
+    redemarrer()
+    for i, nom in ((seule, "seule"), (surveillee, "surveillée")):
+        exiger(pil.statut(i) == v.StatutVm.arretee, f"la VM {nom}, éteinte avant, le reste")
+
+
 def panne(t: Essai) -> None:
     a = t.espace("p", "10.73.0.0/24")
     pil = VmProxmox(a)
@@ -158,6 +209,8 @@ def panne(t: Essai) -> None:
 if __name__ == "__main__":
     t = Essai()
     try:
-        {"essai": essai, "panne": panne}[sys.argv[1] if len(sys.argv) > 1 else "essai"](t)
+        {"essai": essai, "relance": relance, "panne": panne}[
+            sys.argv[1] if len(sys.argv) > 1 else "essai"
+        ](t)
     finally:
         t.nettoyer()

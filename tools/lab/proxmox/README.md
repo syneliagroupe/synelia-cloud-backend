@@ -38,6 +38,7 @@ Un play `flexbox` de trois machines `pve1`, `pve2`, `pve3` (chacune comme ci-des
 
     ./grappe.sh monter pve2 pve3     # grappe, EVPN, partage NFS, gabarit et sa copie (~8 min)
     ./grappe.sh essai                # réseau, isolation, internet, IP publique, migration (~10 min)
+    ./grappe.sh relance              # redémarre un nœud deux fois : VM allumées, puis éteintes (~15 min)
     ./grappe.sh panne                # éteint le nœud d'une VM et la regarde repartir ailleurs (~5 min)
 
 `pve1` porte le partage NFS qui tient lieu de Ceph : ne pas l'éteindre. **Pas encore joué** : écrit
