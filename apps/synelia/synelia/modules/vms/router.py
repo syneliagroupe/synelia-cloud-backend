@@ -476,6 +476,14 @@ async def redimensionner_vm(
 async def creer_vms_en_lot(
     corps: m.VmLotCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
+    if corps.antiAffinite:
+        raise erreurs.non_porte(
+            "La répartition sur des hôtes distincts n'est pas proposée : retirez `antiAffinite`."
+        )
+    if any(mac.logicielsPreinstalles for mac in corps.machines):
+        raise erreurs.non_porte(
+            "Aucun logiciel n'est préinstallé : passez par un script d'amorçage (`cloudInit`)."
+        )
     total_vcpu = sum((mac.vcpu or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_ram = sum((mac.ramGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_disk = sum((mac.diskGo or 0) * (mac.quantite or 1) for mac in corps.machines)
@@ -484,6 +492,11 @@ async def creer_vms_en_lot(
     )
     if corps.reseauId:
         await exiger_reseau(ctx, corps.espaceId, corps.reseauId)
+    noms = [n for mac in corps.machines for n in service.noms_lot(mac.nom, mac.quantite)]
+    if len(set(noms)) < len(noms):
+        raise erreurs.validation("Deux machines du lot portent le même nom.", {"machines": "Nom."})
+    for nom in noms:
+        await depot.exiger_nom_libre(ctx, nom, parent_id=corps.espaceId)
     p = await pilote_vm(ctx, corps.espaceId)
     images = {i.id for i in await p.images()}
     flore = {g.id: g for g in await p.gabarits()}

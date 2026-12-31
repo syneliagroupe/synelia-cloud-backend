@@ -568,6 +568,37 @@ async def test_lot_vms(client):
     assert "compose-web1" in noms and "compose-web2" in noms
 
 
+async def test_lot_refus(client, monkeypatch):
+    """Ce que le lot ne sait pas faire se refuse, et le réseau choisi part sous son nom amont."""
+    espace_id, image_id = await _espace_demo(client), await _image_id(client)
+    base = {"imageId": image_id, "vcpu": 1, "ramGo": 2, "diskGo": 20}
+
+    async def lot(*machines, **commun):
+        corps = {"espaceId": espace_id, "machines": [base | mac for mac in machines], **commun}
+        return await client.post("/v1/vms/lot", json=corps)
+
+    r = await lot({"nom": "a"}, antiAffinite=True)
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+    r = await lot({"nom": "a", "logicielsPreinstalles": ["Nginx"]})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+    assert (await lot({"nom": "a"}, reseauId="ailleurs")).status_code == 422
+    assert (await lot({"nom": "a", "quantite": 2}, {"nom": "a1"})).status_code == 422
+
+    r = await client.post(
+        "/v1/reseaux", json={"espaceId": espace_id, "nom": "lot-net", "cidr": "10.77.0.0/24"}
+    )
+    from synelia.modules.vms import service
+
+    demandes = []
+    creer = service.VmSimulee.creer
+    monkeypatch.setattr(
+        service.VmSimulee, "creer", lambda self, spec: demandes.append(spec) or creer(self, spec)
+    )
+    assert (await lot({"nom": "a", "role": "web"}, reseauId=r.json()["id"])).status_code == 202
+    assert demandes[0].reseau_id.startswith("net-")
+    assert (await lot({"nom": "a"})).status_code == 409  # le nom est pris
+
+
 async def test_instantanes_vm(client):
     espace_id = await _espace_demo(client)
     vid = await _creer_vm(client, espace_id, "instantane")
