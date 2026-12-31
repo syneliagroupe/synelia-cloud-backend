@@ -98,6 +98,8 @@ def _attendre_disparition(lire: Callable[[], Any], *, attente_s: float = 60.0) -
 class K8sWorkloadSimule:
     """Aucun cluster réel : simule namespaces et déploiements, instantanément."""
 
+    est_reel = False
+
     def creer_namespace(self, nom: str) -> None:
         return None
 
@@ -163,6 +165,8 @@ class K8sWorkloadSimule:
 
 class K8sWorkloadReel(K8sWorkloadSimule):
     """`kubernetes-client` vers le cluster Magnum désigné par `SYNELIA_PAAS_CLUSTER_ID`."""
+
+    est_reel = True
 
     def _cluster_id(self) -> str:
         cluster_id = os.environ.get(ENV_CLUSTER_ID)
