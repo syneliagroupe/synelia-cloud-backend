@@ -84,7 +84,8 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
             }
         )
     # Même découpage par famille que la ventilation du portail.
-    parts, base = cons["familles"], sum(cons["familles"].values())
+    parts = {f: sum(p[f] for p in cons["postes"]) for f in metrologie.FAMILLES}
+    base = sum(parts.values())
     montants = {f: round(cons["total"] * v / base) if base else 0 for f, v in parts.items()}
     montants["Calcul"] += cons["total"] - sum(montants.values())
     lignes += [
@@ -146,6 +147,18 @@ async def a_emettre(ctx: Contexte, periode: str) -> list[tuple[Organisation, dic
             facture = await construire_facture(ctx, org, mois)
             if facture["total"] > 0:
                 res.append((org, facture))
+    return res
+
+
+async def non_facture(ctx: Contexte, periode: str) -> list[tuple[Organisation, dict[str, Any]]]:
+    """Ce que le cycle `periode` laisse de côté, relevé mais sans prix : trafic et bases."""
+    from synelia.modules.organisations.service import contexte_pour
+
+    res = []
+    for org in await _organisations(ctx, periode):
+        cons = await metrologie.consommation(contexte_pour(ctx, org.id), mois_precedent(periode))
+        if any(cons["nonFacture"].values()):
+            res.append((org, cons["nonFacture"]))
     return res
 
 
