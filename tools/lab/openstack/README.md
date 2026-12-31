@@ -47,3 +47,6 @@ Une machine `ctrl` et une `comp1` (4 CPU, 8 Gio chacune, second disque sur `ctrl
 
 Des calculs de 4 Gio : `reveil.sh` surévalue mémoire et disque pour que Nova y place un palier de
 4 Gio, avec 6 Gio d'échange. C'est un réglage de labo, pas un exemple.
+
+DevStack coupe les machines net avant un redimensionnement (`shutdown_timeout = 0`), là où Nova leur
+laisse normalement 60 s. C'est gardé : les bases doivent s'en relever.
