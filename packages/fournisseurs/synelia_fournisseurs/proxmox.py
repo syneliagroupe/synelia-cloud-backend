@@ -26,6 +26,7 @@ import base64
 import hashlib
 import ipaddress
 import itertools
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia_fournisseurs import vm as v
 from synelia_fournisseurs.espace import VPN, SpecEspace
-from synelia_fournisseurs.kubernetes import K8S
+from synelia_fournisseurs.kubernetes import CHARTS, K8S, Chart, nom_k8s
 from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
@@ -719,12 +720,91 @@ def _nom_dns(nom: str) -> str:
 # ── appliances : des VM clonées du gabarit Linux, configurées par l'agent QEMU ──
 _GABARIT_CP = v.Gabarit("k8s-cp", "k8s-cp", 2, 4, 40)
 _GABARIT_VPN = v.Gabarit("vpn", "vpn", 1, 1, 10)
-_K3S = "curl -sfL https://get.k3s.io | K3S_TOKEN={jeton} sh -s - {role}"
+_K3S = (
+    "set -e; curl -sfL https://get.k3s.io -o /tmp/k3s.sh; "
+    "{version}K3S_TOKEN={jeton} sh /tmp/k3s.sh {role} --node-name {nom}"
+)
+_KUBECTL = "k3s kubectl"
+
+# Copie de la base du serveur avant une montée de version : etcd en HA, sinon SQLite (dont
+# l'API de sauvegarde rend une copie cohérente sans arrêter k3s). Rejouée, elle ne remplace pas
+# une copie déjà prise.
+_COPIE = r"""set -e
+if [ -d /var/lib/rancher/k3s/server/db/etcd ]; then
+  k3s etcd-snapshot save --name avant-{version} >/dev/null; exit 0
+fi
+umask 077; f=/var/lib/rancher/k3s-avant-{version}.db
+[ -e "$f" ] || {{ python3 - "$f.tmp" <<'SYNELIA'
+import sqlite3, sys
+s = sqlite3.connect("/var/lib/rancher/k3s/server/db/state.db")
+d = sqlite3.connect(sys.argv[1])
+s.backup(d)
+d.close()
+SYNELIA
+mv "$f.tmp" "$f"; }}"""
+
+# Procédure « Upgrade K3s Using the Binary » de docs.k3s.io : le binaire change, l'unité systemd
+# (rôle, jeton, options) reste celle de l'installation ; les pods tournent pendant ce temps.
+_MONTER = r"""set -e
+v='{version}'
+k3s --version | grep -qF "k3s version $v " && [ ! -e /run/k3s-a-relancer ] && exit 0
+case $(uname -m) in aarch64) a=arm64; b=k3s-arm64;; *) a=amd64; b=k3s;; esac
+u="https://github.com/k3s-io/k3s/releases/download/$(echo "$v" | sed 's/+/%2B/')"
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"
+curl -sfL -o "$b" "$u/$b" || {{ echo "k3s $v introuvable" >&2; exit 1; }}
+curl -sfL -o sommes "$u/sha256sum-$a.txt"
+grep -E " $b\$" sommes | sha256sum -c - >/dev/null
+touch /run/k3s-a-relancer
+install -m 755 "$b" /usr/local/bin/k3s.neuf; mv -f /usr/local/bin/k3s.neuf /usr/local/bin/k3s
+if [ -f /etc/systemd/system/k3s-agent.service ]; then systemctl restart k3s-agent
+else systemctl restart k3s; fi
+rm -f /run/k3s-a-relancer"""
+
+# Joué sur le serveur : attend que le nœud réponde, à la bonne version si elle est donnée.
+_PRET = r"""n={nom}; v='{version}'; i=0
+while [ $i -lt 60 ]; do
+  k=$(k3s kubectl get node "$n" -o 'jsonpath={{.status.nodeInfo.kubeletVersion}}' 2>/dev/null)
+  if [ -n "$k" ] && {{ [ -z "$v" ] || [ "$k" = "$v" ]; }}; then
+    k3s kubectl wait --for=condition=Ready "node/$n" --timeout=300s && exit 0
+  fi
+  i=$((i+1)); sleep 5
+done
+echo "Le nœud $n n'est pas prêt" >&2; exit 1"""
+
+# Vide un nœud puis l'oublie. Refus si un volume local y vit : supprimer la VM le détruirait.
+_VIDER = r"""n={nom}
+e=$(k3s kubectl get node "$n" --ignore-not-found -o name) || exit 1
+[ -z "$e" ] && exit 0
+pv=$(k3s kubectl get pv -o 'jsonpath={{range .items[?(@.status.phase=="Bound")]}}{{.spec.claimRef.namespace}}/{{.spec.claimRef.name}} {{.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].values[*]}}{{"\n"}}{{end}}') || exit 1
+pv=$(echo "$pv" | awk -v n="$n" '{{for (i=2; i<=NF; i++) if ($i == n) printf "%s ", $1}}')
+if [ -n "$pv" ]; then echo "Volumes locaux sur le nœud $n, à déplacer avant de le retirer : $pv" >&2; exit 1; fi
+k3s kubectl drain "$n" --ignore-daemonsets --delete-emptydir-data --force --timeout=300s >/dev/null || {{
+  k3s kubectl uncordon "$n" >/dev/null; echo "Le nœud $n ne se vide pas (budget de disruption ?)" >&2; exit 1; }}
+k3s kubectl delete node "$n" >/dev/null"""
+
+# Le contrôleur Helm de k3s installe un chart par un Job `helm-install-<nom>`.
+_ATTENDRE_CHART = r"""i=0; sleep 5
+while ! k3s kubectl -n kube-system get job helm-install-{nom} >/dev/null 2>&1; do
+  i=$((i+1)); [ $i -gt 30 ] && {{ echo "Module {nom} non pris en charge par k3s" >&2; exit 1; }}; sleep 2
+done
+k3s kubectl -n kube-system wait --for=condition=complete job/helm-install-{nom} --timeout=600s >/dev/null || {{
+  k3s kubectl -n kube-system logs job/helm-install-{nom} --tail=5 >&2; exit 1; }}
+"""
+
+
+def _version_k3s(version: str) -> str:
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise erreurs.validation("Version Kubernetes invalide.", {"version": "Forme 1.33.0."})
+    return f"v{version}+k3s1"
 
 
 class K8sProxmox(_Pve):
     """k3s sur des VM clonées (décision du 2026-12-04) : un serveur, ou trois en etcd
-    embarqué pour le mode HA, puis les workers. L'id du cluster est la liste de ses VM.
+    embarqué pour le mode HA, puis les workers.
+
+    L'id du cluster est la liste de ses serveurs. Les workers se retrouvent par les étiquettes
+    Proxmox de leur VM (premier serveur, pool, forme) : rien à tenir en base, donc pas de VM
+    perdue quand une opération s'arrête au milieu.
 
     ponytail: installation synchrone (~5 à 10 min dans le thread du travail) et par
     `get.k3s.io` : l'invité doit joindre Internet (SNAT de la zone). Un gabarit avec k3s
@@ -732,76 +812,101 @@ class K8sProxmox(_Pve):
 
     est_reel = True
     capacites = frozenset({K8S})
+    pools_libres = True
 
     def creer(self, spec: Any) -> dict[str, str]:
         import secrets as sec
 
-        vms = VmProxmox(self.cfg, self._http)
-        image, jeton = self._modele_linux(), sec.token_hex(24)
-        catalogue = {g.id: g for g in self.cfg.gabarits}
-        noeuds = [(f"{spec.nom}-cp{i}", _GABARIT_CP) for i in range(max(1, spec.maitres))]
-        for p in spec.pools:
-            g = catalogue.get(p.gabarit_id or "") or v.Gabarit(
-                p.nom, p.nom, p.vcpu, p.ram_go, p.disque_go
-            )
-            noeuds += [(f"{spec.nom}-{p.nom}-{j}", g) for j in range(p.noeuds)]
+        jeton = sec.token_hex(24)
+        version = _version_k3s(spec.version) if spec.version else ""
         ids: list[str] = []
         try:
-            for nom, g in noeuds:
-                vm = vms.creer(
-                    v.SpecVm(
-                        nom=nom,
-                        image_id=image,
-                        gabarit=g,
-                        reseau_id=spec.reseau_id,
-                        cles_ssh_publiques=spec.cles_ssh_publiques,
-                        etiquettes={**spec.etiquettes, "k8s": _nom_dns(spec.nom)},
-                    )
-                )
-                ids.append(vm.id)
-                if spec.cidr:  # API, kubelet, flannel : tout est ouvert entre nœuds de l'Espace
-                    self._api(
-                        "POST",
-                        self._qemu(vm.id) + "/firewall/rules",
-                        type="in",
-                        action="ACCEPT",
-                        source=spec.cidr,
-                        enable=1,
-                        comment="synelia:k8s",
-                    )
-            maitres = ids[: max(1, spec.maitres)]
-            ip = self._attendre_ip(maitres[0])
-            serveur = f"server --tls-san {ip} --write-kubeconfig-mode 600"
-            if len(maitres) > 1:
-                serveur += " --cluster-init"
-            self.executer(maitres[0], _K3S.format(jeton=jeton, role=serveur))
-            for m_id in maitres[1:]:
-                role = f"server --server https://{ip}:6443"
-                self.executer(m_id, _K3S.format(jeton=jeton, role=role))
-            for w_id in ids[len(maitres) :]:
-                role = f"agent --server https://{ip}:6443"
-                self.executer(w_id, _K3S.format(jeton=jeton, role=role))
+            serveur = ""
+            for i in range(max(1, spec.maitres)):
+                nom = f"{_nom_dns(spec.nom)[:50]}-cp{i}"
+                ids.append(self._vm(spec, nom, _GABARIT_CP, {}))
+                if i == 0:
+                    ip = self._attendre_ip(ids[0])
+                    role = f"server --tls-san {ip} --write-kubeconfig-mode 600"
+                    if spec.maitres > 1:
+                        role += " --cluster-init"
+                    serveur = f"server --server https://{ip}:6443"
+                else:
+                    role = serveur
+                # Le contrôleur d'entrée est un module que le client choisit, pas un acquis.
+                self._installer(ids[-1], nom, version, jeton, role + " --disable traefik")
+            for p in spec.pools:
+                self.regler_pool(";".join(ids), spec, p, ())
         except Exception:
-            for vm_id in ids:
+            if ids:
                 try:
-                    vms.supprimer(vm_id)
+                    self.supprimer(";".join(ids))
                 except Exception:  # noqa: BLE001, S110 — best effort, l'erreur d'origine prime
                     pass
             raise
         return {"id": ";".join(ids), "statut": "CREATE_COMPLETE"}
 
-    def statut(self, cluster_id: str) -> str:
+    def _vm(self, spec: Any, nom: str, g: v.Gabarit, etiquettes: dict[str, str]) -> str:
         vms = VmProxmox(self.cfg, self._http)
-        etats = [vms.statut(x) for x in cluster_id.split(";")]
-        if etats[0] == v.StatutVm.absente:
+        vm = vms.creer(
+            v.SpecVm(
+                nom=nom,
+                image_id=self._modele_linux(),
+                gabarit=g,
+                reseau_id=spec.reseau_id,
+                cles_ssh_publiques=spec.cles_ssh_publiques,
+                etiquettes={**spec.etiquettes, "k8s": _nom_dns(spec.nom), **etiquettes},
+            )
+        )
+        if spec.cidr:  # API, kubelet, flannel : tout est ouvert entre nœuds de l'Espace
+            try:
+                self._api(
+                    "POST",
+                    self._qemu(vm.id) + "/firewall/rules",
+                    type="in",
+                    action="ACCEPT",
+                    source=spec.cidr,
+                    enable=1,
+                    comment="synelia:k8s",
+                )
+            except Exception:
+                vms.supprimer(vm.id)
+                raise
+        return vm.id
+
+    def _installer(self, vm_id: str, nom: str, version: str, jeton: str, role: str) -> None:
+        pose = f"INSTALL_K3S_VERSION={shq(version)} " if version else ""
+        self.executer(vm_id, _K3S.format(version=pose, jeton=shq(jeton), role=role, nom=shq(nom)))
+
+    # ── inventaire ───────────────────────────────────────────────────────
+    def _inventaire(self, cluster_id: str) -> tuple[list[dict], list[dict]]:
+        """(serveurs, workers), chaque VM avec `id`, `name` et son jeu d'étiquettes."""
+        serveurs = cluster_id.split(";")
+        marque = f"k8scp-{serveurs[0].partition('/')[2]}"
+        vus = {}
+        for x in self._api("GET", f"/nodes/{self.cfg.noeud}/qemu") or []:
+            tags = set(re.split(r"[;, ]+", x.get("tags") or ""))
+            vus[f"{self.cfg.noeud}/{x['vmid']}"] = {**x, "tags": tags}
+        for vm_id, x in vus.items():
+            x["id"] = vm_id
+        workers = [x for i, x in vus.items() if marque in x["tags"] and i not in serveurs]
+        return [vus[i] for i in serveurs if i in vus], sorted(workers, key=lambda x: int(x["vmid"]))
+
+    def statut(self, cluster_id: str) -> str:
+        serveurs, workers = self._inventaire(cluster_id)
+        if not serveurs:
             return "DELETE_COMPLETE"
-        if all(e == v.StatutVm.en_marche for e in etats):
+        if len(serveurs) == len(cluster_id.split(";")) and all(
+            x.get("status") == "running" for x in serveurs + workers
+        ):
             return "CREATE_COMPLETE"
-        return "UPDATE_IN_PROGRESS" if v.StatutVm.en_cours in etats else "UPDATE_FAILED"
+        return "UPDATE_FAILED"
 
     def supprimer(self, cluster_id: str) -> None:
         vms = VmProxmox(self.cfg, self._http)
-        for vm_id in cluster_id.split(";"):
+        # Le premier serveur en dernier : c'est lui qui fait retrouver les autres.
+        ids = [x["id"] for x in self._inventaire(cluster_id)[1]]
+        for vm_id in ids + cluster_id.split(";")[::-1]:
             vms.supprimer(vm_id)
 
     def kubeconfig(self, cluster_id: str) -> str | None:
@@ -809,6 +914,156 @@ class K8sProxmox(_Pve):
         ip = self._attendre_ip(cp, delai_s=30)
         brut = self.lire_fichier(cp, "/etc/rancher/k3s/k3s.yaml")
         return brut.replace("https://127.0.0.1:6443", f"https://{ip}:6443")
+
+    def noeuds(self, cluster_id: str) -> list[dict[str, Any]] | None:
+        res = []
+        for x in itertools.chain(*self._inventaire(cluster_id)):
+            n: dict[str, Any] = {
+                "id": x["name"],
+                "statut": "ACTIVE" if x.get("status") == "running" else "SHUTOFF",
+                "vcpu": int(x.get("cpus") or 0),
+            }
+            # Moyennes de la dernière minute relevée ; la toute dernière ligne peut être vide.
+            points = self._api(
+                "GET", self._qemu(x["id"]) + "/rrddata", timeframe="hour", cf="AVERAGE"
+            )
+            p = next((p for p in reversed(points or []) if p.get("maxmem") and "cpu" in p), None)
+            if p and n["statut"] == "ACTIVE":
+                n["cpu"] = float(p["cpu"]) * 100
+                n["ram"] = float(p.get("mem") or 0) / float(p["maxmem"]) * 100
+                n["reseau"] = float(p.get("netin") or 0) / 1e6
+            res.append(n)
+        return res
+
+    # ── version ──────────────────────────────────────────────────────────
+    def versions(self) -> list[str] | None:
+        return None
+
+    def sauvegarder(self, cluster_id: str, version: str) -> str:
+        cp = cluster_id.split(";", maxsplit=1)[0]
+        self.executer(cp, _COPIE.format(version=_version_k3s(version).partition("+")[0]))
+        return "Base du control plane copiée sur le premier serveur"
+
+    def monter_maitres(self, cluster_id: str, version: str) -> str:
+        return self._monter(cluster_id, self._inventaire(cluster_id)[0], version)
+
+    def monter_noeuds(self, cluster_id: str, version: str) -> str:
+        return self._monter(cluster_id, self._inventaire(cluster_id)[1], version)
+
+    def _monter(self, cluster_id: str, vms: list[dict], version: str) -> str:
+        # Un nœud à la fois ; un nœud déjà à la bonne version est passé sans y toucher.
+        cible = _version_k3s(version)
+        cp = cluster_id.split(";", maxsplit=1)[0]
+        for x in vms:
+            self.executer(x["id"], _MONTER.format(version=cible))
+            self.executer(cp, _PRET.format(nom=shq(x["name"]), version=cible))
+        return f"{len(vms)} nœud(s) en {version}"
+
+    # ── pools ────────────────────────────────────────────────────────────
+    def regler_pool(self, cluster_id: str, spec: Any, pool: Any, connus: Any) -> None:
+        """Amène le pool à `pool.noeuds` nœuds de la forme voulue : les nœuds d'une autre forme
+        (taille, labels, taints) sont remplacés, les nouveaux d'abord, puis les anciens vidés."""
+        forme = hashlib.sha1(
+            repr((pool.vcpu, pool.ram_go, pool.disque_go, pool.etiquettes, pool.marques)).encode(),
+            usedforsecurity=False,
+        ).hexdigest()[:8]
+        actuels = self._noeuds_du_pool(cluster_id, pool.nom)
+        bons = [x for x in actuels if f"k8sforme-{forme}" in x["tags"]]
+        manque = pool.noeuds - len(bons)
+        if manque > 0:
+            self._ajouter(cluster_id, spec, pool, forme, manque)
+        self._retirer(
+            cluster_id, [x for x in actuels if x not in bons] + bons[max(0, pool.noeuds) :]
+        )
+
+    def supprimer_pool(self, cluster_id: str, nom: str, connus: Any) -> None:
+        self._retirer(cluster_id, self._noeuds_du_pool(cluster_id, nom))
+
+    def _noeuds_du_pool(self, cluster_id: str, nom: str) -> list[dict]:
+        return [
+            x for x in self._inventaire(cluster_id)[1] if f"k8spool-{nom_k8s(nom)}" in x["tags"]
+        ]
+
+    def _ajouter(self, cluster_id: str, spec: Any, pool: Any, forme: str, n: int) -> None:
+        cp = cluster_id.split(";", maxsplit=1)[0]
+        ip = self._attendre_ip(cp)
+        # Le jeton complet du serveur : rien d'autre à garder. Un agent ne doit jamais être plus
+        # récent que son serveur, d'où la version lue sur place.
+        jeton = self.lire_fichier(cp, "/var/lib/rancher/k3s/server/node-token").strip()
+        version = self.executer(cp, "k3s --version | awk 'NR==1 {print $3}'").strip()
+        role = f"agent --server https://{ip}:6443"
+        for e in pool.etiquettes:
+            role += f" --node-label {shq(e)}"
+        for t in pool.marques:
+            role += f" --node-taint {shq(t)}"
+        g = v.Gabarit(pool.nom, pool.nom, pool.vcpu, pool.ram_go, pool.disque_go)
+        etiquettes = {
+            "k8scp": cp.partition("/")[2],
+            "k8spool": nom_k8s(pool.nom),
+            "k8sforme": forme,
+        }
+        for _ in range(n):
+            # Suffixe aléatoire : un nom de nœud retiré n'est jamais réemployé.
+            nom = f"{_nom_dns(spec.nom)[:22]}-{nom_k8s(pool.nom)}-{nouvel_id()[-6:].lower()}"
+            vm_id = self._vm(spec, nom, g, etiquettes)
+            try:
+                self._installer(vm_id, nom, version, jeton, role)
+                self.executer(cp, _PRET.format(nom=shq(nom), version=""))
+            except Exception:
+                try:
+                    VmProxmox(self.cfg, self._http).supprimer(vm_id)
+                    self.executer(cp, f"{_KUBECTL} delete node {shq(nom)} --ignore-not-found")
+                except Exception:  # noqa: BLE001, S110 — best effort, l'erreur d'origine prime
+                    pass
+                raise
+
+    def _retirer(self, cluster_id: str, vms: list[dict]) -> None:
+        cp = cluster_id.split(";", maxsplit=1)[0]
+        for x in vms:
+            self.executer(cp, _VIDER.format(nom=shq(x["name"])))
+            VmProxmox(self.cfg, self._http).supprimer(x["id"])
+
+    # ── modules : le contrôleur Helm de k3s ──────────────────────────────
+    def regler_modules(self, cluster_id: str, voulus: Any, retires: Any) -> None:
+        cp = cluster_id.split(";", maxsplit=1)[0]
+        # k3s apporte déjà metrics-server.
+        poses = [x for x in voulus if x in CHARTS and x != "autoscaler"]
+        script = "set -e\n"
+        for x in retires:
+            if x in CHARTS and x != "autoscaler":
+                script += (
+                    f"{_KUBECTL} -n kube-system delete helmchart {x} --ignore-not-found "
+                    "--timeout=300s >/dev/null\n"
+                )
+        if poses:
+            liste = {
+                "apiVersion": "v1",
+                "kind": "List",
+                "items": [_helmchart(x, CHARTS[x]) for x in poses],
+            }
+            script += (
+                f"{_KUBECTL} apply -f - >/dev/null <<'SYNELIA'\n{json.dumps(liste)}\nSYNELIA\n"
+            )
+            script += "".join(_ATTENDRE_CHART.format(nom=x) for x in poses)
+        self.executer(cp, script, delai_s=300 + 700 * (len(poses) + len(retires)))
+
+
+def _helmchart(nom: str, c: Chart) -> dict[str, Any]:
+    return {
+        "apiVersion": "helm.cattle.io/v1",
+        "kind": "HelmChart",
+        "metadata": {"name": nom, "namespace": "kube-system"},
+        "spec": {
+            "repo": c.depot,
+            "chart": c.chart,
+            "version": c.version,
+            "targetNamespace": c.espace,
+            "createNamespace": True,
+            "valuesContent": json.dumps(c.valeurs),
+            "backOffLimit": 5,
+            "timeout": "10m",
+        },
+    }
 
 
 class VpnProxmox(_Pve):
