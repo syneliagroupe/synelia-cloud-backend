@@ -44,6 +44,7 @@ def courriels(monkeypatch):
         envois.append((destinataire, sujet))
 
     monkeypatch.setattr(courriel, "envoyer", _envoyer)
+    monkeypatch.setattr(courriel, "configure", lambda: True)
     return envois
 
 
@@ -310,10 +311,33 @@ async def test_relances_par_palier_une_seule_fois(client, auto, courriels):
         "Rappel : facture TEST-f-1 — Synelia Cloud",
         "Rappel : facture TEST-f-8 — Synelia Cloud",
     ]
+    statuts = {f["id"]: f["statut"] for f in await _factures("2026-01")}
+    assert statuts == {
+        "f-0": "emise",  # échéance le jour même : pas encore en retard
+        "f-1": "impayee",
+        "f-5": "impayee",
+        "f-8": "impayee",
+        "f-payee": "payee",
+        "f-vieille": "impayee",
+        "f-nulle": "emise",
+    }
     courriels.clear()
     # Lendemain : mêmes paliers déjà envoyés ; f-0 vient d'atteindre J+1.
     await _passer(_le(2027, 1, 21, 6))
     assert [s for _, s in courriels] == ["Rappel : facture TEST-f-0 — Synelia Cloud"]
+
+
+async def test_relance_sans_smtp_reste_due(client, auto, courriels, monkeypatch):
+    """Rien n'est noté comme envoyé tant que rien ne peut partir ; la reprise relance."""
+    await _facture("f-1", client.org_id, date(2027, 1, 19))
+    monkeypatch.setattr(courriel, "configure", lambda: False)
+    await _passer(_le(2027, 1, 19, 12))
+    [t] = [t for t in await _passer(_le(2027, 1, 20, 6)) if t.type == "facturation.relances"]
+    assert t.statut == "failed" and "SMTP" in t.erreur["message"] and courriels == []
+
+    monkeypatch.setattr(courriel, "configure", lambda: True)
+    await _passer(_le(2027, 1, 21, 6))
+    assert [s for _, s in courriels] == ["Rappel : facture TEST-f-1 — Synelia Cloud"]
 
 
 # ── métrologie ───────────────────────────────────────────────────────────────
