@@ -49,6 +49,8 @@ class FauxGrappe(FauxPve):
         self.souhaits: dict[int, str] = {}
         self.regles_ha: list[dict] = []
         self.replication: dict[str, dict] = {}
+        self.copie_en_cours = 0
+        self.restes: dict[str, list[int]] = {}
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         corps = {k: x[0] for k, x in parse_qs(req.content.decode()).items()}
@@ -78,6 +80,10 @@ class FauxGrappe(FauxPve):
             return httpx.Response(595, json={"message": "Connection timed out"})
         if p[2] == "tasks" and len(p) > 3:
             assert p[3].split("%3A")[0].split(":")[1] == noeud, "tâche demandée au mauvais nœud"
+        if p[2] == "storage" and p[4:] == ["content"] and "vmid" not in req.url.params:
+            return ok([{"vmid": i} for i in self.restes.get(noeud, [])])
+        if p[2:] == ["replication"]:
+            return ok([j for j in self.replication.values() if self.ou[j["guest"]] == noeud])
         if p[2:] == ["qemu"] and req.method == "GET":
             return ok(
                 [
@@ -103,7 +109,9 @@ class FauxGrappe(FauxPve):
         if p[4:] == ["migrate"]:
             assert corps["target"] not in self.eteints
             assert ("online" in corps) == (vm["status"] == "running")
-            if vmid in self.ha:
+            if vmid in self.ha and self.copie_en_cours:
+                self.copie_en_cours -= 1  # l'échec ne se voit que dans la tâche de l'autre nœud
+            elif vmid in self.ha:
                 self.souhaits[vmid] = f"vers:{corps['target']}"
             else:
                 self.ou[vmid] = corps["target"]
@@ -115,9 +123,15 @@ class FauxGrappe(FauxPve):
             if souhait := self.souhaits.pop(vmid, None):  # fait après la fin de la tâche
                 if souhait.startswith("vers:"):
                     self.ou[vmid] = souhait[5:]
+                    vm["verrou"] = True  # l'ancien nœud se range encore
                 else:
                     vm["status"] = souhait
-            return ok({"status": etat, "uptime": 999, "ha": {"managed": 1, "state": "started"}})
+            etat = {"status": etat, "uptime": 999, "ha": {"managed": 1, "state": "started"}}
+            if "verrou" in vm and self.ou[vmid] == noeud:
+                del vm["verrou"]
+                etat["lock"] = "migrate"
+            return ok(etat)
+        assert "verrou" not in vm, "VM is locked (migrate)"
         if p[4:5] == ["status"] and vmid in self.ha and p[5] in ("start", "stop", "shutdown"):
             self.souhaits[vmid] = "running" if p[5] == "start" else "stopped"
             return ok(f"UPID:{noeud}:0000:1:ha{p[5]}::root@pam:")
@@ -391,6 +405,14 @@ def test_gabarit_copie_par_noeud_ou_vm_deplacee_avant_allumage() -> None:
     assert faux.clones[-1] == "9001"
 
 
+def test_numero_dont_un_noeud_garde_les_disques_n_est_pas_repris() -> None:
+    cfg, client, faux = _grappe("zfs")
+    pil = px.VmProxmox(cfg, client)
+    premier = pil._vmid_libre()
+    faux.restes = {"pve2": [premier + 1], "pve3": [premier + 2]}
+    assert pil._vmid_libre() == premier + 3
+
+
 @pytest.mark.parametrize("stockage", ["ceph", "zfs", "lvm"])
 def test_protection_selon_le_stockage(stockage: str) -> None:
     cfg, client, faux = _grappe(stockage)
@@ -401,7 +423,9 @@ def test_protection_selon_le_stockage(stockage: str) -> None:
     cibles = {j["target"] for j in faux.replication.values()}
     assert cibles == (set(NOEUDS) - {faux.ou[vmid]} if stockage == "zfs" else set())
     depart = faux.ou[vmid]
+    faux.copie_en_cours = 2 if stockage == "zfs" else 0
     assert pil.migrer(x.id) == faux.ou[vmid] != depart
+    assert not faux.copie_en_cours
     params = next(c for _, ch, c in reversed(faux.appels) if ch.endswith("/migrate"))
     assert ("with-local-disks" in params) == (stockage != "ceph")
     if stockage == "zfs":
@@ -498,3 +522,26 @@ def test_capacite_et_diagnostic(stockage: str, to: int) -> None:
     with pytest.raises(erreurs.AppError) as exc:
         px.VmProxmox(cfg, client).migrer("pve1/9000")
     assert exc.value.statut == 422
+
+
+def test_incidents_copies_en_retard_et_noeud_eteint() -> None:
+    cfg, client, faux = _grappe("zfs")
+    pil, socle = px.VmProxmox(cfg, client), px.SocleProxmox(cfg, client)
+    px.time.time = lambda: 100_000
+    vmid = int(pil.creer(_spec("web", None)).id.partition("/")[2])
+    ici = faux.ou[vmid]
+    a, b = faux.replication.values()
+    a |= {"last_sync": 99_900}
+    b |= {"last_sync": 99_900, "fail_count": 1, "error": "bruit"}  # se reprend seul
+    assert socle.incidents() == {}
+    b |= {"fail_count": 2, "error": "ligne\ncannot open 'vmdata'"}
+    [(cle, texte)] = socle.incidents().items()
+    assert cle == f"copie:{ici}:{b['target']}"
+    assert str(vmid) in texte and "cannot open" in texte
+    b |= {"fail_count": 0, "last_sync": 100_000 - 16 * 60}  # l'ordonnanceur est arrêté
+    assert list(socle.incidents()) == [cle]
+    b |= {"last_sync": 0, "next_sync": 100_100}  # VM neuve : la première copie est à venir
+    assert socle.incidents() == {}
+    b |= {"fail_count": 9}
+    faux.eteints.add(b["target"])  # le nœud éteint est le sujet, pas ses copies
+    assert list(px.SocleProxmox(cfg, client).incidents()) == [f"noeud:{b['target']}"]

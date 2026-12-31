@@ -2,9 +2,19 @@
 
 Monter une grappe Proxmox VE 9.3 et la déclarer au portail comme un seul socle.
 
-État : écrit contre la documentation et le code de Proxmox 9.3.1, joué contre une grappe imitée
-(`packages/fournisseurs/tests/test_proxmox_grappe.py`). **Pas encore joué sur trois vrais nœuds** :
-`tools/lab/proxmox/grappe.sh` est prêt pour cela. Ne pas y mettre de client avant.
+État : joué le 31 décembre 2026 sur trois Proxmox 9.3.1 en ZFS, dans un labo
+(`tools/lab/proxmox/grappe.sh`). Petites machines, noyau de l'hébergeur, une dizaine de VM : les
+fonctions sont prouvées, pas les performances ni la tenue dans la durée.
+
+| Essai | Relevé au labo |
+|---|---|
+| Réseau d'un Espace sur trois nœuds, sortie Internet, isolation entre deux Espaces | oui |
+| Migration à chaud | oui, sans redémarrer, réseau conservé |
+| Nœud redémarré | les VM allumées se rallument, celles éteintes au portail le restent |
+| Nœud coupé net | les VM repartent ailleurs en deux minutes et demie, même adresse ; perdu : ce qui suit la dernière copie (36 s lors d'un essai, 5 min au plus prévues). Le portail prévient. Au retour du nœud, les copies vers lui reprennent seules |
+| Instantané, puis retour en arrière, puis reprise des copies | oui, le plus récent seulement |
+| Sauvegarde, puis démarrage de cette sauvegarde | oui |
+| Copies entre nœuds | la première de chaque VM : une à trois minutes par nœud ; les suivantes : deux secondes |
 
 ## Ce que fait le portail
 
@@ -88,21 +98,57 @@ une, et passe à une autre si elle tombe.
 - **Adresses publiques.** `vmbr1` porte la même plage sur les trois nœuds, reliée au même réseau : une
   VM garde son adresse quand elle change de nœud.
 
-## 4. Le stockage
+## 4. Le stockage : ZFS répliqué
 
-Le portail lit ce que Proxmox en dit et s'adapte, sans réglage :
+Chaque nœud a ses disques, en miroirs ZFS. Proxmox recopie chaque VM sur les deux autres nœuds toutes
+les 5 minutes ; quand un nœud tombe, elle repart de sa dernière copie.
 
-| Stockage de la connexion | Si un nœud tombe | Particularités |
-|---|---|---|
-| Partagé (Ceph RBD) | la VM redémarre ailleurs, sans perte | |
-| ZFS local, même nom de pool partout | elle redémarre ailleurs, avec ses données d'il y a 5 minutes au plus | le portail pose une réplication vers les deux autres nœuds ; chaque disque compte trois fois ; seul le dernier instantané se restaure ; un exercice de reprise demande un stockage de sauvegarde |
-| Autre disque local (LVM) | elle reste arrêtée | pas de haute disponibilité : Proxmox déplacerait une VM sans son disque |
+**Ce qui se perd** : les dernières minutes d'écritures, 5 au plus si les copies vont bien. Une base qui
+ne peut rien perdre se protège au-dessus : réplique PostgreSQL ou MySQL sur une autre VM.
 
-Une VM ZFS créée depuis moins de quelques minutes n'a pas encore sa première copie : elle ne
-repartirait pas.
+Sur **chaque** nœud, la même réserve au même nom (les disques par leur identifiant, pas `/dev/sdX`) :
 
-**Sauvegardes** : un stockage partagé, hors des trois nœuds (Proxmox Backup Server). Sur un stockage
-local, les copies partent avec leur nœud. Le test de connexion le signale.
+    zpool create -o ashift=12 -O compression=lz4 -O atime=off vmdata \
+      mirror /dev/disk/by-id/<A> /dev/disk/by-id/<B> \
+      mirror /dev/disk/by-id/<C> /dev/disk/by-id/<D>
+
+Puis une seule fois :
+
+    pvesm add zfspool vmdata --pool vmdata --content images,rootdir --sparse 1
+
+- **Disques** : SSD d'entreprise à protection contre la coupure. Pas de RAID matériel dessous. Des
+  miroirs, pas de RAIDZ : il est lent pour des VM et prend plus de place qu'annoncé.
+- **Mémoire** : ZFS en garde pour son cache. Borner, par exemple à 16 Gio :
+  `echo "options zfs zfs_arc_max=17179869184" >/etc/modprobe.d/zfs.conf && update-initramfs -u`,
+  puis redémarrer. Compter cette part en moins pour les VM.
+- **Place** : chaque disque compte trois fois, et les copies ont besoin d'air. Le portail affiche le
+  tiers du total ; s'arrêter à 80 % de chaque réserve.
+- **Réseau** : les copies passent par le réseau de la grappe. Leur donner un lien à elles :
+  `migration: secure,network=<plage>` dans `/etc/pve/datacenter.cfg` ; la réplication suit ce réglage.
+
+Le portail lit le type de stockage dans Proxmox, sans réglage. À la création d'une VM il pose les deux
+copies et la haute disponibilité ; à la suppression il les retire. **Ne pas les poser à la main.**
+
+**Surveiller les copies.** Une copie qui échoue ne se voit pas : la VM marche, mais repartirait de
+données anciennes. Toutes les 5 minutes, le portail relève les trois nœuds et envoie un courriel aux
+super administrateurs et opérateurs quand un nœud ne répond plus, quand une copie échoue deux fois de
+suite ou a plus de 15 minutes de retard, ou quand le socle ne se joint plus ; puis un autre au retour à
+la normale. Les alertes ouvertes sont dans `GET /admin/sante`. Sur un nœud : `pvesr status`.
+
+**Limites de ZFS**
+
+- Une VM créée depuis moins de quelques minutes n'a pas sa première copie : elle ne repartirait pas.
+- Une migration demandée pendant une copie échoue chez Proxmox ; le portail la redemande jusqu'à ce que
+  la copie finisse. Celle d'une VM toute neuve peut donc durer quelques minutes.
+- Seul l'instantané le plus récent se restaure ; le portail refuse les autres (`409`).
+- Un exercice de reprise demande un stockage de sauvegarde (`422` sans lui).
+
+**Sauvegardes** : un stockage partagé, hors des trois nœuds (Proxmox Backup Server). Les copies entre
+nœuds n'en tiennent pas lieu : une suppression s'y recopie. Le test de connexion signale un stockage
+de sauvegarde local.
+
+**Autres stockages.** Le pilote sait aussi un stockage partagé (Ceph : reprise sans perte) et un disque
+local LVM (aucune reprise : la VM attend son nœud). Ni l'un ni l'autre n'est le chemin retenu ici.
 
 ## 5. Les droits et les gabarits
 
@@ -119,7 +165,7 @@ Le gabarit Linux se crée une fois, puis se copie sur chaque autre nœud :
     tools/lab/proxmox/copier-gabarit.sh 9000 <nœud3>
 
 Les copies portent l'étiquette `copie-de-9000` ; le portail n'affiche que l'original. Sans copie, les
-créations marchent, plus lentes, mais **s'arrêtent si le nœud du gabarit tombe**, même avec Ceph.
+créations marchent, plus lentes (au labo : 2 min 40 au lieu de 30 s), mais **s'arrêtent si le nœud du gabarit tombe**.
 `CPU=x86-64-v3` : avec le type `host`, une VM ne migre à chaud qu'entre processeurs identiques.
 
 ## 6. La déclarer au portail
@@ -137,13 +183,16 @@ capacité devient celle des trois nœuds.
 
 ## 7. Quand un nœud tombe
 
-1. Pendant une à deux minutes, Proxmox attend d'être sûr. Le portail répond que ces machines sont
+1. Pendant deux à trois minutes, Proxmox attend d'être sûr. Le portail répond que ces machines sont
    injoignables ; il ne les croit jamais supprimées.
-2. Les VM protégées redémarrent sur les deux autres nœuds, avec les mêmes adresses. Kubernetes à
+2. Les VM redémarrent sur les deux autres nœuds, avec les mêmes adresses, depuis leur dernière copie. Kubernetes à
    trois serveurs continue ; son troisième serveur attend le retour du nœud, pour ne pas en mettre
    deux au même endroit.
 3. Les créations continuent sur les deux nœuds restants.
 4. Au retour du nœud, les VM ne reviennent pas seules. Répartir par la migration du portail.
+5. L'ancien nœud garde un petit disque `vm-<n>-cloudinit` de chaque VM partie. Le portail évite ce
+   numéro pour ses créations. Pour l'effacer, une fois sûr que la VM n'est plus sur ce nœud :
+   `pvesm free vmdata:vm-<n>-cloudinit` sur lui.
 
 Quand un nœud redémarre, une VM allumée ou créée par le portail se rallume ; éteinte au portail, elle
 reste éteinte. C'est vrai aussi d'un nœud seul. Deux limites :

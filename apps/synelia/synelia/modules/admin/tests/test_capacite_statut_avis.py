@@ -279,3 +279,38 @@ async def test_avis_refuse_ce_qui_ne_partirait_pas(client, boite, monkeypatch):
     monkeypatch.delenv(courriel.ENV_HOTE)
     r = await client.post(url, json=_avis())
     assert r.status_code == 424 and not boite, r.text
+
+
+async def test_alerte_de_socle_une_fois_puis_retour(client, monkeypatch):
+    from synelia.modules.admin import service
+    from synelia_fournisseurs.proxmox import SocleProxmox
+
+    await _proxmox(client)
+    envois: list[tuple[int, str, list[str]]] = []
+
+    async def courriels(destinataires, sujet, paragraphes, **_):
+        envois.append((len(destinataires), sujet, paragraphes))
+        return set()
+
+    monkeypatch.setattr(service, "envoyer_courriels", courriels)
+
+    async def passe(incidents) -> list[str]:
+        def lire(_self):
+            if isinstance(incidents, Exception):
+                raise incidents
+            return incidents
+
+        monkeypatch.setattr(SocleProxmox, "incidents", lire)
+        async with fabrique()() as s:
+            ctx = _ctx(s)
+            await service.relever_incidents(ctx, await cibles.depot_backend.obtenir(ctx, "b-pve"))
+        return sorted(a["message"] for a in (await client.get("/v1/admin/sante")).json()["alertes"])
+
+    assert await passe({}) == [] and envois == []
+    assert await passe({"copie:a:b": "copies"}) == ["copies"]
+    assert await passe({"copie:a:b": "copies"}) == ["copies"]
+    assert len(envois) == 1 and envois[0][0] >= 1 and envois[0][2] == ["copies"]
+    # Injoignable : l'alerte ouverte le reste.
+    assert len(await passe(erreurs.amont_indisponible("proxmox"))) == 2
+    assert await passe({}) == []
+    assert len(envois) == 3 and len(envois[2][2]) == 2 and "Retour" in envois[2][1]
