@@ -210,7 +210,7 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     """(pilote, hote_id, ip privée) de l'hôte Docker du projet, créé et configuré au besoin.
     L'hôte est inscrit avant sa configuration : un échec laisse de quoi le supprimer."""
     from synelia.cibles import purger_essai_precedent
-    from synelia.modules.projets.service import besoin_projet
+    from synelia.modules.projets.service import besoin_projet, taille_hote
 
     p = await pilote_zone(ctx, PiloteHote)
     if p is None:
@@ -233,7 +233,7 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
         sec = {
             "pve_hote_id": h["hote_id"],
             "pve_ip_privee": h["ip_privee"],
-            "hote_ram_go": str(gabarit.ram_go),
+            **taille_hote(gabarit.vcpu, gabarit.ram_go, gabarit.disque_go),
         }
         await _ecrire_hote(ctx, projet, sec)
         await ctx.session.commit()  # la configuration est longue : l'hôte doit lui survivre

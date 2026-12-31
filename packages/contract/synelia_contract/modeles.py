@@ -2867,7 +2867,7 @@ class Scope1(BaseModel):
 
 
 class Destination(BaseModel):
-    type: Literal["local", "autre_site", "immuable"]
+    type: Literal["local", "autre_site", "immuable", "objet"]
     bucketId: str | None = None
 
 

@@ -92,7 +92,7 @@ async def client_zone_vps() -> AsyncIterator[httpx.AsyncClient]:
         shutil.rmtree(d, ignore_errors=True)
 
 
-async def test_zone_vps_provisionnee_et_masquee(client_zone_vps):
+async def test_zone_vps_provisionnee_et_masquee(client_zone_vps, monkeypatch):
     client = client_zone_vps
 
     # 1) Amorçage : la ligne a été provisionnée pour de vrai (exécuteur `espace.create` réel,
@@ -102,6 +102,10 @@ async def test_zone_vps_provisionnee_et_masquee(client_zone_vps):
     assert r.status_code == 200
     assert all(e["code"] != "vps-zone" for e in r.json()["donnees"])
 
+    from synelia_kernel.config import reglages
+
+    # L'organisation n'existe pas : aucun accès temporaire ne s'y ouvre.
+    monkeypatch.setattr(reglages(), "acces_temporaire_requis", False)
     r = await client.get(f"{DES}/espaces", headers={"X-Organisation-Id": ORG_ID_TEST})
     assert r.status_code == 200, r.text
     assert all(e["code"] != "vps-zone" for e in r.json()["donnees"])

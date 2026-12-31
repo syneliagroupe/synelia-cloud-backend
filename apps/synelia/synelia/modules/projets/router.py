@@ -48,7 +48,10 @@ def _mot_de_passe() -> str:
     return jeton_opaque(16)
 
 
-def _cout(ressources: m.Ressources) -> int:
+def _cout(projet: m.Projet, ressources: m.Ressources) -> int:
+    """Sur une VM dédiée, c'est la machine qui se paie : ses services n'ajoutent rien."""
+    if projet.cible == "vm":
+        return 0
     return mensuel(ressources.cpu, ressources.ramMo / 1024, ressources.diskGo)
 
 
@@ -70,12 +73,17 @@ def _sans_secrets(p: m.Projet) -> m.Projet:
 async def obtenir_synthese_projets(ctx: Contexte = Depends(exige(None))) -> Any:
     projets = await s.depot_projet.tous(ctx)
     services = []
+    cout = 0
     for p in projets:
-        services += await s.depot_service.tous(ctx, parent_id=p.id)
+        du_projet = await s.depot_service.tous(ctx, parent_id=p.id)
+        services += du_projet
+        if p.cible != "vm":
+            cout += sum(x.coutMensuel or 0 for x in du_projet)
+        elif machine := await s.machine_projet(ctx, p):
+            cout += mensuel(*machine)
     domaines = await s.depot_domaine.tous(ctx)
     en_echec = len([x for x in services if x.statut == "failed"])
     a_verifier = len([d for d in domaines if d.certificat.etat != "actif"])
-    cout = sum(x.coutMensuel or 0 for x in services)
     return m.SyntheseProjets(
         projets=len(projets),
         services=len(services),
@@ -337,7 +345,7 @@ async def _inscrire_base(
         ressources=ressources,
         emplacement=emplacement,
         derniereMaj=maintenant(),
-        coutMensuel=_cout(ressources),
+        coutMensuel=_cout(projet, ressources),
         sieges=m.Sieges(attribues=0, souscrits=0),
         source=_source(projet, corps.source),
         portConteneur=corps.portConteneur or (port if moteur else PORT_DEFAUT),
@@ -454,7 +462,7 @@ async def creer_service_projet(
             ressources=ressources,
             emplacement=emplacement,
             derniereMaj=maintenant(),
-            coutMensuel=_cout(ressources),
+            coutMensuel=_cout(projet, ressources),
             modeleSlug=corps.modeleSlug,
             sieges=m.Sieges(attribues=0, souscrits=0),
             source=m.Source1(type="image", ref=image) if image else _source(projet, corps.source),
@@ -535,7 +543,7 @@ async def modifier_service_projet(
             diskGo=corps.ressources.diskGo or svc.ressources.diskGo,
         )
         changements["ressources"] = ressources
-        changements["coutMensuel"] = _cout(ressources)
+        changements["coutMensuel"] = _cout(projet, ressources)
     if corps.source is not None:
         source = _source(projet, corps.source)
         if source and source != svc.source:

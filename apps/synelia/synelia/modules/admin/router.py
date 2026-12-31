@@ -27,6 +27,7 @@ from synelia.modules.admin.service import (
     depot_lead,
     depot_statut_service,
 )
+from synelia.modules.audit.service import details_lus
 from synelia.modules.espaces.service import depot as depot_espace
 from synelia.modules.membres.router import membre_contrat
 from synelia.modules.support import service as support
@@ -47,7 +48,7 @@ def _resultat(r: str | None) -> str:
 async def _vers_evenement(
     ctx: Contexte, a: Audit, org_nom: str | None, noms: dict[str, str]
 ) -> dict[str, Any]:
-    det = a.details or {}
+    det = details_lus(a)
     acteur = a.acteur or "systeme"
     if acteur.startswith("cle:"):
         type_acteur = "api"

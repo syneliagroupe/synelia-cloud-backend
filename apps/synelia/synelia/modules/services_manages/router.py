@@ -321,7 +321,7 @@ async def modifier_configuration_service(
         action="service_manage.configuration",
         cible_type="service_manage",
         cible_id=serviceManageId,
-        details=list(corps.valeurs or {}),
+        details={"champs": list(corps.valeurs or {})},
     )
     return {"configuration": cfg, "effets": effets, "travailId": None}
 

@@ -15,6 +15,7 @@ from synelia_openstack.registrar import CommandeIncertaine, RegistrarSimule
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.facturation import achats
 from synelia.travaux import Executeur, PauseHumaine, executeur, reprendre_apres_pause
 from synelia.travaux.worker_ctx import contexte_travail
 
@@ -76,6 +77,19 @@ async def exiger_nom_libre_global(ctx: Contexte, nom: str) -> None:
 
 def prix_tld(extension: str) -> int:
     return PRIX_TLD.get(extension, 8000)
+
+
+def entree_payante(corps: Any, nom: str) -> dict[str, Any]:
+    """L'entrée d'un travail payant, avec le prix du jour de la commande. Une extension hors grille
+    n'en porte pas : son prix affiché n'est qu'un repli, il ne se facture pas."""
+    achats.exiger_duree(corps.dureeAnnees)
+    return {**corps.model_dump(mode="json"), "prixAnnuel": PRIX_TLD.get(tld_de(nom))}
+
+
+async def _facturer(ctx: Contexte, travail: Travail, d: m.Domaine, quoi: str) -> None:
+    prix = (travail.entree or {}).get("prixAnnuel") or 0
+    libelle = f"{quoi} {d.nom}"
+    await achats.noter(ctx, travail, "domaine", d.nom, libelle, prix, _duree_annees(travail))
 
 
 def expiration_dans(annees: int) -> date:
@@ -206,6 +220,8 @@ class ExecuteurEnregistrement(Executeur):
             return await self._passer_commande(ctx, travail, d)
         if index == 2:
             await self._attendre_registre(ctx, travail, d)
+            # Dès la confirmation : le nom est acquis même si la zone DNS échoue ensuite.
+            await _facturer(ctx, travail, d, "Domaine")
         if index == 3:  # `ETAPE_ZONE_DNS`, présente seulement si la commande la demande
             await self._creer_zone(ctx, d)
         return None
@@ -331,6 +347,7 @@ class ExecuteurDomaineRenouveler(Executeur):
         base = d.expiration if d.expiration and d.expiration >= aujourdhui else aujourdhui
         nouvelle = base + timedelta(days=365 * max(1, annees))
         await depot.remplacer(ctx, d.id, d.model_copy(update={"expiration": nouvelle}))
+        await _facturer(ctx, travail, d, "Renouvellement du domaine")
 
 
 ETAPES_RESILIATION = [
