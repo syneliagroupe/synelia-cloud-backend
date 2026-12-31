@@ -447,7 +447,20 @@ async def supprimer_groupe_amont(ctx: Contexte, groupe_id_local: str) -> None:
         await p.supprimer_groupe(gid)
 
 
+def _exiger_ports(regle: m.RegleSecurite) -> None:
+    if not regle.ports or regle.protocole not in ("tcp", "udp"):
+        return
+    bornes = regle.ports.split("-")
+    if all(b.strip().isdecimal() for b in bornes) and len(bornes) <= 2:
+        if 1 <= int(bornes[0]) <= int(bornes[-1]) <= 65535:
+            return
+    raise erreurs.validation(
+        "Port invalide.", {"ports": "Un port (443) ou une plage (8000-8100), de 1 à 65535."}
+    )
+
+
 async def ajouter_regle_amont(ctx: Contexte, groupe_id_local: str, regle: m.RegleSecurite) -> None:
+    _exiger_ports(regle)
     p, gid, _ = await _groupe_amont(ctx, groupe_id_local)
     if not gid:
         return
