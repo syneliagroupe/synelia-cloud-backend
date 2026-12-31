@@ -910,8 +910,10 @@ async def test_ip_privee_relevee_jamais_inventee(client, monkeypatch):
     d'ici là (elle en affichait une inventée), puis la lecture la relève."""
     from dataclasses import replace
 
+    from synelia.modules.vms import service as vms_service
     from synelia_fournisseurs.simule import VmSimulee
 
+    monkeypatch.setattr(vms_service, "_ATTENTE_IP_S", 0)
     creer, connue = VmSimulee.creer, {"ip": None}
     monkeypatch.setattr(VmSimulee, "est_reel", True)
     monkeypatch.setattr(
