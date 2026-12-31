@@ -3,6 +3,12 @@
 Un travail = une exécution de workflow ; une tâche = une étape du catalogue ; échec = la
 tâche fautive nommée ; `relance` reprend **à l'étape échouée** ; `annulation` interrompt.
 
+Un seul exécutant possède un travail `running` : lui seul écrit ses étapes et défait ce qu'il a
+créé. L'annulation d'un travail en vol est donc une **demande** (`erreur` posée sur une ligne
+encore `running`, colonne que l'exécutant n'écrit qu'à la fin) qu'il relève entre deux étapes.
+Une compensation qui échoue laisse le travail `failed` avec `compensation_due` dans son
+`contexte` : relance et annulation la rejouent avant toute autre chose.
+
 Deux moteurs derrière la même façade :
 - `MoteurLocal` (par défaut, Vercel/dev) : exécute les étapes dans le processus, en ligne
   avant de répondre `202` quand `travaux_en_ligne` est vrai (fonctions serverless), sinon
@@ -24,9 +30,13 @@ import asyncio
 import copy
 import os
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from synelia_contract import workflows
+from synelia_db import rls
 from synelia_db.modeles import Travail
 from synelia_db.session import fabrique
 from synelia_kernel import erreurs
@@ -62,6 +72,10 @@ def _enregistrer_metriques(travail: Travail) -> None:
 
 _EXECUTEURS: dict[str, type[Executeur]] = {}
 
+# Sans progrès depuis ce délai, on considère que plus personne n'exécute un travail `running`
+# (processus API tué, fonction serverless coupée) : l'annulation agit alors sans l'attendre.
+DELAI_SANS_PROGRES = timedelta(minutes=30)
+
 
 class PauseHumaine(Exception):
     """Une étape lève ceci pour mettre le travail en pause — pas un échec, une attente réelle
@@ -73,6 +87,17 @@ class PauseHumaine(Exception):
         super().__init__(message)
         self.message = message
         self.donnees = donnees or {}
+
+
+class EchecNonConsigne(Exception):
+    """Une étape a échoué et sa session de base avec elle : l'échec reste à écrire ailleurs.
+    Porte le `contexte` du travail en mémoire — les identifiants amont que l'annulation de la
+    transaction efface, et sans lesquels rien ne pourrait être défait."""
+
+    def __init__(self, message: str, contexte: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.message = message
+        self.contexte = contexte
 
 
 class Executeur:
@@ -126,7 +151,28 @@ def _taches(etapes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def annulation_demandee(t: Travail) -> bool:
+    """`motif` (même nul) n'existe que dans une demande d'annulation : l'`erreur` d'un essai
+    précédent, restée sur un travail remis en file, n'en est pas une."""
+    return t.statut == "running" and "motif" in (t.erreur or {})
+
+
+def point_de_reprise(travail: Travail) -> int:
+    """Première étape non réussie : 0 pour un travail neuf, l'étape remise `pending` par une
+    relance, celle restée `running` après une pause. Toutes réussies : il ne reste que
+    `terminer()` à rejouer, surtout pas les étapes."""
+    taches = travail.taches or []
+    return next((i for i, t in enumerate(taches) if t["statut"] != "ok"), len(taches))
+
+
 def vers_contrat(t: Travail) -> dict[str, Any]:
+    if annulation_demandee(t):
+        taches = [
+            {**x, "message": t.erreur["message"]} if x["statut"] == "running" else x
+            for x in t.taches or []
+        ]
+    else:
+        taches = t.taches or []
     return {
         "id": t.id,
         "orgId": t.org_id or "",
@@ -134,8 +180,8 @@ def vers_contrat(t: Travail) -> dict[str, Any]:
         "label": t.label,
         **({"cibleId": t.cible_id} if t.cible_id else {}),
         "statut": t.statut,
-        "taches": [{k: v for k, v in tache.items() if v is not None} for tache in (t.taches or [])],
-        "erreur": t.erreur,
+        "taches": [{k: v for k, v in tache.items() if v is not None} for tache in taches],
+        "erreur": None if annulation_demandee(t) else t.erreur,
         "startedAt": t.started_at,
         "dureeS": t.duree_s,
     }
@@ -188,7 +234,7 @@ async def demarrer_travail(
     await ctx.session.flush()
 
     if _en_ligne():
-        await _executer(ctx, travail, depuis=0)
+        await _executer_en_ligne(ctx, travail)
     elif reglages().temporal_adresse:
         from synelia.travaux import temporal  # import paresseux
 
@@ -222,29 +268,228 @@ async def demarrer_travail(
     return vers_contrat(travail)
 
 
+def _contexte_sur(ctx: Contexte, session: AsyncSession) -> Contexte:
+    return Contexte(
+        request=ctx.request,
+        session=session,
+        reglages=ctx.reglages,
+        correlation_id=ctx.correlation_id,
+        principal=ctx.principal,
+    )
+
+
 async def _executer_detache(travail_id: str, ctx_origine: Contexte) -> None:
-    async with fabrique()() as session:
-        travail = await session.get(Travail, travail_id)
-        if travail is None:
-            return
-        ctx = Contexte(
-            request=ctx_origine.request,
-            session=session,
-            reglages=ctx_origine.reglages,
-            correlation_id=ctx_origine.correlation_id,
-            principal=ctx_origine.principal,
+    await executer_hors_requete(travail_id, lambda session, _t: _contexte_sur(ctx_origine, session))
+
+
+async def executer_hors_requete(
+    travail_id: str, contexte_de: Callable[[AsyncSession, Travail], Contexte]
+) -> str:
+    """Exécute un travail dans sa propre session (tâche de fond, worker Local, Temporal) depuis
+    `point_de_reprise`, et rend son statut. Une erreur qui échappe au traitement des étapes
+    (base injoignable, bug) est consignée sur le travail au lieu de le laisser `running`."""
+    try:
+        async with fabrique()() as session:
+            travail = await session.get(Travail, travail_id)
+            if travail is None:
+                return "introuvable"
+            # La lecture ci-dessus a déjà ouvert la transaction, avant qu'on connaisse
+            # l'organisation : il faut poser la RLS sur elle ET pour les suivantes (`rls.poser`).
+            rls.org_id_transaction.set(travail.org_id or "")
+            await rls.poser(session, travail.org_id)
+            await _executer(contexte_de(session, travail), travail)
+            await session.commit()
+            return travail.statut
+    except Exception as exc:  # noqa: BLE001
+        log.error("travail.erreur_inattendue", travail=travail_id, exc_info=True)
+        return await _consigner_erreur_inattendue(travail_id, contexte_de, exc)
+
+
+async def _executer_en_ligne(ctx: Contexte, travail: Travail) -> None:
+    travail_id = travail.id  # illisible une fois la session annulée
+    try:
+        await _executer(ctx, travail)
+    except Exception as exc:  # noqa: BLE001
+        log.error("travail.erreur_inattendue", travail=travail_id, exc_info=True)
+        await ctx.session.rollback()
+        await _consigner_erreur_inattendue(
+            travail_id, lambda session, _t: _contexte_sur(ctx, session), exc, insister=False
         )
-        await _executer(ctx, travail, depuis=0)
-        await session.commit()
+        await ctx.session.refresh(travail)
 
 
-async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
+async def _consigner_erreur_inattendue(
+    travail_id: str,
+    contexte_de: Callable[[AsyncSession, Travail], Contexte],
+    exc: Exception,
+    *,
+    insister: bool = True,
+) -> str:
+    """Marque le travail `failed` puis défait ce qu'il a créé, dans une session neuve : celle de
+    l'exécution est inutilisable. La cause étant souvent la base elle-même, on insiste jusqu'à
+    pouvoir écrire."""
+    connu = exc.contexte if isinstance(exc, EchecNonConsigne) else {}
+    message = (
+        exc.message
+        if isinstance(exc, erreurs.AppError | EchecNonConsigne)
+        else f"Erreur inattendue ({type(exc).__name__})"
+    )
+    delai = 1
+    while True:
+        try:
+            async with fabrique()() as session:
+                travail = await session.get(Travail, travail_id, with_for_update=True)
+                if travail is None:
+                    return "introuvable"
+                if travail.statut not in {"queued", "running"}:
+                    return travail.statut
+                jeton = rls.org_id_transaction.set(travail.org_id or "")
+                try:
+                    await rls.poser(session, travail.org_id)
+                    travail.contexte = {**travail.contexte, **connu}
+                    index = point_de_reprise(travail)
+                    await _echouer(
+                        contexte_de(session, travail), travail, index, message, travail.started_at
+                    )
+                finally:
+                    rls.org_id_transaction.reset(jeton)
+                return travail.statut
+        except Exception:  # noqa: BLE001
+            log.error("travail.consignation_echouee", travail=travail_id, exc_info=True)
+            if not insister:
+                raise
+            await asyncio.sleep(delai)
+            delai = min(delai * 2, 60)
+
+
+async def _compenser(ctx: Contexte, travail: Travail, index: int) -> bool:
+    """Défait ce que le travail a créé. Faux si l'amont a refusé : la dette reste inscrite dans
+    `contexte`, pour que la prochaine relance ou annulation la solde."""
     ex = executeur_pour(travail.type)
+    if not ex.compensable:
+        return True
+    try:
+        await ex.compenser(ctx, travail, index)
+    except Exception as exc:  # noqa: BLE001
+        log.error("travail.compensation_echouee", travail=travail.id, erreur=str(exc))
+        travail.contexte = {**travail.contexte, "compensation_due": True}
+        return False
+    travail.contexte = {k: v for k, v in travail.contexte.items() if k != "compensation_due"}
+    return True
+
+
+async def _echouer(
+    ctx: Contexte, travail: Travail, index: int, message: str, debut: datetime
+) -> None:
+    """Échec de l'étape `index` (`len(taches)` : la finalisation), puis compensation."""
+    contexte = travail.contexte
+    try:
+        await _consigner_echec(ctx, travail, index, message, debut)
+    except Exception as exc:
+        raise EchecNonConsigne(message, contexte) from exc
+
+
+async def _consigner_echec(
+    ctx: Contexte, travail: Travail, index: int, message: str, debut: datetime
+) -> None:
+    taches = [dict(t) for t in travail.taches]
+    if index < len(taches):
+        taches[index]["statut"] = "failed"
+        taches[index]["message"] = message
+        cause = f"Étape {index + 1} « {taches[index]['nom']} » : {message}"
+    else:
+        cause = f"Finalisation « {travail.label} » : {message}"
+    compensable = executeur_pour(travail.type).compensable
+    travail.taches = taches
+    travail.statut = "failed"
+    travail.erreur = {
+        "message": cause,
+        "correlationId": ctx.correlation_id,
+        "suggestion": "Corrigez la cause puis relancez : la reprise repart de l'étape échouée.",
+    }
+    travail.termine_le = maintenant()
+    travail.duree_s = int((travail.termine_le - debut).total_seconds())
+    if compensable:
+        # Inscrite avant d'agir : si le processus meurt pendant la compensation, la dette est là.
+        travail.contexte = {**travail.contexte, "compensation_due": True}
+        await ctx.session.commit()
+        if await _compenser(ctx, travail, index):
+            travail.statut = "rolled_back"
+    await ctx.session.commit()
+    _enregistrer_metriques(travail)
+    await _pousser(ctx, travail, f"Échec : {travail.label}", utilisateur_ids=[travail.demande_par])
+
+
+async def _finir_annulation(ctx: Contexte, travail: Travail, motif: str | None) -> None:
+    taches = [dict(t) for t in travail.taches]
+    for t in taches:
+        if t["statut"] in {"pending", "running"}:
+            t["statut"] = "failed"
+            t["message"] = motif or "Annulé à la demande de l'utilisateur."
+    travail.taches = taches
+    index = next((i for i, t in enumerate(taches) if t["statut"] == "failed"), len(taches))
+    if await _compenser(ctx, travail, index):
+        travail.statut = "rolled_back"
+        travail.erreur = {
+            "message": motif or "Travail annulé.",
+            "correlationId": ctx.correlation_id,
+            "suggestion": "Relancez l'opération depuis l'écran d'origine si nécessaire.",
+        }
+    else:
+        travail.statut = "failed"
+        travail.erreur = {
+            "message": "Annulation incomplète : des ressources n'ont pas pu être libérées.",
+            "correlationId": ctx.correlation_id,
+            "suggestion": "Annulez de nouveau : le nettoyage sera retenté.",
+        }
+    travail.termine_le = maintenant()
+    await ctx.session.flush()
+    _enregistrer_metriques(travail)
+
+
+async def _doit_s_arreter(ctx: Contexte, travail: Travail) -> bool:
+    """Relit l'état réel de la ligne (l'annulation vient d'un autre processus), verrouillée
+    jusqu'au prochain commit pour qu'aucune demande ne se glisse entre la lecture et la suite.
+    Vrai si l'exécution doit cesser ; le travail est alors déjà défait."""
+    statut, erreur, essai = (
+        await ctx.session.execute(
+            select(Travail.statut, Travail.erreur, Travail.essai)
+            .where(Travail.id == travail.id)
+            .with_for_update()
+        )
+    ).one()
+    if essai != travail.essai:
+        # Annulé d'office puis relancé pendant une étape interminable : la ligne appartient à
+        # une autre exécution, n'y plus toucher.
+        log.error("travail.execution_perimee", travail=travail.id, essai=travail.essai)
+        await ctx.session.rollback()
+        await ctx.session.refresh(travail)
+        return True
+    if statut == "running" and "motif" not in (erreur or {}):
+        return False
+    await _finir_annulation(ctx, travail, (erreur or {}).get("motif"))
+    await ctx.session.commit()
+    return True
+
+
+async def _executer(ctx: Contexte, travail: Travail) -> None:
+    ex = executeur_pour(travail.type)
+    statut = (
+        await ctx.session.execute(
+            select(Travail.statut).where(Travail.id == travail.id).with_for_update()
+        )
+    ).scalar_one()
+    if statut not in {"queued", "running"}:
+        return  # annulé avant d'avoir commencé
+    depuis = point_de_reprise(travail)
     taches = [dict(t) for t in travail.taches]
     travail.statut = "running"
     travail.essai = (travail.essai or 0) + 1
     debut = maintenant()
+    await ctx.session.flush()
     for i in range(depuis, len(taches)):
+        if await _doit_s_arreter(ctx, travail):
+            return
         taches[i]["statut"] = "running"
         travail.taches = copy.deepcopy(taches)
         # `commit`, pas `flush` : ce travail tourne dans sa propre transaction/session
@@ -259,21 +504,16 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
         await ctx.session.commit()
         try:
             message = await ex.etape(ctx, travail, i, taches[i]["nom"])
-        except asyncio.CancelledError:
-            taches[i]["statut"] = "failed"
-            travail.taches = copy.deepcopy(taches)
-            travail.statut = "rolled_back"
-            await ctx.session.flush()
-            _enregistrer_metriques(travail)
-            raise
         except PauseHumaine as pause:
             # Ni un succès ni un échec : le travail reste `running`, la tâche courante affiche
             # le message d'attente, et `attente` (interne, absent du contrat `TravailProvisioning`)
             # porte de quoi reprendre exactement là où l'exécution s'est arrêtée.
+            if await _doit_s_arreter(ctx, travail):
+                return
             taches[i]["message"] = pause.message
             travail.taches = copy.deepcopy(taches)
             travail.contexte = {**travail.contexte, "attente": {"etapeIndex": i, **pause.donnees}}
-            await ctx.session.flush()
+            await ctx.session.commit()
             if pause.donnees.get("sansPush"):  # attente d'un tiers : personne n'a à agir
                 return
             if travail.type == "ia.flux.executer":
@@ -297,28 +537,7 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
                 etape=i + 1,
                 erreur=message,
             )
-            taches[i]["statut"] = "failed"
-            taches[i]["message"] = message
-            travail.taches = copy.deepcopy(taches)
-            travail.statut = "failed"
-            travail.erreur = {
-                "message": f"Étape {i + 1} « {taches[i]['nom']} » : {message}",
-                "correlationId": ctx.correlation_id,
-                "suggestion": "Corrigez la cause puis relancez : la reprise repart de l'étape échouée.",
-            }
-            if ex.compensable:
-                try:
-                    await ex.compenser(ctx, travail, i)
-                    travail.statut = "rolled_back"
-                except Exception as exc2:  # noqa: BLE001
-                    log.error("travail.compensation_echouee", travail=travail.id, erreur=str(exc2))
-            travail.termine_le = maintenant()
-            travail.duree_s = int((travail.termine_le - debut).total_seconds())
-            await ctx.session.flush()
-            _enregistrer_metriques(travail)
-            await _pousser(
-                ctx, travail, f"Échec : {travail.label}", utilisateur_ids=[travail.demande_par]
-            )
+            await _echouer(ctx, travail, i, message, debut)
             return
         taches[i]["statut"] = "ok"
         if message:
@@ -327,8 +546,19 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
         await (
             ctx.session.commit()
         )  # même motif que ci-dessus : rend l'étape « ok » visible tout de suite.
+    if await _doit_s_arreter(ctx, travail):
+        return
+    # Relâche le verrou : `terminer()` peut durer. Une annulation demandée pendant qu'il
+    # s'exécute arrive trop tard, le travail finira `done`.
+    await ctx.session.commit()
     try:
-        await ex.terminer(ctx, travail)
+        if ex.compensable:
+            # Ce que `terminer()` a commencé à écrire en base part avec son échec : la
+            # compensation ne défait que l'amont créé par les étapes.
+            async with ctx.session.begin_nested():
+                await ex.terminer(ctx, travail)
+        else:
+            await ex.terminer(ctx, travail)
     except Exception as exc:  # noqa: BLE001
         # Toutes les étapes affichées (progression UI à durée fixe) ont réussi, mais
         # `terminer()` est l'endroit où l'effet réel a lieu (ex. appliquer un déploiement K8s,
@@ -338,21 +568,13 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
         message = (
             exc.message if isinstance(exc, erreurs.AppError) else str(exc) or type(exc).__name__
         )
+        if ex.compensable:
+            await ctx.session.refresh(travail)  # expiré par l'annulation du point de sauvegarde
         log.error("travail.terminaison_echouee", travail=travail.id, erreur=message)
-        travail.statut = "failed"
-        travail.erreur = {
-            "message": f"Finalisation « {travail.label} » : {message}",
-            "correlationId": ctx.correlation_id,
-            "suggestion": "Corrigez la cause puis relancez.",
-        }
-        travail.termine_le = maintenant()
-        travail.duree_s = int((travail.termine_le - travail.started_at).total_seconds())
-        await ctx.session.flush()
-        _enregistrer_metriques(travail)
-        await _pousser(
-            ctx, travail, f"Échec : {travail.label}", utilisateur_ids=[travail.demande_par]
-        )
+        await _echouer(ctx, travail, len(taches), message, travail.started_at)
         return
+    await ctx.session.flush()
+    await ctx.session.refresh(travail, ["erreur"])  # une demande d'annulation arrivée trop tard
     travail.statut = "done"
     travail.erreur = None
     travail.termine_le = maintenant()
@@ -362,23 +584,30 @@ async def _executer(ctx: Contexte, travail: Travail, depuis: int) -> None:
 
 
 async def relancer(ctx: Contexte, travail: Travail) -> Travail:
+    # Verrou : deux relances simultanées ouvriraient deux exécutions du même travail.
+    await ctx.session.refresh(travail, with_for_update=True)
     if travail.statut not in {"failed", "rolled_back"}:
         raise erreurs.conflit(
             "Seul un travail en échec peut être relancé.", code="travail_non_relancable"
         )
     taches = [dict(t) for t in travail.taches]
-    # `rolled_back` (par opposition à `failed`) signifie que `compenser()` a réellement
-    # défait les étapes précédentes (ex. supprimé la VM créée à l'étape 1) — reprendre
-    # seulement à l'étape qui a échoué rejouerait les étapes suivantes contre une ressource
+    # Si `compenser()` a réellement défait les étapes précédentes (ex. supprimé la VM créée à
+    # l'étape 1), reprendre à l'étape échouée rejouerait les suivantes contre une ressource
     # déjà détruite, menant à un job `done` mensonger (constaté en direct : un hébergement
-    # `en_ligne` pour un serveur Nova qui n'existait plus). Repartir de zéro dans ce cas ;
-    # sinon (compensation absente ou elle-même en échec), rien n'a été défait : reprendre à
-    # l'étape échouée reste correct et évite de rejouer des étapes déjà réussies pour de bon.
-    depuis = (
-        0
-        if travail.statut == "rolled_back"
-        else next((i for i, t in enumerate(taches) if t["statut"] == "failed"), 0)
-    )
+    # `en_ligne` pour un serveur Nova qui n'existait plus) : on repart de zéro. Sinon rien n'a
+    # été défait : reprendre à l'étape échouée évite de créer une seconde fois.
+    depuis = point_de_reprise(travail)
+    if executeur_pour(travail.type).compensable:
+        if travail.contexte.get("compensation_due"):
+            if not await _compenser(ctx, travail, depuis):
+                raise erreurs.amont_indisponible(
+                    "nettoyage",
+                    "Les ressources de l'essai précédent n'ont pas pu être libérées : "
+                    "relancer maintenant les créerait en double. Réessayez plus tard.",
+                )
+            depuis = 0
+        elif travail.statut == "rolled_back":
+            depuis = 0
     for t in taches[depuis:]:
         t["statut"] = "pending"
         t.pop("message", None)
@@ -386,75 +615,69 @@ async def relancer(ctx: Contexte, travail: Travail) -> Travail:
     travail.erreur = None
     travail.statut = "queued"
     await ctx.session.flush()
+    await _lancer_reprise(ctx, travail)
+    return travail
+
+
+async def _lancer_reprise(ctx: Contexte, travail: Travail) -> None:
+    if _en_ligne():
+        await _executer_en_ligne(ctx, travail)
+        return
+    await ctx.session.commit()  # l'exécutant lit la ligne depuis une autre connexion
     if reglages().temporal_adresse:
         from synelia.travaux import temporal
 
         await temporal.relancer(travail)
-        return travail
-    if _en_ligne():
-        await _executer(ctx, travail, depuis=depuis)
-    elif _mode_worker():
-        travail.statut = "queued"
-        await ctx.session.commit()
-    else:
-        await ctx.session.commit()
+    elif not _mode_worker():
         asyncio.get_running_loop().create_task(_executer_detache(travail.id, ctx))
-    return travail
 
 
 async def reprendre_apres_pause(ctx: Contexte, travail: Travail, depuis: int) -> Travail:
     """Ré-entre dans l'étape `depuis` après une `PauseHumaine` — contrairement à `relancer`, le
-    travail n'est pas en échec : il est resté `running`. L'appelant (le domaine, pas le moteur)
-    a déjà écrit la décision quelque part que l'étape saura relire pour ne pas se repauser."""
-    if reglages().temporal_adresse:
-        from synelia.travaux import temporal
-
-        await temporal.relancer(travail)
-        return travail
-    if _en_ligne():
-        await _executer(ctx, travail, depuis=depuis)
-    elif _mode_worker():
-        # La présence de `attente` dans `contexte` signifie « en pause » pour le worker (1.4) ;
-        # elle doit disparaître dès que l'humain a tranché. Réassignation d'un nouveau dict :
-        # `contexte` est une colonne JSON, une mutation en place n'est pas détectée par
-        # SQLAlchemy. La tâche courante reste `running` — le worker recalcule le point de
-        # reprise (`executer_un`, règle 1.4).
-        travail.contexte = {k: v for k, v in travail.contexte.items() if k != "attente"}
-        travail.statut = "queued"
-        await ctx.session.commit()
-    else:
-        await ctx.session.commit()
-        asyncio.get_running_loop().create_task(_executer_detache(travail.id, ctx))
+    travail n'est pas en échec : il est resté `running`, et sa tâche courante aussi, ce qui en
+    fait le `point_de_reprise`. L'appelant (le domaine, pas le moteur) a déjà écrit la décision
+    quelque part que l'étape saura relire pour ne pas se repauser."""
+    # La présence de `attente` signifie « en pause » : elle disparaît dès que l'humain a tranché.
+    # Réassignation d'un nouveau dict : une colonne JSON mutée en place n'est pas détectée.
+    travail.contexte = {k: v for k, v in travail.contexte.items() if k != "attente"}
+    if _mode_worker() and not _en_ligne():
+        travail.statut = "queued"  # seuls les travaux `queued` sont réclamés par le worker
+    await _lancer_reprise(ctx, travail)
     return travail
 
 
 async def annuler(ctx: Contexte, travail: Travail, *, motif: str | None = None) -> Travail:
     """`motif` : raison métier précise à afficher (ex. suppression de la ressource référencée
     pendant que ce travail était en cours/en pause) — par défaut le message générique
-    d'annulation utilisateur, inchangé pour l'appel existant (`POST /travaux/{id}/annulation`)."""
+    d'annulation utilisateur, inchangé pour l'appel existant (`POST /travaux/{id}/annulation`).
+
+    Un travail en cours d'exécution reste `running` au retour : son exécutant s'arrêtera à la fin
+    de l'étape en cours et défera ce qu'il a créé. Le défaire d'ici, pendant qu'il crée encore,
+    laisserait des ressources derrière lui. Tout autre état n'a pas d'exécutant : on défait ici."""
+    await ctx.session.refresh(travail, with_for_update=True)
     if travail.statut in {"done", "rolled_back"}:
         raise erreurs.conflit("Ce travail est déjà terminé.", code="travail_termine")
-    message_tache = motif or "Annulé à la demande de l'utilisateur."
-    taches = [dict(t) for t in travail.taches]
-    for t in taches:
-        if t["statut"] in {"pending", "running"}:
-            t["statut"] = "failed"
-            t["message"] = message_tache
-    travail.taches = copy.deepcopy(taches)
-    ex = executeur_pour(travail.type)
-    if ex.compensable:
-        idx = next((i for i, t in enumerate(taches) if t["statut"] == "failed"), len(taches) - 1)
-        try:
-            await ex.compenser(ctx, travail, idx)
-        except Exception as exc:  # noqa: BLE001
-            log.error("travail.compensation_echouee", travail=travail.id, erreur=str(exc))
-    travail.statut = "rolled_back"
-    travail.erreur = {
-        "message": motif or "Travail annulé.",
-        "correlationId": ctx.correlation_id,
-        "suggestion": "Relancez l'opération depuis l'écran d'origine si nécessaire.",
+    en_vol = (
+        travail.statut == "running"
+        and not travail.contexte.get("attente")
+        and maintenant() - travail.modifie_le < DELAI_SANS_PROGRES
+    )
+    if en_vol and annulation_demandee(travail):
+        return travail
+    demande = {
+        "message": "Annulation demandée : arrêt à la fin de l'étape en cours.",
+        "motif": motif,
     }
-    travail.termine_le = maintenant()
-    await ctx.session.flush()
-    _enregistrer_metriques(travail)
+    if en_vol:
+        travail.erreur = demande
+        await ctx.session.flush()
+        return travail
+    if executeur_pour(travail.type).compensable:
+        # La compensation peut durer : prendre possession du travail et relâcher le verrou, sur
+        # lequel le worker qui réclame les travaux `queued` resterait bloqué.
+        travail.contexte = {k: v for k, v in travail.contexte.items() if k != "attente"}
+        travail.statut = "running"
+        travail.erreur = demande
+        await ctx.session.commit()
+    await _finir_annulation(ctx, travail, motif)
     return travail

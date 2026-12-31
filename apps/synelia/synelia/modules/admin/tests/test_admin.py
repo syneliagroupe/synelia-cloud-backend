@@ -191,8 +191,15 @@ async def test_marketplace_campagnes_cycle(client):
     assert r.status_code == 202, r.text
     assert r.json()["type"] == "admin.suspension" and r.json()["statut"] == "done"
 
+    # Rien ne met à jour les instances : le lancement est refusé, la campagne ne bouge pas.
     r = await client.post(f"/v1/admin/marketplace/campagnes/{cid}/lancement")
-    assert r.status_code == 202, r.text
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", r.text
+    c = next(
+        c
+        for c in (await client.get("/v1/admin/marketplace/campagnes")).json()["donnees"]
+        if c["id"] == cid
+    )
+    assert c["statut"] == "suspendue" and c["faites"] == 0
 
 
 async def test_marketplace_instances(client):
@@ -223,7 +230,7 @@ async def test_migration_campagnes_cycle(client):
     assert r.status_code == 202, r.text
 
     r = await client.post(f"/v1/admin/migration/campagnes/{cid}/lancement")
-    assert r.status_code == 202, r.text
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", r.text
 
     r = await client.post(
         f"/v1/admin/migration/campagnes/{cid}/rollback", params={"confirmation": "Mig ABJ→GBM"}
@@ -403,7 +410,7 @@ async def test_notifier_organisation(client):
         json={
             "sujet": "Maintenance planifiée",
             "message": "Maintenance dimanche.",
-            "canaux": ["email"],
+            "canaux": ["portail"],
             "roles": ["org_admin"],
         },
     )

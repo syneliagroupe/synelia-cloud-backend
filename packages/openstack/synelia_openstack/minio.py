@@ -7,7 +7,14 @@ scopés aux buckets demandés — pas par une instance MinIO dédiée par organi
 Paire `MinioSimule` / `MinioReel`. Le réel n'est appelé que si `SYNELIA_MINIO_URL` est défini.
 Le SDK officiel `minio` gère les buckets/objets (S3 API) ; il ne couvre pas l'administration
 IAM (utilisateurs, policies), qui n'existe que dans l'API d'admin MinIO — on y accède via le
-client `mc` (présent dans l'image `minio/minio` et installé dans l'image de l'API)."""
+client `mc` (présent dans l'image `minio/minio` et installé dans l'image de l'API).
+
+Réglages d'un bucket, vérifiés contre RustFS 1.1.0 et MinIO 2025-05 :
+- versioning : les deux ;
+- verrouillage (WORM, mode conformité) : à la création sur les deux ; après coup sur RustFS
+  seulement, et il ne couvre que les objets écrits ensuite ;
+- réplication : RustFS, vers une seconde instance (`SYNELIA_MINIO_REPLICATION_*`) ;
+- journaux d'accès : aucun des deux. RustFS accepte `PutBucketLogging` mais n'écrit rien."""
 
 from __future__ import annotations
 
@@ -16,6 +23,7 @@ import os
 import secrets
 import subprocess
 import tempfile
+from datetime import UTC, datetime
 from typing import Any
 
 from synelia_kernel import erreurs
@@ -24,8 +32,14 @@ from synelia_kernel.ids import jeton_opaque, nouvel_id
 ENV_URL = "SYNELIA_MINIO_URL"
 ENV_ROOT_USER = "SYNELIA_MINIO_ROOT_USER"
 ENV_ROOT_PASSWORD = "SYNELIA_MINIO_ROOT_PASSWORD"
+# Second site : une autre instance S3, joignable depuis la première.
+ENV_REPLICATION_URL = "SYNELIA_MINIO_REPLICATION_URL"
+ENV_REPLICATION_USER = "SYNELIA_MINIO_REPLICATION_USER"
+ENV_REPLICATION_PASSWORD = "SYNELIA_MINIO_REPLICATION_PASSWORD"
+ENV_REPLICATION_SITE = "SYNELIA_MINIO_REPLICATION_SITE"
 
 _ALIAS = "synelia"
+_ALIAS_REPLIQUE = "synelia-replique"
 
 _ACTIONS_PAR_DROITS = {
     "lecture": ["s3:GetObject", "s3:ListBucket"],
@@ -34,17 +48,86 @@ _ACTIONS_PAR_DROITS = {
 }
 
 
+def _client_s3(url: str, utilisateur: str, mot_de_passe: str):
+    from minio import Minio  # import paresseux : dépendance non nécessaire en simulé
+
+    return Minio(
+        url.split("://", 1)[-1],
+        access_key=utilisateur,
+        secret_key=mot_de_passe,
+        secure=url.startswith("https://"),
+    )
+
+
+def _verrouiller(client, nom: str, retention_jours: int) -> None:
+    """Rétention par défaut en mode conformité : même le compte racine ne peut ni supprimer un
+    objet retenu ni raccourcir sa rétention. Relue après écriture : c'est une promesse de
+    sécurité, un amont qui l'accepterait sans l'appliquer doit se voir."""
+    from minio.error import S3Error
+    from minio.objectlockconfig import COMPLIANCE, DAYS, ObjectLockConfig
+
+    try:
+        client.set_object_lock_config(nom, ObjectLockConfig(COMPLIANCE, retention_jours, DAYS))
+        lu = client.get_object_lock_config(nom)
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, S3Error) and exc.code == "InvalidBucketState":
+            raise erreurs.non_porte(
+                "Le stockage objet de cette plateforme ne sait verrouiller un bucket qu'à sa "
+                "création : créez un nouveau bucket verrouillé et copiez-y vos objets."
+            ) from exc
+        raise erreurs.amont_indisponible("minio", str(exc)) from exc
+    if (lu.mode, lu.duration) != (COMPLIANCE, retention_jours):
+        raise erreurs.amont_indisponible("minio", "Le verrouillage n'a pas été appliqué.")
+
+
+def _premiere_retention(client, nom: str, versions: list) -> datetime | None:
+    """Échéance du premier objet encore sous rétention, `None` si tout est supprimable."""
+    from minio.error import S3Error
+
+    try:
+        client.get_object_lock_config(nom)
+    except S3Error as exc:
+        if exc.code == "ObjectLockConfigurationNotFoundError":
+            return None
+        raise
+    for o in versions:
+        if o.is_delete_marker:
+            continue
+        r = client.get_object_retention(nom, o.object_name, version_id=o.version_id)
+        if r and r.retain_until_date > datetime.now(UTC):
+            return r.retain_until_date
+    return None
+
+
 class MinioSimule:
     # Stockage en mémoire du processus, partagé entre toutes les instances (chaque appelant
     # recrée un `MinioSimule()` via `choisir_minio()`) : suffisant pour qu'un job simulé écrive
     # un objet et qu'une route de téléchargement le relise ensuite dans le même processus.
     _OBJETS: dict[tuple[str, str], bytes] = {}
 
-    def creer_bucket(self, nom: str, region: str | None = None) -> dict[str, Any]:
+    def creer_bucket(
+        self, nom: str, region: str | None = None, verrouillable: bool = False
+    ) -> dict[str, Any]:
         return {"id": nom, "taille_go": 0.0, "objets": 0}
 
     def supprimer_bucket(self, nom: str) -> None:
         return None
+
+    def definir_versioning(self, nom: str, actif: bool) -> None:
+        return None
+
+    def verrouiller_bucket(self, nom: str, retention_jours: int) -> None:
+        return None
+
+    def repliquer_bucket(self, nom: str, site: str, retention_jours: int | None = None) -> None:
+        return None
+
+    def arreter_replication(self, nom: str) -> None:
+        return None
+
+    def tailles(self) -> dict[str, dict[str, Any]]:
+        """Volume et nombre d'objets par bucket réel, en un seul appel."""
+        return {}
 
     def definir_policy_bucket(self, nom: str, policy: str, policy_json: str | None = None) -> None:
         return None
@@ -80,35 +163,130 @@ class MinioReel(MinioSimule):
 
     # ── S3 (buckets, objets) via le SDK `minio` ───────────────────────────
     def _client(self):
-        from minio import Minio  # import paresseux : dépendance non nécessaire en simulé
+        return _client_s3(self.url, self.root_user, self.root_password)
 
-        endpoint = self.url.split("://", 1)[-1]
-        return Minio(
-            endpoint,
-            access_key=self.root_user,
-            secret_key=self.root_password,
-            secure=self.url.startswith("https://"),
-        )
-
-    def creer_bucket(self, nom: str, region: str | None = None) -> dict[str, Any]:
+    def creer_bucket(
+        self, nom: str, region: str | None = None, verrouillable: bool = False
+    ) -> dict[str, Any]:
         c = self._client()
         try:
             if not c.bucket_exists(nom):
-                c.make_bucket(nom)
+                c.make_bucket(nom, object_lock=verrouillable)
         except Exception as exc:  # noqa: BLE001
             raise erreurs.amont_indisponible("minio", str(exc)) from exc
         return {"id": nom, "taille_go": 0.0, "objets": 0}
 
     def supprimer_bucket(self, nom: str) -> None:
+        """Vide le bucket version par version : sur un bucket versionné, supprimer une clé ne
+        pose qu'un marqueur et le bucket resterait non vide. La rétention est vérifiée sur
+        toutes les versions AVANT la première suppression, pour ne pas détruire à moitié."""
         c = self._client()
         try:
             if not c.bucket_exists(nom):
                 return
-            for o in c.list_objects(nom, recursive=True):
-                c.remove_object(nom, o.object_name)
+            versions = list(c.list_objects(nom, recursive=True, include_version=True))
+            protege = _premiere_retention(c, nom, versions)
+        except Exception as exc:  # noqa: BLE001
+            raise erreurs.amont_indisponible("minio", str(exc)) from exc
+        if protege:
+            raise erreurs.conflit(
+                "Ce bucket est verrouillé : au moins un objet reste sous rétention jusqu'au "
+                f"{protege:%d/%m/%Y}. Personne ne peut le supprimer avant cette date.",
+                "bucket_verrouille",
+            )
+        try:
+            for o in versions:
+                c.remove_object(nom, o.object_name, version_id=o.version_id)
             c.remove_bucket(nom)
         except Exception as exc:  # noqa: BLE001
             raise erreurs.amont_indisponible("minio", str(exc)) from exc
+
+    def definir_versioning(self, nom: str, actif: bool) -> None:
+        from minio.versioningconfig import ENABLED, SUSPENDED, VersioningConfig
+
+        try:
+            self._client().set_bucket_versioning(
+                nom, VersioningConfig(ENABLED if actif else SUSPENDED)
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise erreurs.amont_indisponible("minio", str(exc)) from exc
+
+    def verrouiller_bucket(self, nom: str, retention_jours: int) -> None:
+        _verrouiller(self._client(), nom, retention_jours)
+
+    def repliquer_bucket(self, nom: str, site: str, retention_jours: int | None = None) -> None:
+        """Copie asynchrone de chaque nouvel objet vers le bucket de même nom du second site.
+        La copie est elle aussi verrouillée quand la source l'est."""
+        url = os.environ.get(ENV_REPLICATION_URL, "").rstrip("/")
+        if not url or site != os.environ.get(ENV_REPLICATION_SITE, "GBM"):
+            raise erreurs.non_porte(
+                "La réplication est indisponible : la plateforme n'a pas de stockage objet "
+                f"sur le site {site}."
+            )
+        if not self._est_cli_rustfs():
+            raise erreurs.non_porte(
+                "La réplication est indisponible sur le stockage objet de cette plateforme."
+            )
+        utilisateur = os.environ.get(ENV_REPLICATION_USER, "")
+        mot_de_passe = os.environ.get(ENV_REPLICATION_PASSWORD, "")
+        distant = _client_s3(url, utilisateur, mot_de_passe)
+        try:
+            if not distant.bucket_exists(nom):
+                # Verrouillable d'emblée : la source peut être verrouillée plus tard.
+                distant.make_bucket(nom, object_lock=True)
+        except Exception as exc:  # noqa: BLE001
+            raise erreurs.amont_indisponible("minio", str(exc)) from exc
+        if retention_jours:
+            _verrouiller(distant, nom, retention_jours)
+        try:
+            if self._client().get_bucket_replication(nom):
+                return  # règle déjà en place : le CLI refuserait un doublon
+        except Exception as exc:  # noqa: BLE001
+            raise erreurs.amont_indisponible("minio", str(exc)) from exc
+        self._mc("alias", "set", _ALIAS_REPLIQUE, url, utilisateur, mot_de_passe)
+        # fmt: off
+        self._mc(
+            "bucket", "replication", "add",
+            "--remote-bucket", f"{_ALIAS_REPLIQUE}/{nom}",
+            "--replicate", "delete-marker",
+            "--id", "synelia",
+            f"{_ALIAS}/{nom}",
+        )
+        # fmt: on
+
+    def arreter_replication(self, nom: str) -> None:
+        try:
+            self._client().delete_bucket_replication(nom)
+        except Exception as exc:  # noqa: BLE001
+            raise erreurs.amont_indisponible("minio", str(exc)) from exc
+
+    def tailles(self) -> dict[str, dict[str, Any]]:
+        """Relevé du scanner de l'amont (`datausageinfo`) : un appel pour tous les buckets, à
+        quelques minutes près, là où `usage` parcourt chaque objet."""
+        import urllib3
+        from minio.credentials import StaticProvider
+        from minio.minioadmin import MinioAdmin
+
+        try:
+            admin = MinioAdmin(
+                endpoint=self.url.split("://", 1)[-1],
+                credentials=StaticProvider(self.root_user, self.root_password),
+                secure=self.url.startswith("https://"),
+                # Une liste ne doit pas attendre les cinq minutes par défaut du SDK.
+                http_client=urllib3.PoolManager(timeout=5, retries=False),
+            )
+            corps = json.loads(admin.get_data_usage_info())
+        except Exception as exc:  # noqa: BLE001
+            raise erreurs.amont_indisponible("minio", str(exc)) from exc
+        # RustFS écrit en snake_case, MinIO en camelCase.
+        releve = corps.get("buckets_usage") or corps.get("bucketsUsageInfo") or {}
+        return {
+            nom: {
+                "taille_go": round((u.get("size") or 0) / 2**30, 3),
+                "objets": u.get("objects_count", u.get("objectsCount")) or 0,
+            }
+            for nom, u in releve.items()
+        }
 
     def definir_policy_bucket(self, nom: str, policy: str, policy_json: str | None = None) -> None:
         """Accès anonyme réel sur le bucket (`mc anonymous set`) : sans cet appel, le champ
@@ -137,13 +315,14 @@ class MinioReel(MinioSimule):
         try:
             if not c.bucket_exists(nom):
                 return {"taille_go": 0.0, "objets": 0, "requetes": 0, "egress_go": 0.0}
-            objets = list(c.list_objects(nom, recursive=True))
+            # Les versions antérieures occupent de la place : elles comptent dans la taille.
+            objets = list(c.list_objects(nom, recursive=True, include_version=True))
         except Exception as exc:  # noqa: BLE001
             raise erreurs.amont_indisponible("minio", str(exc)) from exc
         total = sum((o.size or 0) for o in objets)
         return {
             "taille_go": round(total / 2**30, 3),
-            "objets": len(objets),
+            "objets": sum(o.is_latest == "true" and not o.is_delete_marker for o in objets),
             "requetes": 0,
             "egress_go": 0.0,
         }

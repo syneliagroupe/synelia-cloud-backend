@@ -1,0 +1,35 @@
+# Labo Proxmox VE jetable
+
+Un vrai Proxmox VE 9 dans une VM iximiuz Labs, pour essayer les pilotes de
+`packages/fournisseurs/synelia_fournisseurs/proxmox.py` et le portail contre la vraie API.
+
+| Fichier | Rôle |
+|---|---|
+| `installer.sh` | Proxmox VE sur une Debian 13 vierge (~2 min) |
+| `configurer.sh` | stockage LVM-thin, ponts, zone SDN `synelia`, rôle, jeton, gabarit (~2 min) ; écrit `/root/synelia-lab.env` |
+| `role.sh` | le rôle `SyneliaPortail` : aussi celui à poser sur un socle client |
+| `gabarit.sh` | gabarit Debian 13 cloud-init avec `qemu-guest-agent` |
+| `essai.sh` | `test_lab_proxmox.py` contre ce Proxmox (~10 min) ; accepte les arguments de pytest |
+| `portail.sh` | l'application, socle Proxmox réel et OpenStack simulé ; `portail.sh api` la laisse sur :4000 |
+
+## Démarrer
+
+Avec le connecteur labctl : `start_play` sur le playground privé noté dans la mémoire du projet
+(ou `flexbox`, une machine nommée `pve`, `nestedVirt: true`, noyau `6.18`, disques
+`debian-stable` 30 Gio et un second vierge de 60 Gio, 4 vCPU, 10 Gio), puis en root :
+
+    git clone -b <branche> https://github.com/syneliagroupe/synelia-cloud-backend.git
+    cd synelia-cloud-backend/tools/lab/proxmox && ./installer.sh && ./configurer.sh
+    ./essai.sh && ./portail.sh
+
+Tout ce qui dépasse 45 s se lance détaché : `setsid nohup … > journal 2>&1 < /dev/null &`.
+
+## Limites
+
+- **2 heures par labo**, non prolongeables : iximiuz borne la virtualisation imbriquée. Rien ne
+  survit, on en relance un. N'y mettre aucun secret.
+- 4 vCPU et 10 Gio : deux ou trois petites VM à la fois, un nœud k3s et un worker au plus.
+- Un seul nœud : ni migration, ni haute disponibilité, ni Ceph, ni zones VXLAN/EVPN.
+- `vmbr1` imite le lien public avec 203.0.113.0/24, joignable depuis l'hôte seulement : pas
+  d'entrée depuis Internet, donc pas de certificat ACME ni de client VPN extérieur.
+- Noyau de l'hébergeur, pas celui de Proxmox ; pas de PBS (les archives vont sur `local`).

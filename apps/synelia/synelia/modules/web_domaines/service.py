@@ -164,7 +164,6 @@ async def reprendre_suivis(ctx: Contexte) -> None:
         attente = (travail.contexte or {}).get("attente") if travail else None
         if not attente or depuis_iso(attente["verifieLe"]) + DELAI_SUIVI > maintenant():
             continue
-        travail.contexte = {k: v for k, v in travail.contexte.items() if k != "attente"}
         await reprendre_apres_pause(ctx, travail, attente["etapeIndex"])
 
 
