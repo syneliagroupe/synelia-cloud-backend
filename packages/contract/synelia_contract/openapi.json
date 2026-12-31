@@ -12745,6 +12745,75 @@
         }
       }
     },
+    "/espaces/plage-libre": {
+      "get": {
+        "tags": [
+          "Espaces Cloud"
+        ],
+        "operationId": "proposerPlageLibre",
+        "summary": "Proposer une plage d’adresses pour un nouvel Espace",
+        "description": "Libre sur le socle visé et sans recouvrement avec les réseaux de l’organisation. Elle n’est pas réservée : la création la vérifie de nouveau.",
+        "x-rbac": "espace.create",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "site",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ABJ",
+                "GBM"
+              ]
+            }
+          },
+          {
+            "name": "backendId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlageLibre"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/facturation/consommation": {
       "get": {
         "tags": [
@@ -52974,6 +53043,18 @@
           "cidr",
           "total",
           "attribuees"
+        ]
+      },
+      "PlageLibre": {
+        "type": "object",
+        "properties": {
+          "cidr": {
+            "type": "string",
+            "description": "Un `/22` de `10.0.0.0/8`."
+          }
+        },
+        "required": [
+          "cidr"
         ]
       },
       "PlanPra": {
