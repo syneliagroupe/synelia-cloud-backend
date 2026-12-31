@@ -1,5 +1,7 @@
 """Tests de `/moi/*` : profil, MFA, organisation active."""
 
+import pyotp
+
 
 async def test_moi_expose_les_permissions_equipe(client):
     r = await client.get("/v1/moi")
@@ -69,3 +71,44 @@ async def test_appareils_push(client):
     assert r.json()["id"] == a["id"] and r.json()["nom"] == "Pixel 9"  # idempotent
     assert (await client.delete(f"/v1/moi/appareils/{a['id']}")).status_code == 204
     assert (await client.delete(f"/v1/moi/appareils/{a['id']}")).status_code == 404
+
+
+async def test_mfa_actif_seulement_apres_un_code_valide(client):
+    identifiants = {"email": "admin@synelia.cloud", "motDePasse": "Synelia!2026"}
+
+    async def actif():
+        return (await client.get("/v1/moi")).json()["utilisateur"]["mfaEnabled"]
+
+    async def confirmer(code):
+        r = await client.post("/v1/moi/mfa/confirmation", json={"code": code})
+        return r.status_code
+
+    async def enroler():
+        r = await client.post("/v1/moi/mfa", json={"methode": "totp", "avecConfirmation": True})
+        assert r.status_code == 201 and r.json()["aConfirmer"] is True, r.text
+        return r.json()
+
+    assert await confirmer("000000") == 409  # rien en attente
+    premier = await enroler()
+    bon = pyotp.TOTP(premier["secret"]).now()
+    try:
+        # Écran quitté ou code faux : la connexion reste au mot de passe seul.
+        assert await confirmer(str((int(bon) + 1) % 1_000_000).zfill(6)) == 422
+        assert await actif() is False
+        r = await client.post("/v1/auth/connexion", json=identifiants)
+        assert r.json()["mfaRequis"] is False
+
+        assert await confirmer(bon) == 204
+        assert await actif() is True
+        assert await confirmer(bon) == 409  # déjà consommé
+
+        # Un nouvel enrôlement abandonné laisse l'ancien secret et ses codes de secours en place.
+        second = await enroler()
+        defi = (await client.post("/v1/auth/connexion", json=identifiants)).json()["defiMfa"]
+        for code, attendu in ((second["codesSecours"][0], 422), (premier["codesSecours"][0], 200)):
+            r = await client.post("/v1/auth/mfa", json={"defiMfa": defi, "code": code})
+            assert r.status_code == attendu, r.text
+    finally:
+        await client.delete("/v1/moi/mfa")
+    # La désactivation efface aussi l'enrôlement en attente.
+    assert await confirmer(pyotp.TOTP(second["secret"]).now()) == 409

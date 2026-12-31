@@ -19474,6 +19474,7 @@
         ],
         "operationId": "activerMonMfa",
         "summary": "Enrôler un second facteur",
+        "description": "Avec `avecConfirmation`, rien ne change à la connexion tant que `/moi/mfa/confirmation` n'a pas reçu un code valide : la réponse porte alors `aConfirmer`. Sans lui, le second facteur est actif aussitôt — comportement gardé pour les clients d'avant la confirmation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Organisation"
@@ -19499,6 +19500,10 @@
                   },
                   "telephone": {
                     "type": "string"
+                  },
+                  "avecConfirmation": {
+                    "type": "boolean",
+                    "description": "Attendre un premier code avant d’activer."
                   }
                 },
                 "required": [
@@ -19528,6 +19533,10 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "aConfirmer": {
+                      "type": "boolean",
+                      "description": "Vrai quand le second facteur attend son premier code pour être actif."
                     }
                   }
                 }
@@ -19584,6 +19593,69 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/moi/mfa/confirmation": {
+      "post": {
+        "tags": [
+          "Compte & organisation active"
+        ],
+        "operationId": "confirmerMonMfa",
+        "summary": "Activer le second facteur en attente avec un premier code",
+        "description": "Le secret et les codes de secours en attente remplacent les précédents à ce moment-là. `409` quand aucun enrôlement n’attend, `422` quand le code ne correspond pas : l'enrôlement reste alors en attente.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "Code à six chiffres de l’application d’authentification."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Supprimé. Aucun corps."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"

@@ -5308,6 +5308,9 @@ class MoiClesSshPostRequest(BaseModel):
 class MoiMfaPostRequest(BaseModel):
     methode: Literal["totp", "webauthn", "sms"]
     telephone: str | None = None
+    avecConfirmation: Annotated[
+        bool | None, Field(description="Attendre un premier code avant d’activer.")
+    ] = None
 
 
 class MoiMfaPostResponse(BaseModel):
@@ -5318,6 +5321,16 @@ class MoiMfaPostResponse(BaseModel):
     secret: str | None = None
     urlOtpauth: str | None = None
     codesSecours: list[str] | None = None
+    aConfirmer: Annotated[
+        bool | None,
+        Field(description="Vrai quand le second facteur attend son premier code pour être actif."),
+    ] = None
+
+
+class MoiMfaConfirmationPostRequest(BaseModel):
+    code: Annotated[
+        str, Field(description="Code à six chiffres de l’application d’authentification.")
+    ]
 
 
 class MoiMotDePassePutRequest(BaseModel):
