@@ -106,6 +106,30 @@ async def test_socle_declare_affecte_et_plages(client_org):
     )
     assert r.status_code == 200, r.text
 
+    # Pont public sans plage déclarée : la passerelle VPN n'aurait pas d'adresse, refus d'entrée.
+    async def pont_public(nom: str) -> None:
+        async with fabrique()() as sess:
+            await depot_backend.definir_secrets(_ctx(sess), b["id"], {"pont_public": nom})
+            await sess.commit()
+
+    await pont_public("vmbr1")
+    r = await c.post(
+        "/v1/espaces",
+        qui="org",
+        json={
+            "code": "sans-plage",
+            "offerId": "x",
+            "site": "ABJ",
+            "cidr": "10.41.0.0/24",
+            "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},
+            "backendId": b["id"],
+        },
+    )
+    assert r.status_code == 409 and "plage d'IP publiques" in r.text, r.text
+    espaces = (await c.get("/v1/espaces", qui="org")).json()["donnees"]
+    assert all(x["code"] != "sans-plage" for x in espaces)
+    await pont_public("")
+
     r = await c.post(f"/v1/admin/backends/{b['id']}/plages-ip", json={"cidr": "196.201.10.0/28"})
     assert r.status_code == 201 and r.json()["total"] == 13, r.text
     plage = r.json()["id"]
@@ -115,6 +139,24 @@ async def test_socle_declare_affecte_et_plages(client_org):
     socles = {s["id"]: s for s in (await c.get("/v1/catalogue/socles", qui="org")).json()}
     s = socles[b["id"]]
     assert s["ipPubliquesLibres"] == 13 and "vm.instantane" not in s["capacites"]
+
+    # Le site d'un Espace est celui de son socle : un écart est refusé et n'enregistre rien.
+    for choix in ({"backendId": b["id"]}, {}):
+        r = await c.post(
+            "/v1/espaces",
+            qui="org",
+            json={
+                "code": "mauvais-site",
+                "offerId": "x",
+                "site": "GBM",
+                "cidr": "10.41.0.0/24",
+                "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},
+                **choix,
+            },
+        )
+        assert r.status_code == 422 and "site" in r.json()["champs"], r.text
+    espaces = (await c.get("/v1/espaces", qui="org")).json()["donnees"]
+    assert all(x["code"] != "mauvais-site" for x in espaces)
 
     # Un Espace créé sur ce socle porte son type et son isolation.
     r = await c.post(
@@ -135,9 +177,7 @@ async def test_socle_declare_affecte_et_plages(client_org):
     assert e["backendType"] == "proxmox" and e["isolation"] == "applicative"
 
     # IP publique sur Proxmox : tirée des plages du socle, la passerelle (.1) jamais donnée.
-    async with fabrique()() as sess:
-        await depot_backend.definir_secrets(_ctx(sess), b["id"], {"pont_public": "vmbr1"})
-        await sess.commit()
+    await pont_public("vmbr1")
     demandes = [  # simultanées : jamais deux fois la même
         c.post("/v1/ips", qui="org", json={"espaceId": e["id"], "site": "ABJ"}) for _ in range(2)
     ]

@@ -436,7 +436,11 @@ class VmProxmox(_Pve):
 
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
         if ":" not in instantane_id:
-            self._tache("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback", start=1)
+            self._tache("POST", self._qemu(vm_id) + f"/snapshot/{instantane_id}/rollback")
+            # Sans mémoire figée, la VM revient éteinte. `rollback?start=1` ne sert pas : il
+            # lance l'allumage à part, sans qu'on puisse l'attendre.
+            if self.statut(vm_id) == v.StatutVm.arretee:
+                self._tache("POST", self._qemu(vm_id) + "/status/start")
             return
         noeud, _, vmid = vm_id.partition("/")
         if self.statut(vm_id) != v.StatutVm.arretee:

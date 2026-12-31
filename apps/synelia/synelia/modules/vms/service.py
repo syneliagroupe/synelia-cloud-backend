@@ -129,19 +129,15 @@ async def _attribuer_ip_publique(ctx: Contexte, vm: m.Vm, travail: Travail) -> s
 
     ip_id = travail.contexte.get("ip_publique_id")
     if not ip_id:
-        amont_ip = await reseau.reserver_ip_amont(ctx, vm.espaceId)
-        ip = await reseau.depot_ip.creer(
-            ctx,
-            m.IpPublique(id=nouvel_id(), espaceId=vm.espaceId, adresse=amont_ip["adresse"]),
-            secrets={"ip_flottante_id": amont_ip["id"], "reservee_avec_vm": vm.id},
-        )
+        # Inscrite et validée au retour : l'attachement peut durer (redémarrage sur Proxmox)
+        # sans qu'une autre réservation tire la même adresse.
+        ip, _ = await reseau.reserver_ip(ctx, vm.espaceId)
         ip_id = ip.id
+        await reseau.depot_ip.definir_secrets(ctx, ip_id, {"reservee_avec_vm": vm.id})
         travail.contexte = {**travail.contexte, "ip_publique_id": ip_id}
         await journaliser(
             ctx, action="ip.reservation", cible_type="ip_publique", cible_id=ip_id, cible=ip.adresse
         )
-        # Visible tout de suite : l'attachement peut durer (redémarrage sur Proxmox) et une
-        # autre réservation ne doit pas tirer la même adresse entre-temps.
         await ctx.session.commit()
     await reseau.associer_ip_amont(ctx, ip_id, vm.id, "vm")
     ip = await reseau.depot_ip.modifier(ctx, ip_id, {"attachedTo": vm.id, "attachedLabel": vm.nom})
@@ -158,8 +154,7 @@ async def _rendre_ips_publiques(ctx: Contexte, vm_id: str, ip_id: str | None = N
     ):
         secrets = await reseau.depot_ip.secrets(ctx, ip.id)
         if secrets.get("reservee_avec_vm") == vm_id:
-            await reseau.liberer_ip_amont(ctx, ip.id)
-            await reseau.depot_ip.supprimer(ctx, ip.id)
+            await reseau.rendre_ip(ctx, ip.id)
             await journaliser(
                 ctx,
                 action="ip.liberation",
