@@ -387,6 +387,7 @@ class VmProxmox(_Pve):
             vmid=vmid,
             storage=st,
             mode="snapshot",
+            compress="zstd",  # sans effet vers PBS ; ailleurs, l'archive brute pèse le disque écrit
             **{"notes-template": nom[:100]},
         )
         archives = self._archives(vmid)
