@@ -135,7 +135,11 @@ def hebergement() -> None:
         api("POST", "/web/domaines", json=corps)
     corps = {"palier": "starter", "site": "GBM", "domaine": DOMAINE}
     api("POST", "/web/hebergements", json=corps)
-    h = next(h for h in liste("/web/hebergements") if h.get("domaine") == DOMAINE)
+    h = next(
+        h
+        for h in liste("/web/hebergements")
+        if h.get("domaine") == DOMAINE and h["statut"] == "en_ligne"
+    )
     garder(heb=h["id"], provisoire=h["domaineProvisoire"], vip=h["acces"]["hoteTransfert"])
     visite(h["domaineProvisoire"], "PHP 8.2")
     visite(DOMAINE, "")
@@ -204,7 +208,7 @@ def imports() -> None:
         if s["hebergementId"] != etat["heb"] or moteur == "redis":
             continue
         chemin = f"/web/bases/{s['id']}/bases/essai"
-        sql = f"docker compose exec -T bases-{moteur} {CLIENTS.get(moteur)} "
+        sql = f"docker compose exec -T bases-{moteur.replace('postgresql', 'postgres')} {CLIENTS.get(moteur)} "
         if moteur in CLIENTS:
             invite(sql + "'CREATE TABLE IF NOT EXISTS t (n INT); INSERT INTO t VALUES (42)'")
         t = api("POST", chemin + "/export", json={"format": "sql"})
