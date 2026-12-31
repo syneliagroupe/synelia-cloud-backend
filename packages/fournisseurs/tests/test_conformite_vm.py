@@ -21,6 +21,7 @@ from synelia_fournisseurs.registre import Cible, pilote
 from synelia_fournisseurs.reseau import PiloteReseau, RegleFlux
 from synelia_fournisseurs.simule import EspaceSimule, ReseauSimule, VmSimulee
 from synelia_kernel import erreurs
+from synelia_kernel.marque import marquer
 
 GABARIT = v.Gabarit("g1.medium", "G1 Medium", 2, 4, 40)
 GRAND = v.Gabarit("g1.large", "G1 Large", 4, 8, 80)
@@ -42,6 +43,7 @@ class FauxPve:
         self.executions: list[tuple[int, str]] = []  # (vmid, script) passés à l'agent QEMU
         self.fichiers: dict[str, bytes] = {}  # écrits par `agent/file-write`
         self.tronquee = 0
+        self.clones_en_cours = 0  # nombre de relevés pendant lesquels un clone tourne encore
         self.refus = ""  # un script qui contient ce texte échoue dans l'invité
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -122,6 +124,10 @@ class FauxPve:
             return tache()
         if p == ["cluster", "nextid"]:
             return ok(str(next(self.ids)))
+        if p[0] == "nodes" and p[2:] == ["tasks"]:
+            assert req.url.params["source"] == "active"
+            self.clones_en_cours -= 1
+            return ok([{"upid": "UPID:clone"}] if self.clones_en_cours >= 0 else [])
         if p[0] == "nodes" and p[2] == "tasks":
             return ok({"status": "stopped", "exitstatus": "OK"})
         if p[2:] == ["qemu"]:
@@ -147,6 +153,9 @@ class FauxPve:
                 "name": corps["name"],
                 "status": "stopped",
                 "snaps": set(),
+                "config": {"description": f"{corps['description']}\n"}
+                if "description" in corps
+                else {},
             }
             return tache()
         if reste[:2] == ["firewall", "rules"] and req.method in ("GET", "DELETE"):
@@ -276,6 +285,42 @@ def test_cycle_de_vie(pil: v.PiloteVm) -> None:
     pil.supprimer(vm.id)
     assert pil.statut(vm.id) == v.StatutVm.absente
     pil.supprimer(vm.id)  # idempotent
+
+
+def test_supprimer_marquees(pil: v.PiloteVm) -> None:
+    def creer(nom: str) -> str:
+        return pil.creer(v.SpecVm(nom, pil.images()[0].id, GABARIT)).id
+
+    libre = creer("libre")
+    with marquer("t1/1"):
+        un = creer("un")
+    with marquer("t1/2"):
+        deux = creer("deux")
+    with marquer("t10/1"):
+        autre = creer("autre")
+    pil.supprimer_marquees("t1/1")
+    assert pil.statut(un) == v.StatutVm.absente and pil.statut(deux) == v.StatutVm.en_marche
+    pil.supprimer_marquees("t1")
+    assert pil.statut(deux) == v.StatutVm.absente
+    assert pil.statut(libre) == pil.statut(autre) == v.StatutVm.en_marche
+
+
+def test_proxmox_attend_les_clones_en_cours_avant_de_chercher(monkeypatch) -> None:
+    """Un clone survit au processus qui l'a lancé, et sa VM n'est reconnaissable qu'à la fin."""
+    pve, faux = _proxmox()
+    faux.clones_en_cours = 2
+
+    def fin_du_clone(_s: float) -> None:
+        faux.vms[777] = {
+            "name": "tardive",
+            "status": "stopped",
+            "snaps": set(),
+            "config": {"description": "synelia:travail:t1/1\n"},
+        }
+
+    monkeypatch.setattr("synelia_fournisseurs.proxmox.time.sleep", fin_du_clone)
+    pve.supprimer_marquees("t1/1")
+    assert 777 not in faux.vms
 
 
 def test_proxmox_pose_taille_et_cle() -> None:

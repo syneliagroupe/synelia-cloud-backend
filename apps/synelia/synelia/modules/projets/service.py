@@ -21,6 +21,7 @@ from synelia_openstack.k8s_workload import obtenir as k8s
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 from synelia_openstack.ssh import SshReel, SshSimule
 
+from synelia.cibles import purger_essai_precedent
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.modules.projets import entree_dev01, hote_pve
@@ -347,6 +348,7 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
             return secrets
     elif secrets.get("vm_serveur_id"):
         return secrets
+    await purger_essai_precedent(ctx, ctx.reglages.vps_zone_espace_id)
     cle = await web_heb.assurer_cle_ssh_zone(ctx)
     # `creer_serveur` (comme les autres appels `amont_*()` de cette fonction) est un appel
     # openstacksdk/SSH synchrone/bloquant : exécuté tel quel dans la coroutine, il bloquerait
@@ -374,6 +376,7 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # orpheline Nova invisible du projet (constaté en direct : Octavia immutable a fait
     # échouer `creer_pool` après une VM déjà créée, secrets jamais posés, VM jamais nettoyée).
     await depot_projet.definir_secrets(ctx, projet.id, {"vm_serveur_id": srv["id"]})
+    await ctx.session.commit()  # au-delà d'un échec : un arrêt du processus aussi
     ip_privee = (
         srv.get("ip_privee") or f"10.{hash(projet.id) % 250}.0.{hash('vm-projet') % 250 + 2}"
     )

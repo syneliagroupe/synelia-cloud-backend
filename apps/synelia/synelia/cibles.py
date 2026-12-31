@@ -16,13 +16,14 @@ from __future__ import annotations
 from sqlalchemy import select, update
 from synelia_contract import modeles as m
 from synelia_db import rls
-from synelia_db.modeles import Ressource
+from synelia_db.modeles import Ressource, Travail
 from synelia_fournisseurs import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.proxmox import ConfigProxmox
 from synelia_fournisseurs.registre import capacites_du_type
 from synelia_fournisseurs.vm import Gabarit, PiloteVm
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
+from synelia_kernel.marque import marque_courante
 from synelia_openstack.compute import GABARITS
 
 from synelia.depot import Depot
@@ -258,6 +259,27 @@ async def pilote_espace_si[P](ctx: Contexte, espace_id: str | None, port: type[P
 
     cible = await cible_espace(ctx, espace_id)
     return pilote(cible, port) if (cible.type, port) in PILOTES else None
+
+
+async def supprimer_serveurs_marques(ctx: Contexte, espace_id: str | None, marque: str) -> None:
+    await (await pilote_espace(ctx, espace_id, PiloteVm)).supprimer_marquees(marque)
+
+
+async def purger_essai_precedent(ctx: Contexte, espace_id: str | None) -> None:
+    """À appeler avant de créer un serveur dont aucun identifiant n'est enregistré : supprime
+    celui qu'un essai interrompu du même travail aurait laissé."""
+    if marque := marque_courante.get():
+        await supprimer_serveurs_marques(ctx, espace_id, marque.partition("/")[0])
+
+
+async def purger_travail(ctx: Contexte, travail: Travail, marque: str) -> None:
+    """Supprime les serveurs marqués sur le socle où ce travail crée les siens : celui de son
+    Espace, ou de la zone d'hébergement pour ce qui ne vit dans aucun Espace client."""
+    ligne = await ctx.session.get(Ressource, travail.cible_id) if travail.cible_id else None
+    espace_id = (travail.entree or {}).get("espaceId")
+    if ligne is not None and not espace_id:
+        espace_id = ligne.id if ligne.type == "espace" else (ligne.donnees or {}).get("espaceId")
+    await supprimer_serveurs_marques(ctx, espace_id or ctx.reglages.vps_zone_espace_id, marque)
 
 
 async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:

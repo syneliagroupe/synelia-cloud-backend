@@ -467,3 +467,94 @@ async def test_lot_de_vms_defait_les_machines_deja_creees(client, monkeypatch):
     await _tour_de_worker()
     assert (await _lire(client, id_))["statut"] == "rolled_back"
     assert vivants == []
+
+
+# ─── Worker tué au milieu d'une étape ───────────────────────────────────────────
+
+
+@pytest.fixture
+async def vm_interrompue(client, monkeypatch):
+    """Une VM dont le serveur existe chez l'hyperviseur, mais dont l'identifiant n'a jamais été
+    enregistré : le worker est mort entre la création et la fin de l'étape."""
+    from synelia_fournisseurs.registre import _vm_simulee
+
+    from synelia.modules.vms import service
+
+    monkeypatch.setenv("SYNELIA_TRAVAUX_EN_LIGNE", "0")
+    monkeypatch.setenv("SYNELIA_TRAVAUX_WORKER", "1")
+    socle = _vm_simulee()
+    avant = set(socle._vms)
+    espace = (await client.get("/v1/espaces")).json()["donnees"][0]["id"]
+    corps = {"espaceId": espace, "nom": "coupee", "imageId": "debian-12", "gabarit": "g1.medium"}
+    r = await client.post("/v1/vms", json=corps)
+    assert r.status_code == 202, r.text
+
+    vrai = service.depot.definir_secrets
+
+    async def mourir(*_a, **_kw):
+        raise asyncio.CancelledError  # échappe à `except Exception`, comme un SIGKILL
+
+    monkeypatch.setattr(service.depot, "definir_secrets", mourir)
+    with pytest.raises(asyncio.CancelledError):
+        await _tour_de_worker()
+    monkeypatch.setattr(service.depot, "definir_secrets", vrai)
+
+    def vivants() -> set[str]:
+        return set(socle._vms) - avant
+
+    assert len(vivants()) == 1
+    return r.json()["id"], vivants, socle
+
+
+async def test_worker_mort_en_pleine_etape_le_boot_supprime_le_serveur(client, vm_interrompue):
+    id_, vivants, _ = vm_interrompue
+    async with fabrique()() as session:
+        assert await local.reprendre_orphelins(session) == 1
+    assert await local.purger_interrompus() == 0
+    assert vivants() == set()
+
+    await _poster(client, id_, "relance")
+    await _tour_de_worker()
+    assert (await _lire(client, id_))["statut"] == "done"
+    assert len(vivants()) == 1
+    # Un travail abouti n'a plus rien à purger : son serveur reste.
+    assert await local.purger_interrompus() == 0
+    assert len(vivants()) == 1
+
+
+async def test_socle_injoignable_la_purge_reste_due_et_bloque_la_relance(
+    client, vm_interrompue, monkeypatch
+):
+    id_, vivants, socle = vm_interrompue
+    async with fabrique()() as session:
+        await local.reprendre_orphelins(session)
+
+    def panne(_marque):
+        raise RuntimeError("socle injoignable")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(socle, "supprimer_marquees", panne)
+        assert await local.purger_interrompus() == 1
+        await _poster(client, id_, "relance", attendu=424)
+    assert len(vivants()) == 1
+    # Le socle revenu, la relance nettoie elle-même avant de recréer.
+    await _poster(client, id_, "relance")
+    assert vivants() == set()
+
+
+async def test_annuler_un_travail_dont_le_worker_est_mort_supprime_le_serveur(
+    client, vm_interrompue
+):
+    id_, vivants, _ = vm_interrompue
+    async with fabrique()() as session:
+        await local.reprendre_orphelins(session)
+    assert (await _poster(client, id_, "annulation"))["statut"] == "rolled_back"
+    assert vivants() == set()
+
+
+async def test_travail_repris_sans_relance_ne_cree_pas_de_doublon(client, vm_interrompue):
+    """Temporal rejoue lui-même l'activité d'un worker mort : le travail est encore `running`."""
+    id_, vivants, _ = vm_interrompue
+    await local.executer_un(id_)
+    assert (await _lire(client, id_))["statut"] == "done"
+    assert len(vivants()) == 1

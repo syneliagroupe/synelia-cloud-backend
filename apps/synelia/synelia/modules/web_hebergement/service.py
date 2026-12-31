@@ -2421,6 +2421,7 @@ async def _detruire_sur_proxmox(ctx: Contexte, hebergement_id: str) -> bool:
 @executeur("hebergement.creer")
 class ExecuteurHebergementCreer(Executeur):
     compensable = True
+    cree_serveurs = True
 
     async def _mdp_bases(self, ctx: Contexte, hid: str) -> dict[str, str]:
         """Mots de passe racine des moteurs partagés (get-or-create : une reprise de travail ne

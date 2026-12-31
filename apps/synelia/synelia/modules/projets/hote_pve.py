@@ -30,6 +30,7 @@ from synelia_fournisseurs import Gabarit, PiloteHote, PiloteLb, PiloteVm, SpecLb
 from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
 from synelia_kernel.ids import nouvel_id, slug_court
+from synelia_kernel.marque import marquer
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -156,7 +157,7 @@ def _spec_entree(ctx: Contexte, zone: dict[str, str], ports_sftp: int) -> SpecLb
 async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     """Le répartiteur Traefik de la zone, créé au premier besoin, sur une adresse publique
     des plages du socle (inscrite comme IP publique plateforme pour ne pas être reprise)."""
-    from synelia.cibles import adresse_libre
+    from synelia.cibles import adresse_libre, supprimer_serveurs_marques
 
     zone = await _zone(ctx)
     if zone.get("paas_lb_vm_id"):
@@ -164,6 +165,8 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     p = await pilote_zone(ctx, PiloteLb)
     if p is None:
         raise erreurs.non_porte("Ce socle ne porte pas de répartiteur pour la zone PaaS.", "lb")
+    if ancienne := zone.get("paas_ip_id"):  # une création précédente a échoué ou été coupée
+        await supprimer_serveurs_marques(ctx, _zone_id(ctx), ancienne)
     adresse = await adresse_libre(ctx, _zone_id(ctx) or "")
     if adresse is None:
         raise erreurs.conflit(
@@ -171,7 +174,7 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
             "plages_epuisees",
         )
     depot_ip = Depot("ip_publique", m.IpPublique, plateforme=True)
-    if ancienne := zone.get("paas_ip_id"):  # une création précédente a échoué
+    if ancienne:
         if await depot_ip.trouver(ctx, ancienne) is not None:
             await depot_ip.supprimer(ctx, ancienne)
     ip = m.IpPublique(
@@ -185,7 +188,10 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     zone = {**zone, "paas_jeton": jeton}
     await _ecrire_zone(ctx, {"paas_jeton": jeton, "paas_ip_id": ip.id})
     await ctx.session.commit()  # rend le verrou de `adresse_libre` avant la création, longue
-    res = await p.creer(_spec_entree(ctx, {**zone, "paas_vip": adresse}, _LOT_SFTP))
+    # Marquée par son IP, pas par le travail : l'entrée sert tous les clients, l'échec de celui
+    # qui l'a fait naître ne doit pas la supprimer.
+    with marquer(ip.id):
+        res = await p.creer(_spec_entree(ctx, {**zone, "paas_vip": adresse}, _LOT_SFTP))
     maj = {
         "paas_sftp_ouverts": str(_LOT_SFTP),
         "paas_lb_vm_id": res["lb_vm_id"],
@@ -193,17 +199,21 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
         "paas_vip": res["vip"],
     }
     await _ecrire_zone(ctx, maj)
+    await ctx.session.commit()  # connue tout de suite, pas à la fin de l'étape de l'appelant
     return {**zone, **maj}
 
 
 async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     """(pilote, hote_id, ip privée) de l'hôte Docker du projet, créé et configuré au besoin.
     L'hôte est inscrit avant sa configuration : un échec laisse de quoi le supprimer."""
+    from synelia.cibles import purger_essai_precedent
+
     p = await pilote_zone(ctx, PiloteHote)
     if p is None:
         raise erreurs.non_porte("Ce socle ne porte pas d'hôte Docker piloté par le portail.")
     sec = await _lire_hote(ctx, projet)
     if not sec.get("pve_hote_id"):
+        await purger_essai_precedent(ctx, _zone_id(ctx))
         partage = projet.cible == "vm_partagee"
         h = await p.creer(
             "paas-partage" if partage else f"vm-projet-{slug_court(projet.id)}",
@@ -213,6 +223,7 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
         )
         sec = {"pve_hote_id": h["hote_id"], "pve_ip_privee": h["ip_privee"]}
         await _ecrire_hote(ctx, projet, sec)
+        await ctx.session.commit()  # la configuration est longue : l'hôte doit lui survivre
     if not sec.get("pve_pret"):
         await p.executer(sec["pve_hote_id"], script_hote(compose_traefik))
         entree = await assurer_entree(ctx)
