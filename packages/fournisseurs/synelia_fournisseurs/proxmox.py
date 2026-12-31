@@ -44,6 +44,9 @@ from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
+# Sauvegarder ou restaurer lit tout le disque (40 Go : 3 min au labo). Abandonner une restauration
+# en cours laisserait la VM éteinte.
+_ATTENTE_ARCHIVE_S = 4 * 3600
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
@@ -116,10 +119,10 @@ class _Pve:
                 raise erreurs.introuvable("Machine virtuelle", chemin)
             raise erreurs.amont_indisponible("proxmox", f"Proxmox {r.status_code} : {message}")
 
-    def _attendre(self, upid: str | None) -> None:
+    def _attendre(self, upid: str | None, delai_s: float = _ATTENTE_TACHE_S) -> None:
         if not upid:
             return
-        fin = time.monotonic() + _ATTENTE_TACHE_S
+        fin = time.monotonic() + delai_s
         while time.monotonic() < fin:
             t = self._api("GET", f"/nodes/{self.cfg.noeud}/tasks/{quote(upid, safe='')}/status")
             if t.get("status") == "stopped":
@@ -133,13 +136,15 @@ class _Pve:
             time.sleep(1)
         raise erreurs.amont_indisponible("proxmox", "Tâche Proxmox non terminée à temps.")
 
-    def _tache(self, methode: str, chemin: str, **params: Any) -> None:
+    def _tache(
+        self, methode: str, chemin: str, delai_s: float = _ATTENTE_TACHE_S, **params: Any
+    ) -> None:
         """Lance une tâche et attend sa fin. Un verrou de VM pris ailleurs se retente : la
         tâche qui n'a pas eu le verrou n'a rien fait."""
         fin = time.monotonic() + _ATTENTE_VERROU_S
         while True:
             try:
-                return self._attendre(self._api(methode, chemin, **params))
+                return self._attendre(self._api(methode, chemin, **params), delai_s)
             except erreurs.AppError as exc:
                 if _VERROU not in str(exc) or time.monotonic() > fin:
                     raise
@@ -384,6 +389,7 @@ class VmProxmox(_Pve):
         self._tache(
             "POST",
             f"/nodes/{self.cfg.noeud}/vzdump",
+            _ATTENTE_ARCHIVE_S,
             vmid=vmid,
             storage=st,
             mode="snapshot",
@@ -414,6 +420,7 @@ class VmProxmox(_Pve):
         self._tache(
             "POST",
             f"/nodes/{noeud}/qemu",
+            _ATTENTE_ARCHIVE_S,
             vmid=vmid,
             archive=instantane_id,
             force=1,
