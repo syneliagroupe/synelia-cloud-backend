@@ -401,7 +401,7 @@ async def lister_espaces_plateforme(ctx: Contexte = Depends(exige_admin("capacit
 
 
 # ── IA ───────────────────────────────────────────────────────────────────────
-@router.get("/ia")
+@router.get("/ia", response_model=m.AdminIaGetResponse)
 async def synthese_ia_plateforme(ctx: Contexte = Depends(exige_admin("capacity.manage"))) -> Any:
     """Agrégats IA réels, toutes organisations. Aucun journal d'usage par modèle n'existe : les
     jetons viennent des compteurs des clés IA (`jetonsConsommes`)."""
@@ -1548,7 +1548,9 @@ async def obtenir_tableau_de_bord_plateforme(
     }
 
 
-@router.get("/facturation/ventilation")
+@router.get(
+    "/facturation/ventilation", response_model=list[m.AdminFacturationVentilationGetResponseItem]
+)
 async def ventilation_revenu_plateforme(
     ctx: Contexte = Depends(exige_admin("invoice.view")),
 ) -> Any:

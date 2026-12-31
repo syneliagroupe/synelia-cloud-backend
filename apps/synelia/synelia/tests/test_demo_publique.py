@@ -36,6 +36,8 @@ async def test_comptes_au_mot_de_passe_public_reserves_a_la_demo(monkeypatch):
 
 
 VIDES = {
+    "/admin/espaces",  # la zone partagée de l'hébergement web : vient de la configuration
+    "/admin/jetons",  # aucun écran ne les montre, et leur secret n'est lisible qu'à la création
     "/admin/facturation/cycles",  # le cycle du mois se lance à la main, pendant la démo
     "/docs/progression",  # la progression du visiteur
     "/public/couverture",

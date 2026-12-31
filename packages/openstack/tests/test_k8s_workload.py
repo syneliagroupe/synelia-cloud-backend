@@ -108,3 +108,43 @@ def test_le_collecteur_lit_les_etiquettes_posees_sur_les_pods(monkeypatch):
 
     collecteur = Path(__file__).parents[3] / "docs/runbooks/journaux-vector.yaml"
     assert all(e in collecteur.read_text() for e in etiquettes)
+
+
+@pytest.mark.parametrize("reussit", [True, False])
+def test_executer_tache(monkeypatch, reussit):
+    """Le Job porte sa propre étiquette : ses pods ne doivent pas répondre à la place du service."""
+    from kubernetes import client
+
+    volumes, jobs = [], []
+    etat = SimpleNamespace(succeeded=reussit, failed=not reussit, conditions=None)
+    lots = SimpleNamespace(
+        create_namespaced_job=lambda ns, corps: jobs.append(corps),
+        read_namespaced_job=lambda *_: SimpleNamespace(status=etat),
+    )
+    k = K8sWorkloadReel()
+    monkeypatch.setattr(client, "BatchV1Api", lambda _: lots)
+    monkeypatch.setattr(k, "_api_client", lambda: None)
+    monkeypatch.setattr(k, "_assurer_volumes", lambda *a: volumes.append(a))
+    monkeypatch.setattr(k, "journaux", lambda ns, nom, n: f"journal de {nom}")
+
+    def lancer():
+        return k.executer_tache(
+            "ns",
+            "svc-a-copies",
+            "i:1",
+            ["true"],
+            {"A": "b"},
+            montage="/c",
+            disque_go=10,
+            attente_s=5,
+        )
+
+    if reussit:
+        assert lancer().startswith("journal de svc-a-copies-")
+    else:
+        with pytest.raises(AppError, match="journal de svc-a-copies-"):
+            lancer()
+    (job,) = jobs
+    assert volumes == [("ns", "svc-a-copies", ["svc-a-copies"], 10)]
+    assert job.spec.template.metadata.labels == {"app": job.metadata.name}
+    assert job.spec.backoff_limit == 0 and job.spec.template.spec.restart_policy == "Never"
