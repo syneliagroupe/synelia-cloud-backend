@@ -185,6 +185,10 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     return {**zone, **maj}
 
 
+async def ip_hote(ctx: Contexte, projet: m.Projet) -> str:
+    return (await _lire_hote(ctx, projet))["pve_ip_privee"]
+
+
 async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     """(pilote, hote_id, ip privée) de l'hôte Docker du projet, créé et configuré au besoin.
     L'hôte est inscrit avant sa configuration : un échec laisse de quoi le supprimer."""
@@ -243,13 +247,13 @@ cd {racine} && docker compose up -d
         await publier_route(ctx, service_id, hote_public, ip)
 
 
-async def executer(ctx: Contexte, projet: m.Projet, script: str) -> str | None:
+async def executer(ctx: Contexte, projet: m.Projet, script: str, **options: Any) -> str | None:
     """Une commande sur l'hôte du projet ; `None` s'il n'a jamais été créé."""
     sec = await _lire_hote(ctx, projet)
     p = await pilote_zone(ctx, PiloteHote)
     if p is None or not sec.get("pve_hote_id"):
         return None
-    return await p.executer(sec["pve_hote_id"], script)
+    return await p.executer(sec["pve_hote_id"], script, **options)
 
 
 async def publier_route(ctx: Contexte, route_id: str, hote: str, ip: str) -> None:
