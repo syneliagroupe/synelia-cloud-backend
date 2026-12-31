@@ -8,7 +8,8 @@ from typing import Any
 
 from sqlalchemy import func, or_, select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Audit, Membership, Ressource, Travail, Utilisateur
+from synelia_db import rls
+from synelia_db.modeles import Audit, Membership, Organisation, Ressource, Travail, Utilisateur
 from synelia_kernel import courriel, erreurs
 from synelia_kernel.dates import depuis_iso, maintenant
 from synelia_kernel.journal import journal
@@ -308,6 +309,28 @@ async def acces_refuses_24h(ctx: Contexte) -> int:
         .where(Audit.resultat.in_(("refus", "refuse")), Audit.date >= seuil)
     )
     return int((await ctx.session.execute(q)).scalar_one())
+
+
+async def organisation_synelia(ctx: Contexte) -> str:
+    """L'organisation de l'équipe : la plus ancienne dont un membre de l'équipe fait partie.
+
+    L'amorçage crée Synelia avant tout client, avec l'administrateur pour membre ; son nom peut
+    changer depuis, l'ordre non."""
+    async with rls.sans_org(ctx.session):
+        lignes = await ctx.session.execute(
+            select(Organisation.id, Utilisateur.equipe)
+            .join(Membership, Membership.org_id == Organisation.id)
+            .join(Utilisateur, Utilisateur.id == Membership.utilisateur_id)
+            .where(Utilisateur.equipe.is_not(None))
+            .order_by(Organisation.cree_le)
+        )
+        trouve = next((org_id for org_id, equipe in lignes if equipe), None)
+    if trouve is None:
+        raise erreurs.conflit(
+            "Aucune organisation Synelia n'existe : choisissez l'organisation du ticket.",
+            code="organisation_absente",
+        )
+    return trouve
 
 
 def sla_restant_min(donnees: dict[str, Any]) -> int | None:

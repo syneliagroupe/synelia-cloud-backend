@@ -17,7 +17,7 @@ from synelia.modules.support.service import ARTICLES_KB, detenteur_pieces, deten
 
 router = APIRouter(prefix="/support", tags=["Support client"])
 
-_SLA = {
+SLA = {
     "critique": {"premiereReponseMin": 30, "resolutionMin": 240},
     "majeure": {"premiereReponseMin": 120, "resolutionMin": 480},
     "mineure": {"premiereReponseMin": 480, "resolutionMin": 2880},
@@ -31,7 +31,7 @@ def _vue(t: m.Ticket) -> dict[str, Any]:
     return d
 
 
-def _nouveau_numero() -> str:
+def nouveau_numero() -> str:
     return f"T-{maintenant().strftime('%Y%m')}-{nouvel_id()[-4:].upper()}"
 
 
@@ -104,7 +104,7 @@ async def lister_tickets(
     response_model_exclude_none=True,
 )
 async def creer_ticket(corps: m.TicketCreation, ctx: Ctx) -> Any:
-    numero = _nouveau_numero()
+    numero = nouveau_numero()
     now = maintenant()
     t = m.Ticket(
         id=nouvel_id(),
@@ -113,8 +113,8 @@ async def creer_ticket(corps: m.TicketCreation, ctx: Ctx) -> Any:
         sujet=corps.sujet,
         gravite=corps.gravite,
         statut="ouvert",
-        slaCible=m.SlaCible(**_SLA[corps.gravite]),
-        slaRestantMin=_SLA[corps.gravite]["premiereReponseMin"],
+        slaCible=m.SlaCible(**SLA[corps.gravite]),
+        slaRestantMin=SLA[corps.gravite]["premiereReponseMin"],
         ressourcesLiees=list(corps.ressourcesLiees or []),
         service=corps.service,
         assigneA=None,

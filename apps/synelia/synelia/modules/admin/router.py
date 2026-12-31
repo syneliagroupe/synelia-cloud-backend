@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import func, or_, select
 from synelia_contract import modeles as m
+from synelia_db import rls
 from synelia_db.modeles import Audit, Membership, Organisation, Ressource, Travail, Utilisateur
 from synelia_kernel import erreurs
 from synelia_kernel.dates import depuis_iso, iso, maintenant
@@ -29,6 +30,7 @@ from synelia.modules.admin.service import (
 )
 from synelia.modules.espaces.service import depot as depot_espace
 from synelia.modules.membres.router import membre_contrat
+from synelia.modules.support.router import SLA, nouveau_numero
 from synelia.modules.support.service import detenteur_tickets
 from synelia.travaux import demarrer_travail, vers_contrat
 
@@ -1040,6 +1042,40 @@ async def _campagne_migration(ctx: Contexte, campagneId: str) -> m.CampagneMigra
     return await depot_campagne_migration.obtenir(ctx, campagneId)
 
 
+@router.patch(
+    "/migration/campagnes/{campagneId}",
+    response_model=m.CampagneMigration,
+    response_model_exclude_none=True,
+)
+async def modifier_campagne_migration(
+    campagneId: str,
+    corps: m.AdminMigrationCampagnesCampagneIdPatchRequest,
+    ctx: Contexte = Depends(exige_admin("capacity.manage")),
+) -> Any:  # noqa: N803
+    c = await _campagne_migration(ctx, campagneId)
+    if c.statut in ("en_cours", "terminee"):
+        raise erreurs.conflit(
+            "Une campagne en cours ou terminée ne se replanifie pas.", code="etat_invalide"
+        )
+    vides = {
+        k: "obligatoire"
+        for k in ("nom", "fenetre")
+        if (v := getattr(corps, k)) is not None and not v.strip()
+    }
+    if vides:
+        raise erreurs.validation("Le nom et la fenêtre ne peuvent pas être vides.", champs=vides)
+    c = await depot_campagne_migration.modifier(ctx, c.id, corps)
+    await journaliser(
+        ctx,
+        action="campagne_migration.modification",
+        cible_type="campagne_migration",
+        cible_id=c.id,
+        cible=c.nom,
+        details=corps.model_dump(mode="json", exclude_none=True),
+    )
+    return c
+
+
 @router.post(
     "/migration/campagnes/{campagneId}/lancement",
     response_model=m.TravailProvisioning,
@@ -1577,6 +1613,64 @@ async def lister_tickets_plateforme(
         items.append(t)
     return filtrer_trier_paginer(
         items, page, champs_recherche=("sujet", "numero"), tri_defaut="createdAt"
+    )
+
+
+@router.post(
+    "/tickets",
+    response_model=m.Ticket,
+    status_code=status.HTTP_201_CREATED,
+    response_model_exclude_none=True,
+)
+async def ouvrir_ticket_plateforme(
+    corps: m.TicketOuverture, ctx: Contexte = Depends(exige_admin(None))
+) -> Any:
+    vides = {k: "obligatoire" for k in ("sujet", "contenu") if not getattr(corps, k).strip()}
+    if vides:
+        raise erreurs.validation("Le sujet et la description sont obligatoires.", champs=vides)
+    if corps.orgId:
+        org = await ctx.session.get(Organisation, corps.orgId)
+        if org is None:
+            raise erreurs.introuvable("Organisation", corps.orgId)
+        org_id = org.id
+    else:
+        # Jamais `ctx.org_id` : un opérateur peut être en train de regarder un client
+        # (`X-Organisation-Id`), et un ticket interne serait alors visible chez lui.
+        org_id = await service.organisation_synelia(ctx)
+    now = maintenant()
+    t = m.Ticket(
+        id=nouvel_id(),
+        orgId=org_id,
+        numero=nouveau_numero(),
+        sujet=corps.sujet.strip(),
+        gravite=corps.gravite,
+        statut="ouvert",
+        slaCible=m.SlaCible(**SLA[corps.gravite]),
+        ressourcesLiees=list(corps.ressourcesLiees or []),
+        service=corps.service,
+        createdAt=now,
+        messages=[
+            m.Message(
+                auteur=ctx.principal.email if ctx.principal else "synelia",
+                role="synelia",
+                date=now,
+                contenu=corps.contenu,
+            )
+        ],
+    )
+    # L'organisation du ticket n'est pas forcément celle de la session : la RLS le masquerait.
+    async with rls.sans_org(ctx.session):
+        await detenteur_tickets.creer(ctx, t, org_id=org_id)
+    await journaliser(
+        ctx,
+        action="ticket.ouverture",
+        cible_type="ticket",
+        cible_id=t.id,
+        cible=t.sujet,
+        details={"orgId": org_id, "interne": not corps.orgId},
+    )
+    return t.model_copy(
+        update={"slaRestantMin": service.sla_restant_min(t.model_dump(mode="json"))}
     )
 
 
