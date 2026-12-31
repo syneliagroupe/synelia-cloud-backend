@@ -78,6 +78,8 @@ class FauxGrappe(FauxPve):
             return httpx.Response(595, json={"message": "Connection timed out"})
         if p[2] == "tasks" and len(p) > 3:
             assert p[3].split("%3A")[0].split(":")[1] == noeud, "tâche demandée au mauvais nœud"
+        if p[2:] == ["replication"]:
+            return ok([j for j in self.replication.values() if self.ou[j["guest"]] == noeud])
         if p[2:] == ["qemu"] and req.method == "GET":
             return ok(
                 [
@@ -498,3 +500,26 @@ def test_capacite_et_diagnostic(stockage: str, to: int) -> None:
     with pytest.raises(erreurs.AppError) as exc:
         px.VmProxmox(cfg, client).migrer("pve1/9000")
     assert exc.value.statut == 422
+
+
+def test_incidents_copies_en_retard_et_noeud_eteint() -> None:
+    cfg, client, faux = _grappe("zfs")
+    pil, socle = px.VmProxmox(cfg, client), px.SocleProxmox(cfg, client)
+    px.time.time = lambda: 100_000
+    vmid = int(pil.creer(_spec("web", None)).id.partition("/")[2])
+    ici = faux.ou[vmid]
+    a, b = faux.replication.values()
+    a |= {"last_sync": 99_900}
+    b |= {"last_sync": 99_900, "fail_count": 1, "error": "bruit"}  # se reprend seul
+    assert socle.incidents() == {}
+    b |= {"fail_count": 2, "error": "ligne\ncannot open 'vmdata'"}
+    [(cle, texte)] = socle.incidents().items()
+    assert cle == f"copie:{ici}:{b['target']}"
+    assert str(vmid) in texte and "cannot open" in texte
+    b |= {"fail_count": 0, "last_sync": 100_000 - 16 * 60}  # l'ordonnanceur est arrêté
+    assert list(socle.incidents()) == [cle]
+    b |= {"last_sync": 0, "next_sync": 100_100}  # VM neuve : la première copie est à venir
+    assert socle.incidents() == {}
+    b |= {"fail_count": 9}
+    faux.eteints.add(b["target"])  # le nœud éteint est le sujet, pas ses copies
+    assert list(px.SocleProxmox(cfg, client).incidents()) == [f"noeud:{b['target']}"]

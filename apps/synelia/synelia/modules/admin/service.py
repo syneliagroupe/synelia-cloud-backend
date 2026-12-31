@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import and_, func, or_, select, update
 from synelia_contract import modeles as m
@@ -65,6 +66,13 @@ depot_campagne_migration = Depot(
 )
 depot_incident = Depot(
     "incident", m.Incident, plateforme=True, libelle="Incident", champ_nom="titre"
+)
+depot_alerte_socle = Depot(
+    "alerte_socle",
+    m.EvenementSupervision,
+    plateforme=True,
+    champ_nom="ressource",
+    champ_statut="gravite",
 )
 depot_statut_service = Depot(
     "statut_service", m.StatutService, plateforme=True, libelle="Service", champ_nom="nom"
@@ -242,6 +250,80 @@ async def sonder_socles(ctx: Contexte) -> list[tuple[m.Backend, bool | None]]:
     return list(
         zip(socles, await asyncio.gather(*(socle_repond(ctx, b) for b in socles)), strict=True)
     )
+
+
+async def alertes_socles(ctx: Contexte) -> list[m.EvenementSupervision]:
+    """Les alertes en cours : `ExecuteurSocles` les ouvre et les ferme."""
+    return sorted(await depot_alerte_socle.tous(ctx), key=lambda a: a.ts, reverse=True)
+
+
+async def relever_incidents(ctx: Contexte, b: m.Backend) -> None:
+    """Ouvre et ferme les alertes d'un socle Proxmox, et prévient l'équipe à chaque changement. Un
+    socle injoignable garde ses alertes ouvertes : le silence n'est pas un retour à la normale."""
+    from synelia_fournisseurs.proxmox import SocleProxmox
+
+    connues = {r.id: r for r in await depot_alerte_socle.lignes(ctx, parent_id=b.id)}
+
+    def ident(sujet: str) -> str:
+        return str(uuid5(NAMESPACE_URL, f"synelia:alerte-socle:{b.id}:{sujet}"))
+
+    try:
+        socle = SocleProxmox(cibles.config_proxmox(await depot_backend.secrets(ctx, b.id)))
+        vus = await asyncio.wait_for(asyncio.to_thread(socle.incidents), timeout=60)
+        fermees = list(connues.keys() - {ident(k) for k in vus})
+    except Exception as exc:  # noqa: BLE001 — quelle que soit la cause, plus rien n'est surveillé
+        log.warning("admin.socle_non_releve", backend=b.id, erreur=str(exc))
+        vus = {
+            "injoignable": "Le portail ne joint plus ce socle : ses copies ne sont plus suivies."
+        }
+        fermees = []
+    nouvelles = {k: texte for k, texte in vus.items() if ident(k) not in connues}
+    for k, texte in nouvelles.items():
+        await depot_alerte_socle.creer(
+            ctx,
+            m.EvenementSupervision(
+                id=ident(k),
+                ts=maintenant(),
+                gravite="critique",
+                ressource=b.code,
+                message=texte,
+                site=b.site,
+            ),
+            parent_id=b.id,
+        )
+    finies = [connues[i].donnees["message"] for i in fermees]
+    for i in fermees:
+        await depot_alerte_socle.supprimer(ctx, i)
+    await ctx.session.commit()
+    q = select(Utilisateur).where(Utilisateur.equipe.is_not(None), Utilisateur.statut == "actif")
+    for sujet, textes in (
+        (f"Alerte sur le socle {b.code}", list(nouvelles.values())),
+        (f"Retour à la normale sur le socle {b.code}", finies),
+    ):
+        if textes:
+            log.warning("admin.alerte_socle", backend=b.id, sujet=sujet, details=textes)
+            equipe = [
+                u
+                for u in (await ctx.session.execute(q)).scalars()
+                if (u.equipe or {}).get("role") in ("super_admin", "platform_operator")
+            ]
+            await envoyer_courriels(equipe, sujet, textes)
+            await push.notifier(
+                ctx.session, sujet, textes[0], utilisateur_ids=[u.id for u in equipe]
+            )
+
+
+@executeur("supervision.socles")
+class ExecuteurSocles(Executeur):
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        return None
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        if ctx.reglages.simuler_socles:
+            return
+        for b in await depot_backend.tous(ctx):
+            if b.type == "proxmox" and (await depot_backend.secrets(ctx, b.id)).get("url"):
+                await relever_incidents(ctx, b)
 
 
 async def etat_par_site(ctx: Contexte) -> dict[str, str]:

@@ -1369,7 +1369,7 @@ async def obtenir_sante_plateforme(ctx: Contexte = Depends(exige_admin("capacity
         "backends": backends,
         "filesProvisioning": {"enAttente": en_attente, "enCours": en_cours, "enEchec24h": en_echec},
         "integrations": await service.sante_integrations(ctx),
-        "alertes": [],
+        "alertes": await service.alertes_socles(ctx),
         "accesRefuses24h": await service.acces_refuses_24h(ctx),
         "ticketsSlaRisque": await service.tickets_sla_risque(ctx),
     }

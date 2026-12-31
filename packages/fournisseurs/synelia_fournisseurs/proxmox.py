@@ -62,6 +62,7 @@ _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
 _MORCEAU = 45_000  # octets par `file-write` : 60 000 caractères une fois en base64
 _MARQUE = "synelia:travail:"  # en tête de la description d'une VM, cf. `synelia_kernel.marque`
 # Copie des disques sur les autres nœuds (stockage ZFS) : ce qu'une panne peut faire perdre.
+_RETARD_COPIE_S = 15 * 60  # trois passages manqués
 _REPLICATION = "*/5"
 _ATTENTE_REPLICATION_S = 180  # le planificateur de Proxmox passe chaque minute
 _CHEMIN_VM = re.compile(r"/nodes/([^/]+)/qemu/(\d+)(?=/|$)")
@@ -711,6 +712,46 @@ class SocleProxmox(_Pve):
         ):
             dit.append("Stockage de sauvegarde local : les copies partent avec leur nœud.")
         return " ".join(dit)
+
+    def incidents(self) -> dict[str, str]:
+        """Ce qui ferait perdre des données ou des machines sans que rien ne le montre : un nœud
+        éteint, une copie ZFS qui échoue ou prend du retard. Par sujet, une phrase stable : elle ne
+        change pas à chaque relevé, celui qui prévient ne se répète donc pas."""
+        if not self.grappe:
+            return {}
+        vus: dict[str, str] = {}
+        allumes = []
+        for n in self._ressources("node"):
+            if n.get("status") == "online":
+                allumes.append(n["node"])
+            else:
+                vus[f"noeud:{n['node']}"] = (
+                    f"Le serveur {n['node']} ne répond plus. Tant qu'il est absent, un second arrêt "
+                    "peut bloquer tout le socle."
+                )
+        if self._stockage.get("shared") or self._stockage.get("plugintype") != "zfspool":
+            return vus
+        quand = time.time()
+        en_defaut: dict[tuple[str, str], list[dict]] = {}
+        for source in allumes:
+            for j in self._api("GET", f"/nodes/{source}/replication") or []:
+                if j.get("target") not in allumes or j.get("disable"):
+                    continue  # vers un nœud éteint, l'échec va de soi : c'est lui le sujet
+                attendue = int(j.get("last_sync") or 0) or int(j.get("next_sync") or 0)
+                retard = attendue and quand - attendue > _RETARD_COPIE_S
+                # Un premier échec se reprend seul cinq minutes après.
+                if int(j.get("fail_count") or 0) >= 2 or retard:
+                    en_defaut.setdefault((source, j["target"]), []).append(j)
+        for (source, cible), jobs in en_defaut.items():
+            vmids = sorted(int(j["guest"]) for j in jobs)
+            erreur = next((str(j["error"]).strip() for j in jobs if j.get("error")), "")
+            vus[f"copie:{source}:{cible}"] = (
+                f"Les copies de {source} vers {cible} ne se font plus (VM "
+                f"{', '.join(map(str, vmids[:10]))}{'…' if len(vmids) > 10 else ''}). Si {source} "
+                "tombe, ce qui a été écrit depuis la dernière copie est perdu."
+                + (f" Proxmox dit : {erreur.splitlines()[-1][:200]}" if erreur else "")
+            )
+        return vus
 
 
 class VmProxmox(_Pve):
