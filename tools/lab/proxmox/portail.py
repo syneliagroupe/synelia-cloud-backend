@@ -119,6 +119,9 @@ async def declarer_openstack(c: Any, code: str = "os-lab", acces: str = "OS_LABO
 async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
     """Client connecté et Espace sur le socle du labo."""
     c = await client(app, "admin@synelia.cloud", "Synelia!2026")
+    for e in (await c.get("/espaces?parPage=200")).json()["donnees"]:
+        if e["code"] == CODE:  # essai repris sur sa base (`LABO_BASE`)
+            return c, e
     declarer = declarer_proxmox if PROXMOX else declarer_openstack
     declare = PROXMOX or "OS_LABO_DECLARE" in os.environ
     socle = {"backendId": await declarer(c)} if declare else {}

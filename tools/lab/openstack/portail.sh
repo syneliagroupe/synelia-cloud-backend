@@ -17,7 +17,8 @@ command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 set -a; . "${LABO_ENV:-/root/synelia-lab.env}"; set +a
 cd "$(dirname "$0")/../../.."
 uv sync -q --extra openstack
-base=$(mktemp -d)
+base=${LABO_BASE:-$(mktemp -d)}
+echo "Base : $base (LABO_BASE=$base pour reprendre un essai arrêté)"
 export SYNELIA_ENV=test SYNELIA_TEMPORAL_ADRESSE=
 export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
 export OS_LABO_URL=$SYNELIA_OS_AUTH_URL OS_LABO_ID=$SYNELIA_OS_APPLICATION_CREDENTIAL_ID

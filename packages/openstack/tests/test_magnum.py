@@ -28,6 +28,8 @@ class FauxMagnum:
         self.appels: list[tuple[str, str, Any]] = []
         self.cree: dict[str, Any] = {}
         self.refus = 0  # code HTTP rendu à toute écriture
+        self.fin: list[str | None] = []  # statuts lus après la suppression, `None` : parti
+        self.nova: list[list[str]] = [[]]  # statuts des serveurs de `lot`, lecture après lecture
 
     @staticmethod
     def _g(nom: str, n: int, **kw: Any) -> dict[str, Any]:
@@ -36,6 +38,21 @@ class FauxMagnum:
 
     def cluster_templates(self) -> list[Any]:
         return self.modeles
+
+    def find_cluster(self, _id: str, **_: Any) -> Any:
+        if self.fin:
+            statut = self.fin.pop(0)
+            return Ns(status=statut, status_reason="refus") if statut else None
+        return Ns(stack_id="kube-x")
+
+    def delete_cluster(self, _id: str, **_: Any) -> None:
+        self.appels.append(("DELETE", "/clusters/c1", None))
+
+    def servers(self, **_: Any) -> list[Any]:
+        vus = self.nova.pop(0) if len(self.nova) > 1 else self.nova[0]
+        return [
+            Ns(id=str(i), name=f"kube-x-lot-{i}", status=s, flavor={}) for i, s in enumerate(vus)
+        ]
 
     def flavors(self) -> list[Any]:
         return [
@@ -131,6 +148,22 @@ def test_pools(faux: FauxMagnum) -> None:
     with pytest.raises(erreurs.AppError) as e:
         m.regler_pool("c1", _pool("a", 1), ["a", "b"])  # deux pools, un seul groupe amont
     assert e.value.code == "pools_confondus"
+
+
+def test_un_pool_attend_ses_serveurs(faux: FauxMagnum) -> None:
+    """Magnum dit `COMPLETE` dès la demande : le pool n'est en service qu'une fois Nova d'accord."""
+    faux.nova = [["ACTIVE"], ["ACTIVE", "BUILD"], ["ACTIVE", "ACTIVE"]]
+    magnum.MagnumOpenStack().regler_pool("c1", _pool("lot", 2), ["web"])
+    assert faux.nova == [["ACTIVE", "ACTIVE"]]
+
+
+def test_une_suppression_attend_le_depart_du_cluster(faux: FauxMagnum) -> None:
+    faux.fin = ["DELETE_IN_PROGRESS", "DELETE_IN_PROGRESS", None]
+    magnum.MagnumOpenStack().supprimer_cluster("c1")
+    assert not faux.fin
+    faux.fin = ["DELETE_FAILED"] * 1000
+    with pytest.raises(erreurs.AppError):
+        magnum.MagnumOpenStack().supprimer_cluster("c1")
 
 
 def test_montee_de_version(faux: FauxMagnum) -> None:

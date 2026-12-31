@@ -850,7 +850,9 @@ def construire_kubeconfig(cluster_id: str) -> dict[str, Any]:
     `GET /kubernetes/{id}/kubeconfig` sur un cluster provisionné par un client, avec la même
     mécanique (CSR signée par Magnum) que celle du cluster PaaS interne."""
     reel = K8sWorkloadReel()
-    if cluster_id == reel._cluster_id():  # noqa: SLF001
+    # Pas `_cluster_id()` : il lève quand la plateforme n'a pas de cluster PaaS, et le client
+    # n'obtenait alors ni le kubeconfig ni les modules de son propre cluster.
+    if cluster_id == os.environ.get(ENV_CLUSTER_ID):
         return reel._kubeconfig(cluster_id)  # noqa: SLF001 — fichier lab / cache PaaS
     return reel._construire_kubeconfig(cluster_id)  # noqa: SLF001
 
