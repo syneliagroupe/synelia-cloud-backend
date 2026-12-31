@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Response, status
 from synelia_contract import modeles as m
@@ -9,7 +9,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
-from synelia import cron
+from synelia import cibles, cron
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
@@ -284,27 +284,29 @@ def _refuser_exposition(corps: m.ServiceProjetCreation) -> None:
         )
 
 
-async def _ressources(
-    corps: m.ServiceProjetCreation, modele: m.ModeleApplicatif | None, site: Literal["ABJ", "GBM"]
-) -> tuple[m.Ressources, m.Emplacement1]:
+def _ressources(corps: m.ServiceProjetCreation, modele: m.ModeleApplicatif | None) -> m.Ressources:
     if corps.ressources and corps.ressources.cpu:
-        ressources = m.Ressources(
+        return m.Ressources(
             cpu=corps.ressources.cpu,
             ramMo=corps.ressources.ramMo or 512,
             diskGo=corps.ressources.diskGo or 10,
         )
-    elif modele:
-        ressources = m.Ressources(
+    if modele:
+        return m.Ressources(
             cpu=modele.ressources.cpu,
             ramMo=modele.ressources.ramMo,
             diskGo=modele.ressources.diskGo,
         )
-    else:
-        ressources = m.Ressources(cpu=0.5, ramMo=512, diskGo=10)
-    emplacement = m.Emplacement1(
-        site=site, backend="openstack-abj" if site == "ABJ" else "openstack-gbm"
-    )
-    return ressources, emplacement
+    return m.Ressources(cpu=0.5, ramMo=512, diskGo=10)
+
+
+async def _emplacement(ctx: Contexte, projet: m.Projet) -> m.Emplacement1:
+    """Où le projet s'exécute vraiment : la zone applicative partagée, pas l'Espace auquel il est
+    rattaché, qui peut être sur un autre site ou un autre socle."""
+    zone = ctx.reglages.vps_zone_espace_id if projet.cible == "vm" else None
+    b = await cibles.backend_de_l_espace(ctx, zone) if zone else None
+    b = b or await cibles.depot_backend.trouver(ctx, cibles.BACKEND_PAR_DEFAUT)
+    return m.Emplacement1(site=b.site if b else "ABJ", backend=b.code if b else "openstack-abj")
 
 
 async def _controler_modele(
@@ -443,11 +445,9 @@ async def creer_service_projet(
             "Une tâche planifiée demande une expression cron.", champs={"cron.expression": "requis"}
         )
     await s.depot_service.exiger_nom_libre(ctx, corps.nom, parent_id=projetId)
-    espace = await Depot("espace", m.EspaceCloud).obtenir(ctx, projet.espaceId)
-    site: Literal["ABJ", "GBM"] = "ABJ" if espace.site == "ABJ" else "GBM"
     fiche = await modeles_service.obtenir(ctx, corps.modeleSlug) if corps.modeleSlug else None
     modele = inst.MODELES.get(corps.modeleSlug or "")
-    ressources, emplacement = await _ressources(corps, fiche, site)
+    ressources, emplacement = _ressources(corps, fiche), await _emplacement(ctx, projet)
     if modele:
         await _controler_modele(ctx, projet, corps, modele)
         await s.exiger_place(ctx, projet, ressources)

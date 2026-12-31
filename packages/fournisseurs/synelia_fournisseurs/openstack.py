@@ -144,9 +144,7 @@ class EspaceOpenStack:
     def creer(self, spec: SpecEspace) -> dict[str, str]:
         a = self._id
         domaine = a.creer_domaine(f"org-{spec.org_id}")
-        projet = a.creer_projet(
-            domaine, f"espace-{spec.code}", "RegionOne" if spec.site == "ABJ" else "GBM"
-        )
+        projet = a.creer_projet(domaine, f"espace-{spec.code}")
         try:
             a.poser_quotas(projet, spec.vcpu, spec.ram_go, spec.stockage_to)
             r = a.creer_reseau(projet, f"{spec.code}-net", spec.cidr)

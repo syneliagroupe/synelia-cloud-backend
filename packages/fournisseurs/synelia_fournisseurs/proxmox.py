@@ -700,7 +700,7 @@ class SocleProxmox(_Pve):
 
 
 class VmProxmox(_Pve):
-    # `MIGRER` : seulement sur une grappe, cf. `cibles._sans_pont_public`.
+    # `MIGRER` : seulement sur une grappe, cf. `cibles._absentes`.
     capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.TAILLE_LIBRE, v.MIGRER})
     instantane_memoire = True
 

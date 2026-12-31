@@ -280,13 +280,14 @@ async def copier(ctx: Contexte, service: m.ServiceProjet) -> dict[str, Any]:
         raise erreurs.conflit(f"La base {service.nom} n'a pas d'image.", code="service_arrete")
     fichier = f"{nouvel_id()}.copie"
     sortie = await _lancer(ctx, service, projet, secrets, image, _COPIER, fichier)
-    trouve = re.search(r"TAILLE (\d+)", sortie)
-    sha = re.search(r"SHA ([0-9a-f]{64})", sortie)
+    # Les derniers : avant eux, la sortie peut citer des noms choisis par le client.
+    tailles = re.findall(r"\bTAILLE (\d{1,15})$", sortie, re.M)
+    shas = re.findall(r"\bSHA ([0-9a-f]{64})$", sortie, re.M)
     return {
         "fichier": fichier,
         "image": image,
-        "octets": int(trouve[1]) if trouve else 0,
-        "sha": sha[1] if sha else "",
+        "octets": int(tailles[-1]) if tailles else 0,
+        "sha": shas[-1] if shas else "",
     }
 
 

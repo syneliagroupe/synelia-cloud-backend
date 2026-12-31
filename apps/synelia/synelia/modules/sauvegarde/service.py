@@ -25,7 +25,7 @@ from synelia.deps.contexte import Contexte
 from synelia.modules.projets import copies_base
 from synelia.modules.projets.service import depot_service
 from synelia.modules.stockage.service import (
-    amont_cinder,
+    bloc,
     depot_volume,
     identifiants_espace,
     volume_id_reel,
@@ -328,7 +328,7 @@ async def _copier(
         await noter(copie)
     for vol in volumes:
         snap = await asyncio.to_thread(
-            amont_cinder().creer_snapshot,
+            (await bloc(ctx, vol.espaceId)).creer_snapshot,
             await volume_id_reel(ctx, vol.id),
             nom,
             identifiants=await identifiants_espace(ctx, vol.espaceId),
@@ -350,10 +350,11 @@ async def copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
     elif not copie.get("snapshot_ids"):
         return False
     for snap, vol in zip(copie["snapshot_ids"], copie["volume_ids"], strict=True):
+        espace_id = await _espace_du_volume(ctx, vol)
         statut = await asyncio.to_thread(
-            amont_cinder().statut_snapshot,
+            (await bloc(ctx, espace_id)).statut_snapshot,
             snap,
-            identifiants=await _identifiants(ctx, await _espace_du_volume(ctx, vol)),
+            identifiants=await _identifiants(ctx, espace_id),
         )
         if statut != "available":
             return False
@@ -382,9 +383,11 @@ async def _supprimer_copie(ctx: Contexte, copie: dict[str, Any]) -> None:
     for snap, vol in zip(
         copie.get("snapshot_ids") or [], copie.get("volume_ids") or [], strict=True
     ):
-        identifiants = await _identifiants(ctx, await _espace_du_volume(ctx, vol))
+        espace_id = await _espace_du_volume(ctx, vol)
+        cinder = await bloc(ctx, espace_id)
+        identifiants = await _identifiants(ctx, espace_id)
         await supprimer(
-            asyncio.to_thread(amont_cinder().supprimer_snapshot, snap, identifiants=identifiants)
+            asyncio.to_thread(cinder.supprimer_snapshot, snap, identifiants=identifiants)
         )
 
 
@@ -573,7 +576,7 @@ async def _remplacer_volume(
     vol = await depot_volume.obtenir(ctx, volume_id)
     identifiants = await identifiants_espace(ctx, vol.espaceId)
     ancien = await volume_id_reel(ctx, vol.id)
-    cinder = amont_cinder()
+    cinder = await bloc(ctx, vol.espaceId)
     neuf = (
         await asyncio.to_thread(
             cinder.restaurer_snapshot, snapshot_id, vol.nom, identifiants=identifiants
