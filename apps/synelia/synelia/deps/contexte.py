@@ -29,6 +29,7 @@ from synelia.securite import (
     lire_acces,
     politiques_securite,
     role_effectif_equipe,
+    roles_par_org,
 )
 
 
@@ -106,7 +107,7 @@ async def contexte_public(
     session: Annotated[AsyncSession, Depends(_session)],
     accept_language: Annotated[str | None, Header(alias="Accept-Language")] = None,
 ) -> Contexte:
-    limitation.verifier(request)
+    limitation.verifier(request, publique=True)
     return Contexte(
         request=request,
         session=session,
@@ -151,6 +152,21 @@ async def _verifier_organisation_active(
         raise erreurs.interdit("Organisation suspendue.", code="organisation_suspendue")
 
 
+async def verifier_mfa_organisation(
+    session: AsyncSession, principal: Principal, org_id: str
+) -> None:
+    """Passer dans une organisation qui impose le second facteur l'exige comme à la connexion."""
+    if principal.est_admin_plateforme or not principal.utilisateur_id:
+        return
+    u = await session.get(Utilisateur, principal.utilisateur_id)
+    politiques = await _politiques_org(session, org_id)
+    if politiques.get("mfa", {}).get("obligatoire") and not (u and u.mfa_active):
+        raise erreurs.interdit(
+            "Cette organisation impose le second facteur : activez-le dans votre compte.",
+            code="mfa_requise",
+        )
+
+
 async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principal:
     claims = lire_acces(jeton)
     sid = claims.get("sid")
@@ -170,6 +186,7 @@ async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principa
             and maintenant() - reference > timedelta(minutes=inactivite_min)
         ):
             s.revoquee_le = maintenant()
+            await session.commit()  # l'exception annulerait la révocation
             raise erreurs.non_authentifie("Session expirée pour inactivité.")
         s.derniere_activite_le = maintenant()
     u = await session.get(Utilisateur, claims["sub"])
@@ -180,7 +197,7 @@ async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principa
         .scalars()
         .all()
     )
-    roles = {m.org_id: m.role for m in membres if m.scope_type == "org"}
+    roles = roles_par_org(membres)
     equipe = u.equipe or {}
     role_equipe = role_effectif_equipe(equipe)
     org_id = claims.get("org")
@@ -196,9 +213,11 @@ async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principa
         # de sécurité (compte compromis, offboarding). `roles` vient d'une lecture Membership
         # fraîche faite plus haut pour *chaque* requête authentifiée (déjà nécessaire pour
         # `roles_par_org`) : pas de requête supplémentaire, donc pas de coût additionnel.
-        # Absent de `roles` (membre retiré entre-temps) : on ne retombe jamais sur le rôle du
-        # jeton, seulement sur `read_only` — même logique que l'organisation suspendue.
-        role = roles.get(org_id) or "read_only"
+        # Absent de `roles` (membre retiré entre-temps) : plus aucun accès, même en lecture. Le
+        # rafraîchissement ouvre alors une session sur une autre de ses organisations.
+        if org_id not in roles:
+            raise erreurs.non_authentifie("Vous n'appartenez plus à cette organisation.")
+        role = roles[org_id]
     else:
         role = claims.get("role") or "read_only"
     return Principal(
@@ -304,6 +323,7 @@ async def contexte(
             principal.role = principal.role_equipe or principal.role
         elif x_organisation_id in principal.roles_par_org:
             await _verifier_organisation_active(session, x_organisation_id, admin_plateforme=False)
+            await verifier_mfa_organisation(session, principal, x_organisation_id)
             principal.org_id = x_organisation_id
             principal.role = principal.roles_par_org[x_organisation_id]
         else:

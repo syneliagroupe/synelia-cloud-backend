@@ -142,6 +142,8 @@ IMAGES = [
 
 
 class ComputeSimule:
+    est_reel = False
+
     def gabarits(self) -> list[dict[str, Any]]:
         return GABARITS
 
@@ -172,7 +174,9 @@ class ComputeSimule:
     def migrer(self, serveur_id: str) -> str:
         return "hote-simule-2"
 
-    def instantane(self, serveur_id: str, nom: str) -> str:
+    def instantane(
+        self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
+    ) -> str:
         return f"img-{nouvel_id()[:8]}"
 
     def restaurer(self, serveur_id: str, image_id: str) -> None:
@@ -184,7 +188,7 @@ class ComputeSimule:
     def taille_image(self, image_id: str) -> float | None:
         return 4.0
 
-    def supprimer_image(self, image_id: str) -> None:
+    def supprimer_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> None:
         return None
 
     def statut_serveur(self, serveur_id: str, identifiants: dict[str, Any] | None = None) -> str:
@@ -225,6 +229,8 @@ _STATUT_API_CIBLE = {"arret": "SHUTOFF", "demarrage": "ACTIVE"}
 
 
 class ComputeOpenStack(ComputeSimule):
+    est_reel = True
+
     def _c(self):  # type: ignore[no-untyped-def]
         from synelia_openstack.fabrique import connexion
 
@@ -522,8 +528,13 @@ class ComputeOpenStack(ComputeSimule):
             raise traduire(exc, "Machine virtuelle") from None
         return cible
 
-    def instantane(self, serveur_id: str, nom: str) -> str:
-        return self._c().compute.create_server_image(serveur_id, nom, wait=True).id
+    def instantane(
+        self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
+    ) -> str:
+        """L'image appartient au projet de la connexion : avec les `identifiants` de l'Espace,
+        un serveur du même Espace peut en naître."""
+        c = self._connexion_pour(identifiants)
+        return c.compute.create_server_image(serveur_id, nom, wait=True).id
 
     def taille_image_go(self, image_id: str) -> float:
         """Taille réelle de l'image dans Glance, en Go."""
@@ -617,14 +628,14 @@ class ComputeOpenStack(ComputeSimule):
         img = self._c().image.find_image(image_id, ignore_missing=True)
         return round(img.size / 1e9, 1) if img and img.size else None
 
-    def supprimer_image(self, image_id: str) -> None:
+    def supprimer_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> None:
         """Supprime réellement l'image Glance d'un instantané — sans cet appel, `DELETE
         .../instantanes/{id}` ne retirait que la ligne DB (constaté en direct : l'image Glance
         d'un snapshot supprimé depuis l'interface restait `active`, capacité jamais rendue au
         cluster). `ignore_missing=True` : une image déjà purgée (politique de rétention Glance,
         ou double-suppression après une reprise de travail) est déjà le résultat recherché, pas
         un échec."""
-        self._c().image.delete_image(image_id, ignore_missing=True)
+        self._connexion_pour(identifiants).image.delete_image(image_id, ignore_missing=True)
 
     def statut_serveur(self, serveur_id: str, identifiants: dict[str, Any] | None = None) -> str:
         """Statut Nova réel du serveur — `absente` si Nova ne le connaît plus du tout (supprimé
