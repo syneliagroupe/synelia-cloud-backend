@@ -43,7 +43,7 @@ au moins les lignes « pas essayé ».
 | Base managée, puis changement de palier | le gabarit Nova change, la base répond | PostgreSQL 16, MySQL 8.0, MariaDB 10.11, MongoDB 7.0 et Redis 7.2 : réplica, palier, disque agrandi ; retour à un instant donné pour les trois premiers |
 | Load balancer avec poids et contrôle de santé | le trafic suit les poids | oui |
 | Tunnel IPsec | l'état affiché est celui de la passerelle de l'Espace (strongSwan, pas Neutron) et le trafic passe | oui, entre deux Espaces |
-| Cluster Kubernetes | les nœuds sont `Ready`, le kubeconfig fonctionne | pas essayé (sans Magnum) |
+| Cluster Kubernetes | les nœuds sont `Ready`, le kubeconfig fonctionne | oui, à un serveur de contrôle : application publiée, volume, nœud ajouté puis retiré, 1.33.12 → 1.34.8, suppression. Pas essayé : trois serveurs de contrôle, modules |
 | Plan de sauvegarde échu, puis test de reprise | la copie apparaît seule en 5 minutes ; la machine temporaire démarre, puis disparaît | oui : copie, exercice, restauration |
 | Hébergement web, WordPress, Drive | le site répond, la copie se restaure | pas essayé |
 | Arrêter le worker pendant une création, le relancer | le travail finit en échec, aucun serveur ne reste, la relance aboutit | oui, sur une VM et une base |
