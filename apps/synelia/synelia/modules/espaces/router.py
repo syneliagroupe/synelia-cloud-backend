@@ -120,6 +120,10 @@ async def modifier_espace(
     e = await depot.obtenir(ctx, espaceId)
     if corps.code and corps.code != e.code:
         await depot.exiger_nom_libre(ctx, corps.code)
+    if corps.quota and corps.quota != e.quota:
+        raise erreurs.validation(
+            "Le quota se change par PUT /espaces/{id}/quota.", {"quota": f"Actuel : {e.quota}"}
+        )
     await depot.modifier(ctx, espaceId, corps)
     await journaliser(
         ctx,
@@ -142,43 +146,7 @@ async def supprimer_espace(
 ) -> Any:  # noqa: N803
     e = await depot.obtenir(ctx, espaceId)
     exiger_confirmation(e.code, confirmation)
-    from synelia.modules.kubernetes.service import depot_cluster
-    from synelia.modules.projets.service import depot_projet
-
-    restant = [
-        libelle
-        for libelle, n in (
-            (
-                "machines",
-                len(await Depot("vm", m.Vm).tous(ctx, filtre=lambda x: x.espaceId == espaceId)),
-            ),
-            (
-                "volumes",
-                len(
-                    await Depot("volume", m.Volume).tous(
-                        ctx, filtre=lambda x: x.espaceId == espaceId
-                    )
-                ),
-            ),
-            (
-                "load balancers",
-                len(
-                    await Depot("load_balancer", m.LoadBalancer).tous(
-                        ctx, filtre=lambda x: x.espaceId == espaceId
-                    )
-                ),
-            ),
-            (
-                "clusters Kubernetes",
-                len(await depot_cluster.tous(ctx, filtre=lambda x: x.espaceId == espaceId)),
-            ),
-            (
-                "projets applicatifs",
-                len(await depot_projet.tous(ctx, filtre=lambda x: x.espaceId == espaceId)),
-            ),
-        )
-        if n
-    ]
+    restant = await service.occupants(ctx, espaceId)
     if restant:
         raise erreurs.conflit(
             f"L'espace contient encore : {', '.join(restant)}. Supprimez-les d'abord.",
@@ -244,4 +212,4 @@ async def obtenir_consommation_espace(
 @router.get("/{espaceId}/placements", response_model=list[m.Placement])
 async def lister_placements_espace(espaceId: str, ctx: Contexte = Depends(exige(None))) -> Any:  # noqa: N803
     await depot.obtenir(ctx, espaceId)
-    return await Depot("placement", m.Placement).tous(ctx, filtre=lambda p: p.espaceId == espaceId)
+    return await cibles.depot_placement.tous(ctx, filtre=lambda p: p.espaceId == espaceId)

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import suppress
 from typing import Any
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Utilisateur
 from synelia_kernel import erreurs
@@ -348,8 +350,11 @@ SEMENCES: list[m.ModeleIA] = [
 async def _semer_modeles(ctx: Contexte) -> None:
     if await depot_modeles.compter(ctx) > 0:
         return
-    for modele in SEMENCES:
-        await depot_modeles.creer(ctx, modele, id_=modele.id)
+    # Deux premiers lecteurs à la fois : le second attend l'écriture du premier, puis la lit.
+    with suppress(IntegrityError):
+        async with ctx.session.begin_nested():
+            for modele in SEMENCES:
+                await depot_modeles.creer(ctx, modele, id_=modele.id)
 
 
 async def obtenir_modele_par_slug(ctx: Contexte, slug: str) -> m.ModeleIA | None:

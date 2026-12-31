@@ -977,6 +977,10 @@ class VmProxmox(_Pve):
             disk=self.cfg.disque,
             size=f"{gabarit.disque_go}G",
         )
+        # Processeurs et mémoire ne changent qu'au redémarrage ; le système y agrandit aussi sa
+        # partition au nouveau disque (cloud-init). Une machine éteinte le reste.
+        if self.statut(vm_id) == v.StatutVm.en_marche:
+            self._redemarrer(vm_id)
 
     def cartes_reseau(self, vm_id: str, nombre: int) -> None:
         """`net0` est la carte privée, `net1` celle de l'IP publique (`ReseauProxmox`) : les
@@ -1266,8 +1270,9 @@ class EspaceProxmox(_Pve):
     capacites: frozenset[str] = frozenset({VPN})
 
     def creer(self, spec: SpecEspace) -> dict[str, str]:
-        pool = f"espace-{_nom_dns(spec.code)}"[:40]
-        vnet = _nom_vnet(spec.code)
+        vnet = _nom_vnet(spec.id or spec.code)
+        # Le suffixe distingue deux clients qui ont choisi le même code.
+        pool = f"espace-{_nom_dns(spec.code)[:24]}-{vnet[1:]}"
         reseau = ipaddress.ip_network(spec.cidr)
         hotes = list(itertools.islice(reseau.hosts(), 2, None))
         if len(hotes) < 4:
@@ -1282,7 +1287,7 @@ class EspaceProxmox(_Pve):
             fait.append("groupe")
             self._api("PUT", "/access/acl", path=f"/pool/{pool}", roles="PVEVMUser", groups=pool)
             if self.grappe:
-                zone = self._creer_zone(spec.code)
+                zone = self._creer_zone(vnet)
             self._creer_vnet(vnet, zone or self.cfg.zone_sdn, pool)
             fait.append("vnet")
             self._creer_sous_reseau(vnet, reseau, snat=1)
@@ -1296,10 +1301,10 @@ class EspaceProxmox(_Pve):
             "proxmox_zone": zone or self.cfg.zone_sdn,
         }
 
-    def _creer_zone(self, code: str) -> str:
+    def _creer_zone(self, vnet: str) -> str:
         """Une zone par Espace, donc une table de routage par Espace : dans une même zone EVPN, tous
         les VNets se joignent."""
-        zone = "z" + _nom_vnet(code)[1:]
+        zone = "z" + vnet[1:]
         noeuds = str(self._zone.get("exitnodes") or "").split(",")
         self._avec_vni(
             0,
@@ -1564,9 +1569,9 @@ def _carte(pont: str, sous_reseau: dict | None) -> str:
     return f"virtio,bridge={pont},firewall=1" + (",mtu=1" if sous_reseau else "")
 
 
-def _nom_vnet(code: str) -> str:
-    """Un VNet Proxmox : 8 caractères au plus, une lettre d'abord. Dérivé du code : stable."""
-    return "e" + hashlib.sha1(code.encode(), usedforsecurity=False).hexdigest()[:7]
+def _nom_vnet(graine: str) -> str:
+    """Un VNet Proxmox : 8 caractères au plus, une lettre d'abord. Stable pour une graine."""
+    return "e" + hashlib.sha1(graine.encode(), usedforsecurity=False).hexdigest()[:7]
 
 
 def _utf8(texte: str | None) -> str:
@@ -2217,11 +2222,7 @@ class HoteProxmox(_Pve):
         )
 
     def redimensionner(self, hote_id: str, gabarit: Any) -> None:
-        """Processeurs et mémoire ne changent qu'au redémarrage ; le système agrandit alors
-        aussi sa partition au nouveau disque (cloud-init)."""
-        vms = VmProxmox(self.cfg, self._http)
-        vms.redimensionner(hote_id, gabarit)
-        vms.action(hote_id, "redemarrage")
+        VmProxmox(self.cfg, self._http).redimensionner(hote_id, gabarit)
 
     def mesurer(self, hote_id: str) -> dict[str, float] | None:
         s = self._api("GET", self._qemu(hote_id) + "/status/current") or {}

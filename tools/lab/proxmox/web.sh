@@ -2,7 +2,7 @@
 # Web Cloud et projets Docker sur ce Proxmox. `web.sh prepare`, puis `web.sh <étape…>` (les
 # fonctions de `web.py`), `web.sh relancer` après une correction du code. BASE garde l'état.
 set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$(cd "$(dirname "$0")" && pwd)/bin:$HOME/.local/bin:$PATH"  # bin/qm : toute la grappe
 export BASE=${BASE:-/root/web-lab}
 mkdir -p "$BASE"
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh

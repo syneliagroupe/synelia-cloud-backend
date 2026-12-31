@@ -73,8 +73,16 @@ async def exiger_espace(ctx: Contexte, espace_id: str) -> m.EspaceCloud:
     """L'Espace où créer une ressource, à demander avant tout appel au socle : `cible_espace`
     tolère un Espace introuvable (ressource orpheline à nettoyer) et suit son placement."""
     from synelia.modules.espaces.service import depot as depot_espaces
+    from synelia.travaux.moteur import travail_en_cours
 
-    return await depot_espaces.obtenir(ctx, espace_id)
+    e = await depot_espaces.obtenir(ctx, espace_id)
+    en_cours = await travail_en_cours(ctx, espace_id)
+    if e.statut != "active" or (en_cours and en_cours.type.startswith("espace.")):
+        raise erreurs.conflit(
+            f"L'Espace « {e.code} » n'est pas en service : on ne peut rien y créer pour l'instant.",
+            "espace_indisponible",
+        )
+    return e
 
 
 async def backend_de_l_espace(ctx: Contexte, espace_id: str) -> m.Backend | None:
@@ -360,11 +368,16 @@ _PLAGES_RESERVEES = [
 
 
 async def _plages_prises(
-    ctx: Contexte, b: m.Backend | None, org_id: str | None = None, sauf: str | None = None
+    ctx: Contexte,
+    b: m.Backend | None,
+    org_id: str | None = None,
+    sauf: str | None = None,
+    espaces: set[str] | None = None,
 ) -> list[Any]:
     """Réseaux déjà inscrits que rien ne doit recouvrir : ceux de l'organisation `org_id`, et
-    sur Proxmox ceux de tous les clients du socle. `sauf` : l'Espace en cours de création."""
-    voisins = (
+    sur Proxmox ceux de tous les clients du socle. `sauf` : l'Espace en cours de création.
+    `espaces` : ne regarder que ceux-là."""
+    voisins = espaces or (
         {p.espaceId for p in await depot_placement.tous(ctx) if p.backendId == b.id}
         if b is not None and b.type == "proxmox"
         else set()
@@ -426,12 +439,16 @@ async def proposer_plage(ctx: Contexte, backend_id: str | None, site: str | None
 
 async def exiger_plage_libre(ctx: Contexte, espace_id: str, cidr: str, neuf: bool) -> None:
     """Sur Proxmox, deux réseaux d'un même socle ne peuvent pas se recouvrir, même entre clients :
-    le refuser à la demande, avec une plage libre, plutôt qu'au milieu de la création. `neuf` :
-    `cidr` est celui de l'Espace lui-même, déjà inscrit ; sinon, un réseau de plus."""
+    le refuser à la demande, avec une plage libre, plutôt qu'au milieu de la création. Ailleurs,
+    seuls comptent les réseaux du même Espace : ils partagent son routeur. `neuf` : `cidr` est
+    celui de l'Espace lui-même, déjà inscrit ; sinon, un réseau de plus."""
     b = await backend_de_l_espace(ctx, espace_id)
     if b is None or b.type != "proxmox" or ctx.reglages.simuler_socles:
-        return
-    pris = await _plages_prises(ctx, b, sauf=espace_id if neuf else None)
+        if neuf:
+            return
+        pris = await _plages_prises(ctx, b, espaces={espace_id})
+    else:
+        pris = await _plages_prises(ctx, b, sauf=espace_id if neuf else None)
     voulu = ipaddress.ip_network(cidr, strict=False)
     if not any(voulu.overlaps(r) for r in pris):
         return

@@ -120,7 +120,7 @@ def _adresse_ip_valide(adresse: str) -> bool:
     return True
 
 
-async def _creer_reseau(client, nom="net-prod", cidr="10.50.0.0/16"):
+async def _creer_reseau(client, nom="net-prod", cidr="10.151.0.0/16"):
     return await client.post(
         "/v1/reseaux", json={"nom": nom, "cidr": cidr, "espaceId": ESPACE, "dnsInterne": True}
     )
@@ -176,7 +176,7 @@ async def test_cycle_reseau(client):
     r = await _creer_reseau(client)
     assert r.status_code == 201, r.text
     rid = r.json()["id"]
-    assert r.json()["cidr"] == "10.50.0.0/16"
+    assert r.json()["cidr"] == "10.151.0.0/16"
     _affirmer_reseau_cree_neutron("net-prod", avant)
 
     r = await client.get("/v1/reseaux")
@@ -186,15 +186,27 @@ async def test_cycle_reseau(client):
     assert r.status_code == 200 and r.json()["nom"] == "net-prod"
 
     r = await client.patch(
-        f"/v1/reseaux/{rid}", json={"nom": "net-prod-2", "cidr": "10.50.0.0/16", "espaceId": ESPACE}
+        f"/v1/reseaux/{rid}",
+        json={"nom": "net-prod-2", "cidr": "10.151.0.0/16", "espaceId": ESPACE},
     )
     assert r.status_code == 200 and r.json()["nom"] == "net-prod-2"
+
+    # Le réseau amont garde sa plage : l'annoncer changée serait faux.
+    corps = {"nom": "net-prod-2", "cidr": "10.152.0.0/16", "espaceId": ESPACE}
+    r = await client.patch(f"/v1/reseaux/{rid}", json=corps)
+    assert r.status_code == 422, r.text
 
     r = await client.delete(f"/v1/reseaux/{rid}", params={"confirmation": "net-prod-2"})
     assert r.status_code == 204
     # Le PATCH ne renomme que la ligne DB : côté Neutron le réseau s'appelle
     # toujours `net-prod` — on attend le retour à l'instantané d'avant création.
     _affirmer_reseau_supprime_neutron("net-prod", avant)
+
+
+async def test_reseau_qui_en_recouvre_un_autre_du_meme_espace(client):
+    assert (await _creer_reseau(client)).status_code == 201
+    r = await _creer_reseau(client, nom="net-bis", cidr="10.151.4.0/24")
+    assert r.status_code == 422 and "cidr" in r.json()["champs"], r.text
 
 
 async def test_reseau_cidr_invalide(client):
@@ -623,3 +635,14 @@ async def test_configuration_traefik_exige_le_jeton(client):
     r = await client.get(url, headers={"Authorization": "Bearer le-bon"})
     assert r.status_code == 200 and "pool" in r.json()["http"]["services"], r.text
     assert "/interne" not in (await client.get("/v1/openapi.json")).text
+
+
+async def test_regle_au_port_impossible_refusee(client):
+    corps = {"espaceId": ESPACE, "nom": "sg-ports"}
+    gid = (await client.post("/v1/groupes-securite", json=corps)).json()["id"]
+    regle = {"id": "r", "direction": "in", "protocole": "tcp", "cible": "0.0.0.0/0"}
+    for ports in ("70000", "0", "90-80", "80,443", "http"):
+        r = await client.post(f"/v1/groupes-securite/{gid}/regles", json={**regle, "ports": ports})
+        assert r.status_code == 422 and "ports" in r.json()["champs"], (ports, r.text)
+    r = await client.post(f"/v1/groupes-securite/{gid}/regles", json={**regle, "ports": "80-90"})
+    assert r.status_code == 201, r.text

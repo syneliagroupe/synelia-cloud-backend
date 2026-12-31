@@ -285,7 +285,7 @@ def test_chaque_espace_a_sa_zone_et_rend_tout() -> None:
     # Deux plages qui se recouvrent se gêneraient à la sortie vers Internet.
     with pytest.raises(erreurs.AppError) as exc:
         _espace(cfg, client, "tiers", "10.20.0.128/25")
-    assert exc.value.statut == 422 and "espace-tiers" not in faux.pools
+    assert exc.value.statut == 422 and not any("tiers" in p for p in faux.pools)
     esp = px.EspaceProxmox(cfg, client)
     res = px.ReseauProxmox(cfg, client)
     plus = res.creer_reseau(a, "back", "10.22.0.0/24")["reseau_id"]
@@ -295,6 +295,18 @@ def test_chaque_espace_a_sa_zone_et_rend_tout() -> None:
     esp.supprimer(a)
     esp.supprimer(b)
     assert not faux.reseaux and set(faux.zones) == {"synelia"} and not faux.pools
+
+
+def test_deux_clients_avec_le_meme_code() -> None:
+    cfg, client, faux = _grappe()
+    esp = px.EspaceProxmox(cfg, client)
+    a, b = (
+        esp.creer(SpecEspace("prod", org, "ABJ", cidr, 8, 16, 1.0, id=org))
+        for org, cidr in (("o1", "10.20.0.0/24"), ("o2", "10.21.0.0/24"))
+    )
+    assert not set(a.values()) & set(b.values())
+    esp.supprimer(a)
+    assert set(faux.pools) == {b["proxmox_pool"]} and set(faux.reseaux) == {b["reseau_id"]}
 
 
 def test_vms_reparties_avec_adresse_fixe() -> None:
