@@ -41095,6 +41095,319 @@
           }
         }
       }
+    },
+    "/attestations/{attestationId}/document": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "operationId": "telechargerAttestation",
+        "summary": "Télécharger une attestation générée",
+        "x-rbac": "compliance.export",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "attestationId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du modèle d’attestation.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/conformite/rapports/{rapportId}/document": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "operationId": "telechargerRapportConformite",
+        "summary": "Télécharger un rapport de conformité",
+        "x-rbac": "compliance.export",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "rapportId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du rapport.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/docs/certificats/{parcoursSlug}": {
+      "get": {
+        "tags": [
+          "Documentation & formation"
+        ],
+        "operationId": "telechargerCertificatFormation",
+        "summary": "Télécharger son attestation de suivi",
+        "description": "Constate un suivi déclaré, pas un examen. `404` tant que le parcours n’est pas terminé.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "parcoursSlug",
+            "in": "path",
+            "required": true,
+            "description": "Slug du parcours.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/services/{serviceManageId}/identifiants-admin": {
+      "get": {
+        "tags": [
+          "Services managés"
+        ],
+        "operationId": "obtenirIdentifiantsAdminService",
+        "summary": "Identifiants administrateur de l’application installée",
+        "description": "Compte créé à l’installation (PrestaShop, Drive). `404` quand l’application demande de créer ce compte à la première visite (WordPress, analyse web) ; `409` tant que rien n’est installé.",
+        "x-rbac": "service.admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "serviceManageId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du service managé.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "utilisateur": {
+                      "type": "string",
+                      "example": "admin"
+                    },
+                    "motDePasse": {
+                      "type": "string",
+                      "description": "Mot de passe initial généré à l’installation."
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "Page de connexion de l’application.",
+                      "format": "uri"
+                    }
+                  },
+                  "required": [
+                    "utilisateur",
+                    "motDePasse",
+                    "url"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/support/pieces/{pieceId}": {
+      "get": {
+        "tags": [
+          "Support"
+        ],
+        "operationId": "telechargerPieceJointe",
+        "summary": "Télécharger une pièce jointe",
+        "description": "Même authentification que le reste de l’API : ce n’est pas un lien public.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "pieceId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant cité par `pieces` dans un message.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -42536,6 +42849,18 @@
           },
           "host": {
             "type": "string"
+          },
+          "adressesReplicas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Adresses privées des réplicas de lecture, dans leur ordre de création."
+          },
+          "restaurableDepuis": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Début de la fenêtre de restauration ; absent tant qu’aucune sauvegarde n’est prise."
           }
         },
         "required": [
@@ -48939,6 +49264,10 @@
               "expiree",
               "revoquee"
             ]
+          },
+          "courrielEnvoye": {
+            "type": "boolean",
+            "description": "Rendu à la création et à la relance : faux quand le message n’a pas pu partir."
           }
         },
         "required": [
@@ -54225,6 +54554,29 @@
           "defiMfa": {
             "type": "string",
             "description": "Identifiant du défi à renvoyer à `/auth/mfa`."
+          },
+          "enrolementMfa": {
+            "type": "object",
+            "description": "Présent quand l’organisation impose un second facteur que le compte n’a pas : le premier code valide envoyé à `/auth/mfa` l’active.",
+            "properties": {
+              "secret": {
+                "type": "string"
+              },
+              "urlOtpauth": {
+                "type": "string"
+              },
+              "codesSecours": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "secret",
+              "urlOtpauth",
+              "codesSecours"
+            ]
           }
         },
         "required": [

@@ -10,6 +10,7 @@ from synelia_kernel import erreurs
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige
+from synelia.modules.sauvegarde.service import exiger_retention, heure_minute
 from synelia.modules.web_backup import service
 from synelia.modules.web_backup.service import depot
 from synelia.travaux import demarrer_travail
@@ -49,6 +50,14 @@ async def modifier_sauvegarde_web(
     ctx: Contexte = Depends(exige("backup.plan.write")),
 ) -> Any:  # noqa: N803
     s = await depot.obtenir(ctx, sauvegardeId)
+    exiger_retention(corps.retentionJours)
+    if corps.heure is not None:
+        try:
+            heure_minute(corps.heure)
+        except ValueError:
+            raise erreurs.validation(
+                "Heure attendue sous la forme `02:30`.", champs={"heure": "illisible"}
+            ) from None
     modifs = {
         k: v for k, v in corps.model_dump(mode="json", exclude_unset=True).items() if v is not None
     }
@@ -87,7 +96,12 @@ async def executer_sauvegarde_web(
         cible=s.nomServi,
     )
     return await demarrer_travail(
-        ctx, "web.backup.run", s.nomServi, cible_type="web_sauvegarde", cible_id=s.id
+        ctx,
+        "web.backup.run",
+        s.nomServi,
+        cible_type="web_sauvegarde",
+        cible_id=s.id,
+        etapes=service.ETAPES_EXECUTION,
     )
 
 
@@ -107,6 +121,20 @@ async def restaurer_sauvegarde_web(
         raise erreurs.conflit(
             "Aucun point de restauration disponible.", code="aucun_point_disponible"
         )
+    # L'exécution écrase le serveur d'origine, en entier : accepter une préproduction ou un
+    # simple dossier détruirait ce que la demande croit épargner.
+    if corps.cible == "preproduction":
+        raise erreurs.validation(
+            "La restauration se fait uniquement sur le serveur d'origine.",
+            champs={"cible": "'preproduction' non pris en charge, utilisez 'origine'."},
+        )
+    if corps.granularite != "complete":
+        raise erreurs.validation(
+            "Seule la restauration complète (serveur entier) est prise en charge.",
+            champs={
+                "granularite": f"'{corps.granularite}' non pris en charge, utilisez 'complete'."
+            },
+        )
     await journaliser(
         ctx,
         action="web.sauvegarde.restauration",
@@ -122,6 +150,7 @@ async def restaurer_sauvegarde_web(
         cible_type="web_sauvegarde",
         cible_id=s.id,
         entree=corps.model_dump(mode="json"),
+        etapes=service.ETAPES_RESTAURATION,
     )
 
 

@@ -567,6 +567,14 @@ class VmProxmox(_Pve):
             raise
         return any(s.get("name") == instantane_id for s in snaps)
 
+    def taille_instantane(self, vm_id: str, instantane_id: str) -> float | None:
+        """Celle de l'archive ; Proxmox ne mesure pas un instantané, qui vit dans le disque."""
+        if ":" not in instantane_id:
+            return None
+        archives = self._archives(vm_id.partition("/")[2])
+        octets = next((a.get("size") for a in archives if a.get("volid") == instantane_id), None)
+        return round(octets / 1e9, 1) if octets else None
+
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         if ":" in instantane_id:
             st = instantane_id.partition(":")[0]
