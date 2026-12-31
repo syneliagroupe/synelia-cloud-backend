@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
+import ipaddress
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -342,40 +344,98 @@ async def placer_espace(
     return b
 
 
-async def exiger_plage_libre(ctx: Contexte, espace_id: str, cidr: str, neuf: bool) -> None:
-    """Sur Proxmox, deux réseaux d'un même socle ne peuvent pas se recouvrir, même entre clients :
-    le refuser à la demande, avec une plage libre, plutôt qu'au milieu de la création. `neuf` :
-    `cidr` est celui de l'Espace lui-même, déjà inscrit ; sinon, un réseau de plus."""
-    import ipaddress
+# Jamais proposées : déjà employées dans les machines des Espaces ou par la plateforme.
+_PLAGES_RESERVEES = [
+    ipaddress.ip_network(r)
+    for r in (
+        "10.0.0.0/16",  # réseaux d'administration les plus courants
+        "10.8.0.0/16",  # clients OpenVPN
+        "10.42.0.0/15",  # pods et services k3s
+        "10.50.0.0/15",  # réseaux de démonstration
+        "10.90.0.0/16",  # zones de la plateforme
+        "10.100.0.0/16",  # pods Calico (Magnum)
+        "10.254.0.0/16",  # services Kubernetes (Magnum)
+    )
+]
 
-    b = await backend_de_l_espace(ctx, espace_id)
-    if b is None or b.type != "proxmox" or ctx.reglages.simuler_socles:
-        return
-    voisins = {p.espaceId for p in await depot_placement.tous(ctx) if p.backendId == b.id}
+
+async def _plages_prises(
+    ctx: Contexte, b: m.Backend | None, org_id: str | None = None, sauf: str | None = None
+) -> list[Any]:
+    """Réseaux déjà inscrits que rien ne doit recouvrir : ceux de l'organisation `org_id`, et
+    sur Proxmox ceux de tous les clients du socle. `sauf` : l'Espace en cours de création."""
+    voisins = (
+        {p.espaceId for p in await depot_placement.tous(ctx) if p.backendId == b.id}
+        if b is not None and b.type == "proxmox"
+        else set()
+    )
     async with rls.sans_org(ctx.session):
         lignes = (
             await ctx.session.execute(
-                select(Ressource.id, Ressource.donnees).where(
+                select(Ressource.id, Ressource.org_id, Ressource.donnees).where(
                     Ressource.type.in_(("espace", "reseau")), Ressource.supprime_le.is_(None)
                 )
             )
         ).all()
-    pris = [
+    return [
         ipaddress.ip_network(d["cidr"], strict=False)
-        for i, d in lignes
-        if not (neuf and i == espace_id) and (d.get("espaceId") or i) in voisins and d.get("cidr")
+        for i, org, d in lignes
+        if i != sauf
+        and d.get("cidr")
+        and ((d.get("espaceId") or i) in voisins or (org_id is not None and org == org_id))
     ]
+
+
+def _premiere_libre(pris: list[Any], prefixe: int, graine: str) -> Any | None:
+    """Une plage libre de 10.0.0.0/8, cherchée à partir d'un point propre à `graine`. Partir du
+    début dirait à chaque client combien de plages les autres occupent avant la sienne."""
+    decalage = prefixe - 8
+    depart = int.from_bytes(hashlib.sha256(graine.encode()).digest()[:4]) % (1 << decalage)
+    evitees = [*pris, *_PLAGES_RESERVEES]
+    for n in range(1 << decalage):
+        base = (10 << 24) + (((depart + n) % (1 << decalage)) << (32 - prefixe))
+        r = ipaddress.ip_network((base, prefixe))
+        if not any(r.overlaps(x) for x in evitees):
+            return r
+    return None
+
+
+async def proposer_plage(ctx: Contexte, backend_id: str | None, site: str | None) -> str:
+    """Plage pour un nouvel Espace, que `exiger_plage_libre` acceptera. Elle ne dit rien de
+    celles des autres clients."""
+    if backend_id:
+        b = next((x for x in await socles_autorises(ctx, ctx.org_id) if x.id == backend_id), None)
+        if b is None:
+            raise erreurs.validation(
+                "Socle indisponible pour cette organisation.",
+                champs={"backendId": "Choisissez un socle de GET /catalogue/socles."},
+            )
+    else:
+        b = await socle_par_defaut(ctx, ctx.org_id, site)
+    pris = await _plages_prises(ctx, b, org_id=ctx.org_id)
+    if b is not None:
+        pris += [
+            ipaddress.ip_network(p.cidr, strict=False)
+            for p in await depot_plage_ip.tous(ctx, parent_id=b.id)
+        ]
+    libre = _premiere_libre(pris, 22, str(ctx.org_id))
+    if libre is None:
+        raise erreurs.conflit("Aucune plage d'adresses libre sur ce socle.", code="plages_epuisees")
+    return str(libre)
+
+
+async def exiger_plage_libre(ctx: Contexte, espace_id: str, cidr: str, neuf: bool) -> None:
+    """Sur Proxmox, deux réseaux d'un même socle ne peuvent pas se recouvrir, même entre clients :
+    le refuser à la demande, avec une plage libre, plutôt qu'au milieu de la création. `neuf` :
+    `cidr` est celui de l'Espace lui-même, déjà inscrit ; sinon, un réseau de plus."""
+    b = await backend_de_l_espace(ctx, espace_id)
+    if b is None or b.type != "proxmox" or ctx.reglages.simuler_socles:
+        return
+    pris = await _plages_prises(ctx, b, sauf=espace_id if neuf else None)
     voulu = ipaddress.ip_network(cidr, strict=False)
     if not any(voulu.overlaps(r) for r in pris):
         return
-    libre = next(
-        (
-            r
-            for r in ipaddress.ip_network("10.0.0.0/8").subnets(new_prefix=max(16, voulu.prefixlen))
-            if not any(r.overlaps(x) for x in pris)
-        ),
-        None,
-    )
+    libre = _premiere_libre(pris, max(16, voulu.prefixlen), espace_id)
     raise erreurs.validation(
         "Cette plage d'adresses n'est pas disponible sur ce socle."
         + (f" Essayez {libre}." if libre else ""),
@@ -399,8 +459,6 @@ async def socle_de_l_espace(ctx: Contexte, e: m.EspaceCloud) -> m.EspaceCloud:
 
 
 def adresses(cidr: str) -> int:
-    import ipaddress
-
     return ipaddress.ip_network(cidr).num_addresses
 
 
@@ -536,8 +594,6 @@ async def capacite_proxmox(ctx: Contexte, b: m.Backend) -> dict[str, object]:
 async def plage_avec_usage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
     """`attribuees` se compte sur les IP publiques réellement réservées, toutes organisations
     confondues, dont l'adresse tombe dans la plage — quel que soit qui l'a allouée (Neutron)."""
-    import ipaddress
-
     reseau = ipaddress.ip_network(p.cidr)
     n = 0
     for adresse in await _adresses_prises(ctx):
@@ -556,8 +612,6 @@ async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
     Verrouille la ligne du backend jusqu'au prochain commit : deux réservations simultanées se
     suivent. L'appelant inscrit donc l'adresse (`ip_publique`) puis **valide aussitôt**, avant
     toute opération longue — `reseau.service.reserver_ip` fait les trois."""
-    import ipaddress
-
     b = await backend_de_l_espace(ctx, espace_id) or await depot_backend.trouver(
         ctx, BACKEND_PAR_DEFAUT
     )
