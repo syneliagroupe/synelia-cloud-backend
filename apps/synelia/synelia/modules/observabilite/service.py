@@ -2,109 +2,23 @@
 
 from __future__ import annotations
 
-import re
-from datetime import timedelta
+import asyncio
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Travail
-from synelia_kernel.dates import maintenant
+from synelia_db.modeles import Ressource, Travail
+from synelia_fournisseurs.metriques import FENETRES
 from synelia_kernel.ids import nouvel_id
-from synelia_openstack import fournisseur
-from synelia_openstack.victoria import VictoriaReel, VictoriaSimule
 
-from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
-
-depot = Depot(
-    "regle_alerte", m.RegleAlerte, libelle="Règle d'alerte", champs_recherche=("cible", "metrique")
-)
-
-
-def victoria() -> VictoriaSimule:
-    return fournisseur(VictoriaSimule, VictoriaReel)
-
-
-# Traduction `métrique bornée du portail` -> requête PromQL réelle contre le stack
-# victoria-metrics-k8s-stack. Couvre les métriques d'infrastructure (nœuds du cluster
-# workload) déjà scrapées par vmagent sans rien de plus côté backend, plus les métriques
-# HTTP émises par l'instrumentation OTel de l'API elle-même (`synelia.otel`).
-_PROMQL: dict[str, str] = {
-    "cpu": '100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m])))',
-    "ram": "100 * (1 - (avg(node_memory_MemAvailable_bytes) / avg(node_memory_MemTotal_bytes)))",
-    "disque": (
-        '100 * (1 - (avg(node_filesystem_avail_bytes{fstype!="tmpfs"}) '
-        '/ avg(node_filesystem_size_bytes{fstype!="tmpfs"})))'
-    ),
-    "reseau_entrant": 'sum(rate(node_network_receive_bytes_total{device!="lo"}[5m])) * 8 / 1e6',
-    # Noms exacts vérifiés en direct sur ce déploiement (`opentelemetry-instrumentation-fastapi`
-    # 0.65b0, sémantique HTTP historique par défaut — pas la nouvelle sémantique stable, qui
-    # nommerait ces séries `http_server_request_duration_seconds*`) : ne pas deviner, revérifier
-    # `curl .../api/v1/label/__name__/values` après toute mise à jour de cette dépendance.
-    "rps": 'sum(rate(http_server_duration_milliseconds_count{job="synelia-api"}[5m]))',
-    "latence_p95": (
-        "histogram_quantile(0.95, sum(rate("
-        'http_server_duration_milliseconds_bucket{job="synelia-api"}[5m])) by (le))'
-    ),
-    "erreurs_5xx": (
-        'sum(rate(http_server_duration_milliseconds_count{job="synelia-api",'
-        'http_status_code=~"5.."}[5m])) * 60'
-    ),
-}
-
-
-_METRIQUE_PROMQL: dict[str, str] = {
-    "processeur": _PROMQL["cpu"],
-    "cpu": _PROMQL["cpu"],
-    "mémoire": _PROMQL["ram"],
-    "memoire": _PROMQL["ram"],
-    "ram": _PROMQL["ram"],
-    "disque": _PROMQL["disque"],
-    "latence": _PROMQL["latence_p95"],
-    "erreur": _PROMQL["erreurs_5xx"],
-}
-
-
-def _expr_regle(regle: m.RegleAlerte) -> str:
-    base = next((v for k, v in _METRIQUE_PROMQL.items() if k in regle.metrique.lower()), None)
-    seuil = re.search(r"([<>]=?)\s*(-?\d+(?:[.,]\d+)?)", regle.seuil or "")
-    op = seuil.group(1) if seuil else ">"
-    valeur = seuil.group(2).replace(",", ".") if seuil else "0"
-    if base:
-        return f"({base}) {op} {valeur}"
-    # Métrique non cartographiée dans `_METRIQUE_PROMQL` : alerte honnête « la cible ne
-    # répond plus » plutôt qu'un faux seuil raccroché à une série qui n'existe pas.
-    return f'up{{synelia_cible="{regle.cible}"}} == 0'
-
-
-def _duree_regle(plage: str | None) -> str:
-    duree = re.search(r"(\d+)\s*(min|h|s)\b", plage or "")
-    if not duree:
-        return "5m"
-    return f"{duree.group(1)}{ {'min': 'm', 'h': 'h', 's': 's'}[duree.group(2)] }"
-
-
-def appliquer_regle_k8s(regle: m.RegleAlerte) -> None:
-    """Traduit la règle en `VMRule` réel (vmalert/VictoriaMetrics) — no-op si aucun cluster
-    PaaS n'est désigné (`SYNELIA_PAAS_CLUSTER_ID`), comme le reste de `k8s_workload`."""
-    from synelia_openstack import k8s_workload
-
-    k8s_workload.obtenir().appliquer_regle_alerte(
-        regle.id,
-        groupe="synelia-regles-alerte",
-        alerte=regle.metrique,
-        expr=_expr_regle(regle),
-        duree=_duree_regle(regle.plage),
-        labels={"cible": regle.cible, "canaux": ",".join(regle.canaux)},
-        annotations={
-            "summary": f"{regle.metrique} {regle.seuil} — {regle.cible}",
-            "seuil": regle.seuil,
-        },
-    )
+from synelia.modules.observabilite import alertes, mesures
 
 
 def supprimer_regle_k8s(regle_id: str) -> None:
+    """Les règles d'avant l'évaluation par ressource posaient une `VMRule` sur le cluster : on la
+    retire quand la règle change. À supprimer quand il n'en restera plus."""
     from synelia_openstack import k8s_workload
 
     k8s_workload.obtenir().supprimer_regle_alerte(regle_id)
@@ -123,86 +37,106 @@ def regle_vers_modele(corps: m.RegleAlerteCreation, ctx: Contexte) -> m.RegleAle
     )
 
 
-async def evenements(ctx: Contexte) -> list[dict[str, Any]]:
-    q = (
-        select(Travail)
-        .where(Travail.org_id == ctx.org_id)
-        .order_by(Travail.started_at.desc())
-        .limit(8)
+_ISSUES = {
+    "done": ("info", "Opération terminée avec succès."),
+    "failed": ("majeure", "Opération en échec."),
+    "rolled_back": ("majeure", "Opération annulée après un échec."),
+}
+_EVENEMENTS_MAX = 200
+
+
+async def evenements(
+    ctx: Contexte, ressource_id: str | None = None, depuis: datetime | None = None
+) -> list[dict[str, Any]]:
+    """Alertes déclenchées et opérations de l'organisation, les plus récentes."""
+    alertes_ = select(Ressource).where(
+        Ressource.type == alertes.depot_evenement.type,
+        Ressource.org_id == ctx.org_id,
+        Ressource.supprime_le.is_(None),
     )
-    lignes = list((await ctx.session.execute(q)).scalars().all())
-    out: list[dict[str, Any]] = []
-    for t in lignes:
-        echec = t.statut in {"failed", "rolled_back"}
+    travaux = select(Travail).where(Travail.org_id == ctx.org_id)
+    if ressource_id:
+        alertes_ = alertes_.where(Ressource.parent_id == ressource_id)
+        travaux = travaux.where(Travail.cible_id == ressource_id)
+    if depuis:
+        alertes_ = alertes_.where(Ressource.cree_le >= depuis)
+        travaux = travaux.where(Travail.started_at >= depuis)
+    q = alertes_.order_by(Ressource.cree_le.desc()).limit(_EVENEMENTS_MAX)
+    out = [r.donnees for r in (await ctx.session.execute(q)).scalars()]
+    q = travaux.order_by(Travail.started_at.desc()).limit(_EVENEMENTS_MAX)
+    for t in (await ctx.session.execute(q)).scalars():
+        gravite, message = _ISSUES.get(t.statut, ("info", "Opération en cours."))
         evenement = m.EvenementSupervision(
             id=t.id,
             ts=t.started_at,
-            gravite="majeure" if echec else "info",
+            gravite=gravite,  # type: ignore[arg-type]
             ressource=t.label or t.type,
-            message=t.erreur.get("message")
-            if t.erreur
-            else "Travail de provisioning terminé avec succès.",
+            message=(t.erreur or {}).get("message") or message,
             site=None,
         )
         out.append(evenement.model_dump(mode="json"))
     return out
 
 
-def _nombre_points(fenetre: str) -> int:
-    return {"24h": 24, "7j": 7, "30j": 30}.get(fenetre, 24)
+_VMS_MAX = 20  # au-delà, la vue d'ensemble interrogerait le socle trop longtemps
+_UNITES = {"cpu": "%", "ram": "%", "disque": "%", "reseau_entrant": "Mo/s"}
+_TUILES = {
+    "cpu": ("cpu.moyen", "CPU moyen"),
+    "ram": ("ram.utilisation", "RAM utilisée"),
+    "disque": ("disque.occupation", "Disque occupé"),
+}
 
 
-def metriques(fenetre: str, metriques_req: list[str] | None) -> dict[str, Any]:
-    fenetre = fenetre if fenetre in {"24h", "7j", "30j"} else "24h"
-    metriques_choisies = metriques_req or ["cpu", "ram", "disque", "reseau_entrant", "rps"]
-    pas = {"24h": 3600, "7j": 86400, "30j": 86400}[fenetre]
-    npoints = _nombre_points(fenetre)
-    debut = maintenant() - timedelta(hours={"24h": 24, "7j": 168, "30j": 720}[fenetre])
-    v = victoria()
-    series = []
-    for metrique in metriques_choisies:
-        promql = _PROMQL.get(metrique)
-        # `serie()` renvoie [] hors intégration réelle (VictoriaMetrics non configuré, ou
-        # métrique non cartographiée) : on retombe alors sur le squelette à zéro plutôt que
-        # de renvoyer une série vide — le format `SparkChart` attend toujours ses points.
-        points = (v.serie(promql, fenetre) if promql else []) or [
-            {"ts": debut + timedelta(seconds=pas * i), "valeur": 0.0} for i in range(npoints)
+async def metriques(
+    ctx: Contexte, ressource_id: str | None, fenetre: str, voulues: list[str] | None
+) -> dict[str, Any]:
+    """Une ressource de l'organisation, ou l'ensemble de ses VM. Jamais la plateforme."""
+    fen: Any = fenetre if fenetre in FENETRES else "24h"
+    if ressource_id:
+        series = await mesures.series_ressource(ctx, ressource_id, fen)
+    else:
+        ensemble = await _ensemble(ctx, fen)
+        series = [
+            m.Serie(metrique=k, unite=u, fenetre=fen, points=ensemble.get(k, []))
+            for k, u in _UNITES.items()
         ]
-        series.append(
-            m.Serie(
-                metrique=metrique,
-                unite=_unite(metrique),
-                fenetre=fenetre,  # type: ignore[arg-type]
-                points=[m.PointSerie(**p) for p in points],
-            )
-        )
+    # Une métrique sans mesure n'a pas de tuile : un zéro se lirait comme une vraie valeur.
     tuiles = [
-        m.Tuile(cle="cpu.moyen", libelle="CPU moyen", valeur=v.valeur(_PROMQL["cpu"]), unite="%"),
-        m.Tuile(
-            cle="ram.utilisation",
-            libelle="RAM utilisée",
-            valeur=v.valeur(_PROMQL["ram"]),
-            unite="%",
-        ),
-        m.Tuile(
-            cle="disque.occupation",
-            libelle="Disque occupé",
-            valeur=v.valeur(_PROMQL["disque"]),
-            unite="%",
-        ),
+        m.Tuile(cle=cle, libelle=libelle, valeur=s.points[-1].valeur, unite=s.unite)
+        for s in series
+        if s.points and s.metrique in _TUILES
+        for cle, libelle in [_TUILES[s.metrique]]
     ]
-    lien_grafana = v.lien_grafana()
-    liens = m.LiensSortie(grafana=lien_grafana) if lien_grafana else None
-    return {"tuiles": tuiles, "series": series, "liens": liens}
-
-
-def _unite(metrique: str) -> str:
+    grafana = mesures.victoria().lien_grafana()
     return {
-        "cpu": "%",
-        "ram": "%",
-        "disque": "%",
-        "reseau_entrant": "Mb/s",
-        "rps": "req/s",
-        "latence_p95": "ms",
-        "erreurs_5xx": "err/min",
-    }.get(metrique, "unité")
+        "tuiles": tuiles,
+        "series": [s for s in series if not voulues or s.metrique in voulues],
+        "liens": m.LiensSortie(grafana=grafana) if grafana else None,
+    }
+
+
+async def _ensemble(ctx: Contexte, fenetre: str) -> dict[str, list[m.PointSerie]]:
+    """Moyenne des taux et somme des débits des VM, par pas de temps."""
+    pas = FENETRES[fenetre][1]
+    vms = [r for r in await mesures.lignes(ctx) if r.type == "vm"]
+    vms = [r for r in vms if r.donnees["statut"] == "running"][:_VMS_MAX]
+    cibles = await mesures.mesurables(ctx, vms)
+    lots: dict[str, dict[int, list[float]]] = {}
+    for h in await asyncio.gather(
+        *(mesures.historique(c, fenetre) for c in cibles), return_exceptions=True
+    ):
+        if isinstance(h, BaseException):  # un socle muet n'efface pas les VM des autres
+            continue
+        for k, points in h.items():
+            for t, x in points:
+                lots.setdefault(k, {}).setdefault(int(t // pas) * pas, []).append(x)
+    return {
+        k: [
+            m.PointSerie(
+                ts=datetime.fromtimestamp(t, tz=UTC),
+                valeur=round(sum(xs) if k == "reseau_entrant" else sum(xs) / len(xs), 2),
+            )
+            for t, xs in sorted(lot.items())
+        ]
+        for k, lot in lots.items()
+    }
