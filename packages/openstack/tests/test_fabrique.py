@@ -45,3 +45,25 @@ def test_une_ecriture_coupee_n_est_pas_rejouee(amont_qui_coupe):
     with pytest.raises(Exception, match="connect"):
         c.session.post(url, json={})
     assert vues == ["POST"]
+
+
+def test_kubernetes_est_releve_quand_magnum_est_au_catalogue():
+    """`has_service` attend le nom officiel du type, pas l'alias publié par Magnum : sans lui, un
+    OpenStack déclaré n'offrait jamais Kubernetes."""
+    types = pytest.importorskip("os_service_types").ServiceTypes()
+    assert all(types.is_official(s) for s in fabrique._SERVICES)
+
+
+def test_une_image_de_noeud_kubernetes_n_est_pas_un_systeme(monkeypatch):
+    from types import SimpleNamespace as N
+
+    from synelia_openstack.compute import ComputeOpenStack
+
+    def image(nom: str) -> N:
+        return N(
+            id=nom, name=nom, tags=[], os_distro="ubuntu", os_version="", architecture="", size=0
+        )
+
+    glance = N(images=lambda **_: [image("ubuntu-24.04-kube-v1.33.12"), image("ubuntu-24.04")])
+    monkeypatch.setattr(ComputeOpenStack, "_c", lambda _: N(image=glance))
+    assert [i["nom"] for i in ComputeOpenStack().images()] == ["ubuntu-24.04"]

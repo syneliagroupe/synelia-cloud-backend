@@ -259,6 +259,10 @@ class ComputeOpenStack(ComputeSimule):
                 # filtré ci-dessus pour la même raison (constaté en direct : elle apparaissait
                 # dans le catalogue images à côté d'ubuntu-24.04).
                 continue
+            if "-kube-" in (i.name or ""):
+                # Image de nœud Magnum/Cluster API : publique elle aussi, et prise à tort pour
+                # l'Ubuntu d'une passerelle VPN sur un vrai OpenStack.
+                continue
             out.append(
                 {
                     "id": i.id,
