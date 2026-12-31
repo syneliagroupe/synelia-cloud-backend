@@ -190,7 +190,7 @@ def main() -> int:
 
     code, hebs = _req("GET", "/web/hebergements", token=token, org_id=org_id)
     hid = None
-    for h in (hebs.get("donnees") or [] if isinstance(hebs, dict) else []):
+    for h in hebs.get("donnees") or [] if isinstance(hebs, dict) else []:
         if h.get("domaine") == DOMAIN:
             hid = h["id"]
             break
@@ -244,13 +244,17 @@ def main() -> int:
             org_id=org_id,
         )
         tid = None
-        for t in (travs.get("donnees") or [] if isinstance(travs, dict) else []):
+        for t in travs.get("donnees") or [] if isinstance(travs, dict) else []:
             if DOMAIN in (t.get("label") or ""):
                 tid = t.get("id")
                 break
         if tid:
             code, travail = _req("POST", f"/travaux/{tid}/relance", token=token, org_id=org_id)
-            print("drive relance", code, travail.get("statut") if isinstance(travail, dict) else travail)
+            print(
+                "drive relance",
+                code,
+                travail.get("statut") if isinstance(travail, dict) else travail,
+            )
             if code in (200, 202) and isinstance(travail, dict):
                 _attendre_travail(token, org_id, travail, "drive")
 
@@ -270,7 +274,9 @@ def main() -> int:
                 "site": {"hote": apex, "type": "statique", "ssl": True},
             },
         )
-        print("site statique", code, travail.get("statut") if isinstance(travail, dict) else travail)
+        print(
+            "site statique", code, travail.get("statut") if isinstance(travail, dict) else travail
+        )
         if code == 202:
             _attendre_travail(token, org_id, travail, "site-statique")
 
@@ -295,7 +301,9 @@ def main() -> int:
         if code == 202:
             _attendre_travail(token, org_id, travail, "wordpress")
 
-    entree_sh = os.path.join(os.path.dirname(__file__), "..", "dev01", "install-vps-web-entree-domaine.sh")
+    entree_sh = os.path.join(
+        os.path.dirname(__file__), "..", "dev01", "install-vps-web-entree-domaine.sh"
+    )
     if os.path.isfile(entree_sh) and os.environ.get("SKIP_DEV01_APACHE") != "1":
         import subprocess
 
@@ -309,7 +317,7 @@ def main() -> int:
     print(f"WordPress    : https://{blog}/")
     print(f"Nextcloud    : https://drive.{DOMAIN}/")
     print(f"Hébergement  : {hid}")
-    print(f"Portail      : app.cloud.dev01.ovh.smile.ci → Web Cloud")
+    print("Portail      : app.cloud.dev01.ovh.smile.ci → Web Cloud")
     return 0
 
 

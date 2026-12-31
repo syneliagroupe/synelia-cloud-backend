@@ -646,7 +646,8 @@ async def modifier_load_balancer(
     p_traefik = await _exiger_socle_lb(
         ctx, corps.model_copy(update={"espaceId": lb.espaceId}), None
     )
-    await depot_lb.exiger_nom_libre(ctx, corps.nom)
+    if corps.nom != lb.nom:
+        await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
     changement = corps.model_dump(mode="json", exclude_none=True)
     if "cibles" in changement:

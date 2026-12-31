@@ -4,6 +4,7 @@ derrière le répartiteur Traefik de la zone (pilotes et secrets remplacés par 
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 
@@ -95,3 +96,16 @@ async def test_hote_partage_un_reseau_par_projet(zone):
     assert zone.secrets["paas_route_svc-a"] == ""
     await hote_pve.supprimer_hote_projet(ctx, a)
     assert zone.faux.scripts[-1].startswith(f"docker network rm {res_a}")
+
+
+def test_compose_ne_laisse_rien_injecter():
+    """Sur l'hôte partagé, l'image et les variables d'un client ne doivent ajouter aucune clé
+    Compose ni fermer le heredoc du script exécuté en root."""
+    image = "nginx\n    privileged: true"
+    env = {"A": f"x\n{hote_pve._FIN}\nrm -rf /", "B": 'a"b: #é', "C": "${HOME}"}
+    compose, _ = s.construire_service_stack_vm(_service("svc-a"), image, env, 80, None, "r")
+    assert hote_pve._FIN not in compose.splitlines()
+    (service,) = yaml.safe_load(compose)["services"].values()
+    assert set(service) == {"image", "restart", "environment", "networks"}
+    assert service["image"] == image
+    assert service["environment"] == [f"A={env['A']}", f"B={env['B']}", "C=$${HOME}"]

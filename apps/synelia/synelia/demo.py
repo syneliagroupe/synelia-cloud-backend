@@ -44,7 +44,10 @@ MOT_DE_PASSE_CLIENTS_DEMO = "Demo!2026"
 @peupleur
 async def clients_de_demo(session: AsyncSession, _org: Organisation, _admin: Utilisateur) -> None:
     from synelia_db.modeles import Membership
+    from synelia_kernel.config import reglages
 
+    if not reglages().graine_demo:
+        return  # mot de passe public : jamais sur une installation qui n'est pas la démo
     from synelia.securite import hacher_mot_de_passe
 
     for nom, secteur, email, personne in CLIENTS_DEMO:

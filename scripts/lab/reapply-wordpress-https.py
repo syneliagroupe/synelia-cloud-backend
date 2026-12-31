@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Lab : reapplique compose + Traefik + wp-config Synelia pour forcer HTTPS WordPress."""
+
 from __future__ import annotations
 
 import asyncio
@@ -13,9 +14,6 @@ ORG_ID = os.environ.get("ORG_ID", "01a0e6a1-f8d6-7e30-b323-9804228763fb")
 async def main() -> int:
     from unittest.mock import MagicMock
 
-    from synelia_db import rls
-    from synelia_db.session import session
-    from synelia_kernel.config import Reglages
     from synelia.deps.contexte import Contexte, Principal
     from synelia.deps.pagination import PageParams
     from synelia.modules.web_hebergement.service import (
@@ -30,6 +28,9 @@ async def main() -> int:
         ip_gestion_hebergement,
         zone_vps_secrets,
     )
+    from synelia_db import rls
+    from synelia_db.session import session
+    from synelia_kernel.config import Reglages
 
     async with session() as db:
         await rls.poser(db, ORG_ID)
@@ -67,7 +68,7 @@ async def main() -> int:
         except Exception:  # noqa: BLE001
             mdp = "unused"
         app = application_pour_site(site.type, site.hote)
-        compose, routage, fichiers = construire_site_stack(
+        compose, routage, _ = construire_site_stack(
             app, site.hote, site.phpVersion or "8.3", mdp, site.id
         )
         sid = _slug_site(site.id)
