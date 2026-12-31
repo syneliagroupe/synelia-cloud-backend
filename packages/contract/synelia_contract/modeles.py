@@ -360,6 +360,12 @@ class Bucket(BaseModel):
         ),
     ]
     nom: str
+    nomReel: Annotated[
+        str | None,
+        Field(
+            description="Nom à donner à un client S3 (aws-cli, rclone) : préfixé, donc différent de `nom`."
+        ),
+    ] = None
     region: Literal["ABJ", "GBM"]
     classe: Literal["chaud", "froid"]
     tailleGo: float
@@ -377,6 +383,10 @@ class ObjectLock1(BaseModel):
 
 
 class Replication1(BaseModel):
+    """
+    À la modification, `null` arrête la réplication.
+    """
+
     cible: Literal["ABJ", "GBM"] | None = None
 
 
@@ -387,7 +397,9 @@ class BucketCreation(BaseModel):
     classe: Literal["chaud", "froid"]
     versioning: bool | None = None
     objectLock: ObjectLock1 | None = None
-    replication: Replication1 | None = None
+    replication: Annotated[
+        Replication1 | None, Field(description="À la modification, `null` arrête la réplication.")
+    ] = None
     accessLogs: bool | None = None
     policy: Literal["prive", "lecture_publique", "json"] | None = None
     policyJson: Annotated[

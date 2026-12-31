@@ -529,3 +529,20 @@ ligne restaurée — pour chacun des 4 moteurs concernés.
   (`virsh domiflist openstack-lab_ctrl1` → source `smile320`, ex. `vnet992`) peut n'être plus
   rattaché au pont. `bridge link | grep vnet992` vide → `ip link set vnet992 master smile320`,
   attendre ~30 s (STP listening → forwarding).
+
+## Stockage objet : réplication vers un second site
+
+Versioning et verrouillage (WORM, mode conformité) n'ont besoin d'aucun réglage. La réplication
+d'un bucket demande une seconde instance RustFS, joignable depuis la première ; sans elle, l'API
+répond `422 non_porte`. À poser sur `api` **et** `worker` :
+
+| Variable | Rôle |
+|---|---|
+| `SYNELIA_MINIO_REPLICATION_URL` | Adresse S3 du second site, vue depuis l'API et la première instance |
+| `SYNELIA_MINIO_REPLICATION_USER` / `_PASSWORD` | Compte administrateur de cette instance |
+| `SYNELIA_MINIO_REPLICATION_SITE` | Site servi, `GBM` par défaut |
+
+RustFS refuse une cible en boucle locale (`127.0.0.1`). MinIO verrouille un bucket à sa création
+seulement, et la réplication n'y est pas prise en charge (l'image n'embarque que `rc`). Ni l'un ni
+l'autre n'écrit de journaux d'accès par bucket : l'API les refuse. Les tests contre un vrai serveur
+sont dans `packages/openstack/tests/test_minio_rustfs_cli.py`, en-tête « Réglages d'un bucket ».
