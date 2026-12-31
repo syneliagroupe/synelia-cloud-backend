@@ -49013,6 +49013,11 @@
             "format": "int64",
             "description": "Montant en FCFA."
           },
+          "avanceDeduite": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Part du total TTC déjà couverte par le prépayé à l’émission. Net à payer : `total` moins ce montant."
+          },
           "devise": {
             "type": "string",
             "enum": [
