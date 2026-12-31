@@ -226,7 +226,26 @@ async def test_consommation_export(client):
     assert b"date" in r.content and b"montant" in r.content
 
 
-async def test_factures(client):
+def _simuler(monkeypatch) -> None:
+    from synelia_kernel.config import reglages
+
+    monkeypatch.delenv("PAYSTACK_SECRET_KEY", raising=False)
+    monkeypatch.setattr(reglages(), "simuler_socles", True)
+
+
+async def _ecritures(org_id: str) -> list[tuple[str, int]]:
+    from sqlalchemy import select
+    from synelia_db.modeles import Ressource
+    from synelia_db.session import fabrique
+
+    async with fabrique()() as s:
+        q = select(Ressource.donnees).where(
+            Ressource.type == "ecriture", Ressource.org_id == org_id
+        )
+        return sorted((d["type"], d["montant"]) for d in (await s.execute(q)).scalars())
+
+
+async def test_factures(client, monkeypatch):
     r = await client.get("/v1/facturation/factures")
     assert r.status_code == 200, r.text
     factures = r.json()["donnees"]
@@ -240,6 +259,13 @@ async def test_factures(client):
     assert r.status_code == 200 and r.headers["content-type"] == "application/pdf"
     assert r.content.startswith(b"%PDF")
 
+    # Rien n'est encaissé par cette route : elle ne solde une facture que dans la démo simulée.
+    r = await client.post(f"/v1/facturation/factures/{fid}/paiement", json={"moyenId": "moyen-x"})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "paiement_en_ligne_requis"
+    r = await client.get(f"/v1/facturation/factures/{fid}")
+    assert r.json()["statut"] == "emise"
+
+    _simuler(monkeypatch)
     r = await client.post(f"/v1/facturation/factures/{fid}/paiement", json={"moyenId": "moyen-x"})
     assert r.status_code == 200, r.text
     assert r.json()["statut"] == "payee"
@@ -263,10 +289,14 @@ async def test_moyens_paiement(client):
     assert r.status_code == 204
 
 
-async def test_prepaye_rechargement(client):
-    r = await client.post(
-        "/v1/facturation/prepaye/rechargement", json={"montant": 25000, "moyenId": "moyen-x"}
-    )
+async def test_prepaye_rechargement(client, monkeypatch):
+    corps = {"montant": 25000, "moyenId": "moyen-x"}
+    r = await client.post("/v1/facturation/prepaye/rechargement", json=corps)
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "paiement_en_ligne_requis"
+    assert await _ecritures(client.org_id) == []
+
+    _simuler(monkeypatch)
+    r = await client.post("/v1/facturation/prepaye/rechargement", json=corps)
     assert r.status_code == 200, r.text
     assert r.json()["statut"] == "credite" and r.json()["solde"] == 25000
 
@@ -427,3 +457,83 @@ async def test_paiement_de_facture_simule(client, monkeypatch):
         if f["id"] == fid
     )
     assert facture["statut"] == "payee"
+
+
+async def test_paiement_verifie_aupres_de_paystack(client, monkeypatch):
+    """Une transaction ne compte qu'une fois, pour son montant exact et en FCFA."""
+    from synelia.modules.facturation import paystack
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test")
+    transactions: dict[str, dict] = {}
+
+    async def verifier(reference):
+        return transactions.get(reference)
+
+    monkeypatch.setattr(paystack, "verifier_aupres_de_paystack", verifier)
+
+    async def payer(reference, montant, **autres):
+        transactions[reference] = {
+            "reference": reference,
+            "status": "success",
+            "currency": "XOF",
+            "channel": "card",
+            "amount": montant * 100,
+            **autres,
+        }
+        r = await client.get(f"/v1/facturation/paystack/verifier/{reference}")
+        assert r.status_code == 200, r.text
+        return r.json()["statut"]
+
+    facture = (await client.get("/v1/facturation/factures")).json()["donnees"][0]
+    fid, total = facture["id"], facture["total"]
+    url = f"/v1/facturation/factures/{fid}/paystack/initier"
+    ref1 = (await client.post(url)).json()["reference"]
+    ref2 = (await client.post(url)).json()["reference"]
+
+    assert await payer(ref1, total, currency="NGN") == "en_attente"
+    assert await payer(ref1, total - 1) == "en_attente"
+    assert await payer(ref1, total, status="abandoned") == "en_attente"
+    assert await _ecritures(client.org_id) == []
+
+    assert await payer(ref1, total) == "payee"
+    assert await payer(ref1, total) == "payee"  # webhook et retour du popup
+    assert await _ecritures(client.org_id) == [("paiement", total)]
+    r = await client.get(f"/v1/facturation/factures/{fid}")
+    assert r.json()["statut"] == "payee" and r.json()["moyen"] == "carte"
+
+    # Payée deux fois : le second versement va au prépayé, une seule fois.
+    assert await payer(ref2, total) == "payee"
+    assert await payer(ref2, total) == "payee"
+    assert await _ecritures(client.org_id) == [("credit", total), ("paiement", total)]
+
+    prepaye = paystack.generer_reference_prepaiement(client.org_id, 5000)
+    assert await payer(prepaye, 50) == "en_attente"
+    assert await payer(prepaye, 5000) == "payee"
+    inconnue = paystack.generer_reference_prepaiement("org-inconnue", 5000)
+    assert await payer(inconnue, 5000) == "en_attente"
+    assert len(await _ecritures(client.org_id)) == 3
+
+
+async def test_ancien_paiement_reverifie_ne_compte_pas_deux_fois(client, monkeypatch):
+    """Les paiements d'avant n'ont que leur ligne d'audit pour porter la référence."""
+    from synelia.audit import journaliser
+    from synelia.modules.facturation import paystack
+    from synelia_db.session import fabrique
+    from synelia_kernel.config import reglages
+
+    fid = (await client.get("/v1/facturation/factures")).json()["donnees"][0]["id"]
+    reference = paystack.generer_reference(client.org_id, fid)
+    async with fabrique()() as s:
+        ctx = paystack._ContexteService(session=s, reglages=reglages(), org_id_force=client.org_id)
+        await journaliser(
+            ctx,
+            action="facture.paiement",
+            cible_type="facture",
+            cible_id=fid,
+            details={"reference": reference},
+        )
+        await s.commit()
+    assert await paystack.enregistrer_paiement(
+        client.org_id, fid, 53100, moyen="carte", reference=reference
+    )
+    assert await _ecritures(client.org_id) == []
