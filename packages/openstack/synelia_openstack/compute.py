@@ -16,7 +16,6 @@ GABARITS = [
         "ramGo": 2,
         "diskGo": 20,
         "famille": "economique",
-        "prixMensuel": 9000,
         "sitesDisponibles": ["ABJ", "GBM"],
     },
     {
@@ -26,7 +25,6 @@ GABARITS = [
         "ramGo": 4,
         "diskGo": 40,
         "famille": "generique",
-        "prixMensuel": 19000,
         "sitesDisponibles": ["ABJ", "GBM"],
     },
     {
@@ -36,7 +34,6 @@ GABARITS = [
         "ramGo": 8,
         "diskGo": 80,
         "famille": "generique",
-        "prixMensuel": 38000,
         "sitesDisponibles": ["ABJ", "GBM"],
     },
     {
@@ -46,7 +43,6 @@ GABARITS = [
         "ramGo": 16,
         "diskGo": 160,
         "famille": "generique",
-        "prixMensuel": 76000,
         "sitesDisponibles": ["ABJ"],
     },
     {
@@ -56,7 +52,6 @@ GABARITS = [
         "ramGo": 8,
         "diskGo": 80,
         "famille": "calcul",
-        "prixMensuel": 64000,
         "sitesDisponibles": ["ABJ"],
     },
     {
@@ -66,7 +61,6 @@ GABARITS = [
         "ramGo": 32,
         "diskGo": 80,
         "famille": "memoire",
-        "prixMensuel": 72000,
         "sitesDisponibles": ["ABJ"],
     },
     {
@@ -76,7 +70,6 @@ GABARITS = [
         "ramGo": 32,
         "diskGo": 200,
         "famille": "gpu",
-        "prixMensuel": 420000,
         "sitesDisponibles": ["ABJ"],
     },
 ]
@@ -252,7 +245,6 @@ class ComputeOpenStack(ComputeSimule):
                     "ramGo": max(1, f.ram // 1024),
                     "diskGo": f.disk,
                     "famille": extra.get("synelia:famille", "generique"),
-                    "prixMensuel": int(extra.get("synelia:prix", f.vcpus * 9500)),
                     "sitesDisponibles": ["ABJ"],
                 }
             )

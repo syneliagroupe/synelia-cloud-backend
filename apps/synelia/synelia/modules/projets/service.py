@@ -136,6 +136,30 @@ async def besoin_projet(ctx: Contexte, projet: m.Projet) -> tuple[int, int, int]
     )
 
 
+async def machine_projet(ctx: Contexte, projet: m.Projet) -> tuple[int, int, int] | None:
+    """Taille facturée de la VM dédiée : celle de sa création ; `None` tant qu'elle n'existe pas."""
+    if projet.cible != "vm":
+        return None
+    sec = await depot_projet.secrets(ctx, projet.id)
+    if not (sec.get("vm_serveur_id") or sec.get("pve_hote_id")):
+        return None
+    # Les VM d'avant ces deux tailles : ce que leurs services demandent.
+    vcpu, _, disque = await besoin_projet(ctx, projet)
+    return (
+        int(sec.get("hote_vcpu") or vcpu),
+        int(sec.get("hote_ram_go") or RAM_MINI_GO),
+        int(sec.get("hote_disque_go") or disque),
+    )
+
+
+def taille_hote(vcpu: int, ram_go: int, disque_go: int) -> dict[str, str]:
+    return {
+        "hote_vcpu": str(vcpu),
+        "hote_ram_go": str(ram_go),
+        "hote_disque_go": str(disque_go),
+    }
+
+
 async def exiger_place(ctx: Contexte, projet: m.Projet, ajout: m.Ressources) -> None:
     """Une VM dédiée naît à la taille de ses premiers services et ne grandit pas ensuite."""
     if projet.cible != "vm":
@@ -484,7 +508,7 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # systématique sur les appels amont). Mêmes gardes ici.
     # Résolus hors de la boucle eux aussi : ce sont deux appels Nova (`images`, `gabarits`).
     image_id = await asyncio.to_thread(web_heb.image_ubuntu)
-    cpu, ram_go, _ = await besoin_projet(ctx, projet)
+    cpu, ram_go, disque_go = await besoin_projet(ctx, projet)
     gabarit_id = await asyncio.to_thread(gabarit_vm_projet, cpu, ram_go)
     srv = await asyncio.to_thread(
         amont_compute().creer_serveur,
@@ -504,7 +528,7 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # orpheline Nova invisible du projet (constaté en direct : Octavia immutable a fait
     # échouer `creer_pool` après une VM déjà créée, secrets jamais posés, VM jamais nettoyée).
     await depot_projet.definir_secrets(
-        ctx, projet.id, {"vm_serveur_id": srv["id"], "hote_ram_go": str(ram_go)}
+        ctx, projet.id, {"vm_serveur_id": srv["id"], **taille_hote(cpu, ram_go, disque_go)}
     )
     await ctx.session.commit()  # au-delà d'un échec : un arrêt du processus aussi
     ip_privee = (

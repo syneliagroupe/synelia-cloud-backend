@@ -589,6 +589,71 @@ async def test_releve_trafic_sans_le_facturer_et_bases_facturees(client, monkeyp
     assert any(x.endswith(" : 3.5 Go") for x in apercu)
 
 
+async def test_projet_sur_sa_machine_drive_et_gabarits(client):
+    """La machine d'un projet se paie à sa taille de création, sans ses services ; un Drive au
+    siège souscrit ; un gabarit s'affiche au prix facturé."""
+    from synelia.modules.projets.service import depot_projet, depot_service, taille_hote
+    from synelia.modules.web_drive.service import construire_drive
+    from synelia.modules.web_drive.service import depot as depot_drive
+
+    async with fabrique()() as s:
+        ctx = contexte_travail(s, Travail(id="x", type="x", org_id=client.org_id, contexte={}))
+
+        async def cout() -> int:
+            return sum(p[f] for p in await metrologie.postes(ctx) for f in metrologie.FAMILLES)
+
+        depart = await cout()
+        projet = m.Projet.model_validate(
+            {
+                "id": nouvel_id(),
+                "nom": "Dédié",
+                "description": "",
+                "icone": "",
+                "espaceId": "espace-test",
+                "cree": maintenant(),
+                "environnements": ["production"],
+                "etiquettes": [],
+                "clusterId": "",
+                "variables": [],
+                "cible": "vm",
+            }
+        )
+        await depot_projet.creer(ctx, projet)
+        assert await cout() == depart  # pas encore de machine
+        await depot_projet.definir_secrets(
+            ctx, projet.id, {"pve_hote_id": "h1", **taille_hote(4, 8, 60)}
+        )
+        service = m.ServiceProjet(
+            id=nouvel_id(),
+            projetId=projet.id,
+            nom="web",
+            type="application",
+            environnement="production",
+            statut="running",
+            ressources=m.Ressources(cpu=2, ramMo=4096, diskGo=30),
+            emplacement=m.Emplacement1(site="ABJ", backend="openstack-abj"),
+            derniereMaj=maintenant(),
+            coutMensuel=0,
+            sieges=m.Sieges(attribues=0, souscrits=0),
+            portConteneur=80,
+        )
+        await depot_service.creer(ctx, service, parent_id=projet.id)
+        machine = metrologie.mensuel(4, 8, 60)
+        assert await cout() - depart == pytest.approx(machine, abs=2)
+
+        drive = construire_drive("facture.test", "pro", 12)
+        await depot_drive.creer(ctx, drive)
+        assert await cout() - depart == pytest.approx(machine, abs=2)  # pas encore livré
+        await depot_drive.modifier(ctx, drive.id, {"actif": True})
+        assert await cout() - depart == pytest.approx(machine + 12 * 1000, abs=2)
+        await s.commit()
+
+    r = await client.get("/v1/projets/synthese")
+    assert r.json()["coutMensuel"] >= machine
+    for g in (await client.get("/v1/catalogue/gabarits")).json():
+        assert g["prixMensuel"] == metrologie.mensuel(g["vcpu"], g["ramGo"], g["diskGo"])
+
+
 async def test_ventilation_suit_l_usage_releve(client):
     """Une ressource disparue garde sa part, sous son application, dans le mois où elle a tourné."""
     ligne = {"espace": "parti", "site": "ABJ", "application": "Ancienne", "vcpu": 1, "ram": 0}
