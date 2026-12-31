@@ -42,6 +42,8 @@ x-env-backend: &env-backend
   SYNELIA_LITELLM_URL: http://litellm:4000
   SYNELIA_LITELLM_MASTER_KEY: ${SYNELIA_LITELLM_MASTER_KEY:?}
   SYNELIA_MINIO_URL: http://minio:9000
+  # Le même stockage vu des hôtes de projets ; vide, les copies des bases de projet y restent.
+  SYNELIA_MINIO_URL_HOTES: ${SYNELIA_MINIO_URL_HOTES:-}
   SYNELIA_MINIO_ROOT_USER: ${SYNELIA_MINIO_ROOT_USER:?}
   SYNELIA_MINIO_ROOT_PASSWORD: ${SYNELIA_MINIO_ROOT_PASSWORD:?}
   # Zimbra global (zimbra/docker-compose.yml, réseau partagé) : amont réel du module web_emails.

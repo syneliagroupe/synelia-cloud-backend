@@ -2867,7 +2867,7 @@ class Scope1(BaseModel):
 
 
 class Destination(BaseModel):
-    type: Literal["local", "autre_site", "immuable"]
+    type: Literal["local", "autre_site", "immuable", "objet"]
     bucketId: str | None = None
 
 
@@ -6308,6 +6308,12 @@ class WebSitesSiteIdPatchRequest(BaseModel):
     racine: str | None = None
     securite: Securite1 | None = None
     statut: Literal["en_ligne", "maintenance"] | None = None
+
+
+class WebSitesSiteIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
 
 
 class WebSitesSiteIdMiseAJourPostRequest(BaseModel):

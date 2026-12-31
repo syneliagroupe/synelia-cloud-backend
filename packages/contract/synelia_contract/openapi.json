@@ -40693,6 +40693,88 @@
         }
       }
     },
+    "/web/sites/{siteId}/identifiants-admin": {
+      "get": {
+        "tags": [
+          "Web Cloud — applications web"
+        ],
+        "operationId": "obtenirIdentifiantsAdminSiteWeb",
+        "summary": "Identifiants administrateur de l’application",
+        "description": "Compte créé à l’installation (PrestaShop, Dolibarr, Moodle). `404` quand l’application demande de créer ce compte à la première visite (WordPress, Ghost…) ; `409` tant que l’installation n’est pas finie.",
+        "x-rbac": "service.admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "siteId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du site web installé.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "site-boutique"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "utilisateur": {
+                      "type": "string",
+                      "example": "admin"
+                    },
+                    "motDePasse": {
+                      "type": "string",
+                      "description": "Mot de passe initial généré à l’installation."
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "Page de connexion de l’application.",
+                      "format": "uri"
+                    }
+                  },
+                  "required": [
+                    "utilisateur",
+                    "motDePasse",
+                    "url"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/web/sites/{siteId}/mise-a-jour": {
       "post": {
         "tags": [
@@ -53168,7 +53250,8 @@
                   "enum": [
                     "local",
                     "autre_site",
-                    "immuable"
+                    "immuable",
+                    "objet"
                   ]
                 },
                 "bucketId": {
@@ -53291,7 +53374,8 @@
                   "enum": [
                     "local",
                     "autre_site",
-                    "immuable"
+                    "immuable",
+                    "objet"
                   ]
                 },
                 "bucketId": {
