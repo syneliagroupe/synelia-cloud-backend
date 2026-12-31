@@ -32,6 +32,7 @@ class SpecEspace:
     vcpu: int
     ram_go: int
     stockage_to: float
+    id: str = ""  # rend uniques les noms posés sur un socle partagé : deux clients, même code
 
 
 @runtime_checkable

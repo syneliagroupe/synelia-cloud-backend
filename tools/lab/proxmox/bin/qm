@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# `qm` à l'échelle de la grappe, pour les essais seulement : `list` voit les machines de tous les
+# nœuds, le reste se joue sur celui qui porte la machine. Sur un nœud seul, rien ne change.
+set -euo pipefail
+machines() { pvesh get /cluster/resources --type vm --output-format json; }
+if [ "$1" = list ]; then
+  echo "VMID NAME STATUS"
+  machines | jq -r '.[] | select(.type=="qemu" and .template!=1) | "\(.vmid) \(.name) \(.status)"'
+  exit
+fi
+id=$(printf '%s\n' "$@" | grep -m1 -E '^[0-9]+$')
+noeud=$(machines | jq -r ".[] | select(.vmid==$id) | .node")
+[ -z "$noeud" ] || [ "$noeud" = "$(hostname -s)" ] && exec /usr/sbin/qm "$@"
+exec ssh -o BatchMode=yes "root@$noeud" "/usr/sbin/qm ${*@Q}"

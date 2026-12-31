@@ -52,6 +52,16 @@ def taille_pool(flavor: str) -> tuple[int, int, int | None] | None:
     return None
 
 
+def taille_pools(pools: list[m.PoolWorkers]) -> tuple[int, int, int]:
+    """(vCPU, RAM Go, disque Go) de tous les nœuds de ces pools."""
+    specs = [_pool_spec(p) for p in pools]
+    return (
+        sum(s.noeuds * s.vcpu for s in specs),
+        sum(s.noeuds * s.ram_go for s in specs),
+        sum(s.noeuds * s.disque_go for s in specs),
+    )
+
+
 def _pool_spec(pool: m.PoolWorkers) -> PoolSpec:
     vcpu, ram, disque = taille_pool(pool.flavor) or (2, 4, None)
     return PoolSpec(
