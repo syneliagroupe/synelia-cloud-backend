@@ -64,17 +64,17 @@ async def declarer_proxmox(c: Any) -> str:
     return socle["id"]
 
 
-async def declarer_openstack(c: Any) -> str:
+async def declarer_openstack(c: Any, code: str = "os-lab", acces: str = "OS_LABO") -> str:
     """L'OpenStack du labo déclaré par le super admin, absent de l'environnement de l'API."""
     e = os.environ
     corps = {
-        "code": "os-lab",
+        "code": code,
         "type": "openstack",
         "site": SITE,
         "connexion": {
-            "url": e["OS_LABO_URL"],
-            "jetonId": e["OS_LABO_ID"],
-            "jetonSecret": e["OS_LABO_SECRET"],
+            "url": e[f"{acces}_URL"],
+            "jetonId": e[f"{acces}_ID"],
+            "jetonSecret": e[f"{acces}_SECRET"],
             "region": "RegionOne",
         },
         "affectation": {"mode": "toutes"},
