@@ -34,15 +34,30 @@ gabarit() { openstack flavor show "$1" >/dev/null 2>&1 ||
 gabarit g1.micro 1 1024 10
 gabarit g1.small 1 2048 10
 gabarit g1.medium 2 2048 20
+gabarit g1.large 2 4096 20 # le palier s2 des bases
 for t in nvme ssd hdd archive; do
   openstack volume type show $t >/dev/null 2>&1 || openstack volume type create $t >/dev/null
 done
 
 if ! openstack image show ubuntu-24.04 >/dev/null 2>&1; then
-  curl -fsSL -o /tmp/ubuntu.img https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img
+  curl -fsSL -o u.img https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img
+  # L'agent invité : les essais y passent leurs commandes, sans clé ni adresse publique.
+  qemu-img convert -O raw u.img u.raw
+  boucle=$(losetup -fP --show u.raw) racine=$(mktemp -d)
+  mount "${boucle}p1" "$racine"
+  mv "$racine/etc/resolv.conf" "$racine/etc/resolv.sav"
+  cp /etc/resolv.conf "$racine/etc/resolv.conf"
+  for d in dev proc sys; do mount --bind /$d "$racine/$d"; done
+  chroot "$racine" sh -c 'apt-get update -q && DEBIAN_FRONTEND=noninteractive \
+    apt-get install -yq --no-install-recommends qemu-guest-agent && apt-get clean'
+  mv "$racine/etc/resolv.sav" "$racine/etc/resolv.conf"
+  umount "$racine"/{dev,proc,sys} "$racine"
+  losetup -d "$boucle"
+  qemu-img convert -c -O qcow2 u.raw u.img
   openstack image create ubuntu-24.04 --public --disk-format qcow2 --container-format bare \
-    --property os_distro=ubuntu --property os_version=24.04 --file /tmp/ubuntu.img >/dev/null
-  rm /tmp/ubuntu.img
+    --property os_distro=ubuntu --property os_version=24.04 \
+    --property hw_qemu_guest_agent=yes --file u.img >/dev/null
+  rm u.raw u.img
 fi
 
 if [ ! -f /root/synelia-lab.env ]; then

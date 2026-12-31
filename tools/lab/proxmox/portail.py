@@ -87,7 +87,7 @@ async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
     await travail(c, r)
     espaces = (await c.get("/espaces?parPage=200")).json()["donnees"]
     esp = next(x for x in espaces if x["code"] == CODE)
-    print("Espace :", esp["backendType"], esp["capacites"])
+    print("Espace :", esp.get("backendType"), esp.get("capacites"))
     return c, esp
 
 
@@ -95,21 +95,22 @@ async def fermer_espace(c: Any, esp: dict) -> None:
     await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": CODE}))
 
 
+async def image(c: Any, esp: dict) -> str:
+    if modele := os.environ.get("PVE_MODELE_LINUX"):
+        return modele
+    liste = (await c.get(f"/catalogue/images?espaceId={esp['id']}")).json()
+    liste = liste["donnees"] if isinstance(liste, dict) else liste
+    return next(i["id"] for i in liste if i["nom"].startswith("ubuntu"))
+
+
 async def essai(app: Any) -> None:
     c, esp = await ouvrir_espace(app)
-    images = await c.get(f"/catalogue/images?espaceId={esp['id']}")
-    print("Images :", images.status_code, images.text[:300])
-    liste = images.json()
-    liste = liste["donnees"] if isinstance(liste, dict) else liste
-    image = os.environ.get("PVE_MODELE_LINUX") or next(
-        i["id"] for i in liste if i["nom"].startswith("ubuntu")
-    )
     r = await c.post(
         "/vms",
         json={
             "espaceId": esp["id"],
             "nom": "web-01",
-            "imageId": image,
+            "imageId": await image(c, esp),
             "vcpu": 1,
             "ramGo": 1,
             "diskGo": 10,

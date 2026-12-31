@@ -1,21 +1,21 @@
-"""Une base managée de bout en bout sur ce Proxmox, par l'API : création, réplica, restauration à un
+"""Une base managée de bout en bout sur le socle du labo, par l'API : création, réplica, restauration à un
 instant, redimensionnement, montée de version, version impossible, suppression. Chaque étape se
 vérifie dans le moteur lui-même, d'une VM à l'autre : le statut du portail ne suffit pas.
 
-`portail.sh bases <moteur> <version> <version suivante>`, sur l'hôte Proxmox. MongoDB et Redis n'ont
+`portail.sh bases <moteur> <version> <version suivante>`. Sur OpenStack, une base en service ne
+change que de palier : la suite est refusée. MongoDB et Redis n'ont
 pas de restauration à un instant ; MongoDB ne change pas de version majeure (`7.0.14 7.0`)."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
 import sys
 import time
 from datetime import UTC, datetime
 from typing import Any
 
-from portail import fermer_espace, ouvrir_espace, principal, travail
+from invites import dans, machines
+from portail import PROXMOX, fermer_espace, ouvrir_espace, principal, travail
 
 MOTEUR, VERSION, SUIVANTE = sys.argv[1:4]
 NOM = "essai-base"
@@ -31,21 +31,9 @@ SANS_SQL = {
 }
 
 
-def hote(*args: str) -> str:
-    return subprocess.run(args, capture_output=True, text=True, check=True).stdout  # noqa: S603
-
-
 def vms() -> dict[str, str]:
-    """Nom → VMID des VM de bases."""
-    lignes = [x.split() for x in hote("qm", "list").splitlines()[1:]]
-    return {x[1]: x[0] for x in lignes if x[1].startswith("db-")}
-
-
-def dans(vmid: str, commande: str) -> str:
-    r = json.loads(
-        hote("qm", "guest", "exec", vmid, "--timeout", "60", "--", "bash", "-c", commande)
-    )
-    return (r.get("out-data", "") + r.get("err-data", "")).strip()
+    """Nom → identifiant des VM de bases."""
+    return {n: i for n, i in machines().items() if n.startswith("db-")}
 
 
 async def essai(app: Any) -> None:
@@ -152,36 +140,45 @@ async def essai(app: Any) -> None:
         sql(primaire, ip, "create table t(id int primary key)")
         inserer(primaire, ip, 1, 2)
     inserer(primaire, ip, 3)
-    t = await modifier(palier="s2", tailleGo=13)
+    t = await modifier(palier="s2", **({"tailleGo": 13} if PROXMOX else {}))
     b = await base()
     vu = dans(
         primaire, "nproc; free -m | sed -n 2p | tr -s ' ' | cut -d' ' -f2; df -BG / | tail -1"
     )
     dire("redimensionnée :", t["statut"], b["palier"], b["tailleGo"], vu.split())
     assert t["statut"] == "done" and b["palier"] == "s2" and b["statut"] == "running", t
-    assert vu.split()[0] == "2" and int(vu.split()[1]) > 3000 and int(vu.split()[3][:-1]) >= 12
+    assert vu.split()[0] == "2" and int(vu.split()[1]) > 3000
+    assert not PROXMOX or int(vu.split()[3][:-1]) >= 12
     assert lire(primaire, ip) == "1 2 3"
 
-    t = await modifier(version=SUIVANTE)
-    b = await base()
-    requete = SANS_SQL.get(MOTEUR, {}).get("version", "select version()")
-    versions = [sql(primaire, a, requete) for a in (ip, ip_r)]
-    dire("montée de version :", t["statut"], b["version"], versions)
-    assert t["statut"] == "done" and all(SUIVANTE in v for v in versions), t
-    inserer(primaire, ip, 4)
-    await asyncio.sleep(3)
-    assert lire(primaire, ip_r) == "1 2 3 4"
+    if PROXMOX:
+        t = await modifier(version=SUIVANTE)
+        b = await base()
+        requete = SANS_SQL.get(MOTEUR, {}).get("version", "select version()")
+        versions = [sql(primaire, a, requete) for a in (ip, ip_r)]
+        dire("montée de version :", t["statut"], b["version"], versions)
+        assert t["statut"] == "done" and all(SUIVANTE in v for v in versions), t
+        inserer(primaire, ip, 4)
+        await asyncio.sleep(3)
+        assert lire(primaire, ip_r) == "1 2 3 4"
 
-    t = await modifier(version="99")
-    b = await base()
-    dire("version impossible :", t["statut"], (t.get("erreur") or {}).get("message"))
-    assert t["statut"] == "rolled_back" and b["statut"] == "running" and b["version"] == SUIVANTE
-    assert lire(primaire, ip) == "1 2 3 4"
+        t = await modifier(version="99")
+        b = await base()
+        dire("version impossible :", t["statut"], (t.get("erreur") or {}).get("message"))
+        assert (
+            t["statut"] == "rolled_back" and b["statut"] == "running" and b["version"] == SUIVANTE
+        )
+        assert lire(primaire, ip) == "1 2 3 4"
+    else:
+        corps = {k: b[k] for k in ("espaceId", "nom", "moteur", "palier")}
+        r = await c.patch(f"/bases/{b['id']}", json={**corps, "version": SUIVANTE})
+        dire("montée de version :", r.status_code, r.json()["erreur"]["message"])
+        assert r.status_code == 422
 
     await travail(c, await c.delete(f"/bases/{b['id']}", params={"confirmation": NOM}))
     assert not vms(), vms()
     await fermer_espace(c, esp)
-    dire(f"OK : {MOTEUR} {VERSION} créée, répliquée, agrandie, passée en {SUIVANTE}.")
+    dire(f"OK : {MOTEUR} {VERSION}.")
 
 
 asyncio.run(principal(essai))

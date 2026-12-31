@@ -5,10 +5,8 @@ deux Espaces. `portail.sh reseau`, en root sur l'hôte Proxmox (qui joue aussi l
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import subprocess
-import time
 from collections import Counter
 from typing import Any
 
@@ -18,14 +16,11 @@ import uvicorn
 IP_HOTE = os.environ["PVE_URL"].split("//")[1].split(":")[0]
 os.environ["SYNELIA_URL_PUBLIQUE"] = f"http://{IP_HOTE}:4000"
 
+from invites import dans_nom as dans  # noqa: E402
+from invites import dire, jusqu_a, machine  # noqa: E402
 from portail import fermer_espace, ouvrir_espace, principal, travail  # noqa: E402
 
-DEBUT = time.monotonic()
 CLE = "cle-de-labo-sans-valeur"
-
-
-def dire(quoi: str, *details: object) -> None:
-    print(f"[{time.monotonic() - DEBUT:5.0f} s] {quoi}", *details, flush=True)
 
 
 def _sh(commande: str) -> str:
@@ -35,48 +30,6 @@ def _sh(commande: str) -> str:
 
 async def sh(commande: str) -> str:
     return await asyncio.to_thread(_sh, commande)
-
-
-async def dans(nom: str, commande: str) -> str:
-    """Dans la VM dont le nom commence par `nom`, par l'agent invité."""
-    vmid = (await sh(f"qm list 2>/dev/null | awk '$2 ~ /^{nom}/ {{print $1}}' | tail -1")).strip()
-    r = await asyncio.to_thread(
-        subprocess.run,
-        ["qm", "guest", "exec", vmid, "--timeout", "60", "--", "bash", "-c", commande],
-        capture_output=True,
-        text=True,
-    )
-    assert r.returncode == 0, f"{nom} ({vmid}) : {r.stderr}"
-    x = json.loads(r.stdout)
-    return (x.get("out-data", "") + x.get("err-data", "")).strip()
-
-
-async def jusqu_a(quoi: str, condition: Any, delai_s: int = 60) -> Any:
-    fin = time.monotonic() + delai_s
-    while True:
-        if vu := await condition():
-            return vu
-        assert time.monotonic() < fin, f"{quoi} : toujours pas après {delai_s} s"
-        await asyncio.sleep(2)
-
-
-async def machine(c: Any, esp: dict, nom: str) -> dict:
-    corps = {"espaceId": esp["id"], "nom": nom, "imageId": os.environ["PVE_MODELE_LINUX"]}
-    await travail(c, await c.post("/vms", json={**corps, "vcpu": 1, "ramGo": 1, "diskGo": 10}))
-    vms = (await c.get(f"/vms?parPage=200&espaceId={esp['id']}")).json()["donnees"]
-    x = next(v for v in vms if v["nom"] == nom)
-
-    async def adressee() -> dict | None:
-        v = (await c.get(f"/vms/{x['id']}")).json()
-        return v if v["ips"] else None
-
-    x = await jusqu_a(f"adresse de {nom}", adressee, 120)
-    await dans(
-        nom,
-        f"mkdir -p /srv/w && echo {nom} >/srv/w/index.html && "
-        "systemd-run --unit=web python3 -m http.server 80 -d /srv/w",
-    )
-    return {"id": x["id"], "ip": x["ips"][0]["adresse"], "nom": nom}
 
 
 async def adresses(c: Any, esp: dict) -> None:
