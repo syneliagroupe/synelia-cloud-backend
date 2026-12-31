@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import timedelta
 from typing import Any
 
@@ -17,7 +18,7 @@ from synelia_kernel.ids import jeton_opaque, nouvel_id, prefixe_lisible
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
-from synelia.securite import hacher_jeton, politiques_securite
+from synelia.securite import hacher_jeton, ip_autorisee, politiques_securite
 
 router = APIRouter(prefix="/securite", tags=["Sécurité & accès"])
 
@@ -226,6 +227,31 @@ async def rotationner_cle_api(
     return {"cle": cle_contrat(c), "secret": secret}
 
 
+def _refuser_ip_qui_exclut_l_auteur(ctx: Contexte, restriction: dict[str, Any]) -> None:
+    """La restriction s'applique dès la requête suivante : une liste vide, illisible ou sans
+    l'adresse de son auteur le mettrait dehors sans moyen de revenir en arrière."""
+    for plage in restriction.get("plages", []):
+        try:
+            ipaddress.ip_network(plage["cidr"], strict=False)
+        except ValueError as e:
+            raise erreurs.validation(
+                f"« {plage['cidr']} » n'est pas une plage d'adresses valide.",
+                {"restrictionIp": "Plage invalide."},
+            ) from e
+    if not restriction.get("actif"):
+        return
+    p = ctx.principal
+    if p and p.est_admin_plateforme and restriction.get("appliqueAuxAdmins") is False:
+        return
+    portee = "api" if p and p.cle_api_id else "portail"
+    if not ip_autorisee(ctx.ip, restriction.get("plages", []), portee):
+        raise erreurs.validation(
+            f"Votre adresse actuelle ({ctx.ip}) n'est dans aucune plage autorisée : vous perdriez "
+            "l'accès aussitôt. Ajoutez-la d'abord.",
+            {"restrictionIp": f"Ajoutez une plage qui contient {ctx.ip}."},
+        )
+
+
 @router.get("/politiques", response_model=m.PolitiquesSecurite, response_model_exclude_none=True)
 async def obtenir_politiques_securite(
     ctx: Contexte = Depends(exige("sso.configure", lecture=True)),
@@ -243,6 +269,7 @@ async def modifier_politiques_securite(
     o = await _org(ctx)
     actuelles = politiques_contrat(o)
     nouvelles = corps.model_dump(mode="json", exclude_none=True)
+    _refuser_ip_qui_exclut_l_auteur(ctx, nouvelles.get("restrictionIp", {}))
     o.politiques = nouvelles
     sessions_invalidees = 0
     if actuelles.get("session", {}).get("dureeMaxMin") != nouvelles.get("session", {}).get(
@@ -414,6 +441,13 @@ async def obtenir_configuration_sso(
 async def modifier_configuration_sso(
     corps: m.ConfigurationSso, ctx: Contexte = Depends(exige("sso.configure"))
 ) -> Any:
+    if corps.actif:
+        # Rien n'échange encore de jeton avec un annuaire (`POST /auth/sso/callback`).
+        raise erreurs.validation(
+            "La fédération d'identité n'est pas encore disponible : la configuration peut être "
+            "préparée, pas activée.",
+            {"actif": "Pas encore disponible."},
+        )
     o = await _org(ctx)
     actuelles = o.sso or {}
     nouvelles = corps.model_dump(mode="json", exclude_none=True)

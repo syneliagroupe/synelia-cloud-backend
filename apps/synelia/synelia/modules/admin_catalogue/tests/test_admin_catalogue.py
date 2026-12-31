@@ -164,6 +164,11 @@ async def test_modele_applicatif(client):
     r = await client.put("/v1/admin/modeles/wordpress", json=modele)
     assert r.status_code == 200, r.text
     assert r.json()["slug"] == "wordpress"
+    # Réécrite deux fois, et c'est elle que voit le client.
+    r = await client.put("/v1/admin/modeles/wordpress", json={**modele, "version": "6.6"})
+    assert r.status_code == 200, r.text
+    r = await client.get("/v1/modeles", params={"q": "wordpress"})
+    assert [x["version"] for x in r.json()["donnees"]] == ["6.6"]
 
 
 async def test_cycle_facturation(client):

@@ -9,16 +9,21 @@ from sqlalchemy import select, update
 from synelia_contract import rbac
 from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, SessionAuth, Utilisateur
+from synelia_kernel.chiffrement import chiffrer
 from synelia_kernel.config import reglages
 from synelia_kernel.dates import dans, depuis_iso, maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
+from synelia.audit import journaliser
 from synelia.securite import (
     emettre_acces,
     hacher_jeton,
+    hacher_mot_de_passe,
+    nouveau_secret_totp,
     politiques_securite,
     role_effectif_equipe,
     roles_par_org,
+    uri_totp,
 )
 
 DEFI_MFA_DUREE_S = 300
@@ -180,12 +185,17 @@ async def ouvrir_session(
     if mfa_validee:
         await appliquer_session_unique(session, s)
     if not mfa_validee:
-        return {
+        rep = {
             "expiresIn": DEFI_MFA_DUREE_S,
             "mfaRequis": True,
             "defiMfa": s.mfa_defi,
             "utilisateur": utilisateur_contrat(u),
         }
+        # L'organisation impose un second facteur que le compte n'a pas encore : sans de quoi
+        # le créer ici, son membre ne pourrait plus jamais entrer.
+        if not u.mfa_active:
+            rep["enrolementMfa"] = preparer_mfa(u)
+        return rep
     acces = emettre_acces(
         {"sub": u.id, "org": org, "role": role, "sid": s.id, "emprunt": emprunt}, duree_s
     )
@@ -223,6 +233,44 @@ def mfa_echecs(u: Utilisateur) -> dict[str, Any]:
     if e and depuis_iso(e["depuis"]) > maintenant() - timedelta(seconds=MFA_ECHECS_FENETRE_S):
         return e
     return {"nombre": 0, "depuis": maintenant().isoformat()}
+
+
+def preparer_mfa(u: Utilisateur) -> dict[str, Any]:
+    """Secret et codes de secours neufs, en attente dans `preferences` : rien ne change pour le
+    compte avant un premier code valide (`/moi/mfa/confirmation` ou `/auth/mfa`)."""
+    secret = nouveau_secret_totp()
+    codes = [jeton_opaque(6)[:10] for _ in range(8)]
+    u.preferences = {
+        **(u.preferences or {}),
+        "mfa_en_attente": {
+            "secret_chiffre": chiffrer(secret),
+            "codes_secours_hash": [hacher_mot_de_passe(c) for c in codes],
+        },
+    }
+    return {"secret": secret, "urlOtpauth": uri_totp(secret, u.email), "codesSecours": codes}
+
+
+def sans_mfa(u: Utilisateur) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in (u.preferences or {}).items()
+        if k not in ("mfa_en_attente", "codes_secours_hash")
+    }
+
+
+async def activer_mfa(ctx, u: Utilisateur) -> None:
+    """Le second facteur en attente devient celui du compte."""
+    attente = (u.preferences or {})["mfa_en_attente"]
+    u.mfa_secret_chiffre = attente["secret_chiffre"]
+    u.mfa_active = True
+    u.preferences = {**sans_mfa(u), "codes_secours_hash": attente["codes_secours_hash"]}
+    await journaliser(
+        ctx,
+        action="compte.mfa_activee",
+        acteur=(u.id, u.email),
+        cible_type="utilisateur",
+        cible_id=u.id,
+    )
 
 
 async def mfa_exigee(session, u: Utilisateur, org_id: str | None) -> bool:
