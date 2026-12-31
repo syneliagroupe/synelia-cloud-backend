@@ -69,7 +69,7 @@ async def essai(app: Any) -> None:
     echeance = depuis_iso(plan["prochaineExecution"])
     await passer(echeance + timedelta(minutes=5))
     [p1] = await points(c)
-    dire("copie planifiée :", p1["statut"], p1["tailleGo"], "Go", await archives())
+    dire("copie planifiée :", p1, await archives())
     assert p1["resourceId"] == vm["id"] and len(await archives()) == len(deja) + 1
 
     pra = {
