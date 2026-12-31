@@ -291,6 +291,7 @@ async def publier_route(ctx: Contexte, route_id: str, hote: str, ip: str) -> Non
     if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", hote) or ".." in hote:
         raise erreurs.conflit(f"Nom d'hôte invalide : « {hote} ».", code="hote_invalide")
     cle = f"paas_route_{route_id}"
+    await _ecrire_zone(ctx, {})  # verrou : un même nom ne se prend pas deux fois
     for k, v in (await _zone(ctx)).items():
         if not v or k == cle or not k.startswith("paas_route_"):
             continue
@@ -307,6 +308,8 @@ async def retirer_route(ctx: Contexte, service_id: str) -> None:
 async def ouvrir_sftp(ctx: Contexte, hebergement_id: str, ip: str) -> tuple[str, int]:
     """(hôte public, port) du SFTP d'un hébergement : un port TCP de l'entrée lui est réservé."""
     zone = await assurer_entree(ctx)
+    await _ecrire_zone(ctx, {})  # verrou : deux hébergements ne prennent pas le même port
+    zone = {**zone, **await _zone(ctx)}
     cle = f"sftp_route_{hebergement_id}"
     if zone.get(cle):
         port = int(zone[cle].split(" ")[0])

@@ -148,3 +148,25 @@ def test_executer_tache(monkeypatch, reussit):
     assert volumes == [("ns", "svc-a-copies", ["svc-a-copies"], 10)]
     assert job.spec.template.metadata.labels == {"app": job.metadata.name}
     assert job.spec.backoff_limit == 0 and job.spec.template.spec.restart_policy == "Never"
+
+
+def test_journaux_rend_des_lignes(monkeypatch):
+    """Le vrai client, sur une réponse de cluster : il rendait « b'…\\n' » d'un seul tenant."""
+    import json
+
+    import urllib3
+    from kubernetes import client
+
+    def repondre(self, methode, url, **_k):
+        pod = {"metadata": {"name": "p", "creationTimestamp": "2026-12-31T17:00:00Z"}}
+        corps = "2026-12-31T17:00:01Z prêt\n2026-12-31T17:00:02Z écoute\n"
+        if not url.partition("?")[0].endswith("/log"):
+            corps = json.dumps({"items": [pod]})
+        return urllib3.HTTPResponse(body=corps.encode(), status=200, preload_content=True)
+
+    monkeypatch.setattr(urllib3.PoolManager, "request", repondre)
+    monkeypatch.setattr(K8sWorkloadReel, "_api_client", lambda _: client.ApiClient())
+    assert K8sWorkloadReel().journaux("ns", "svc", 5).splitlines() == [
+        "2026-12-31T17:00:01Z prêt",
+        "2026-12-31T17:00:02Z écoute",
+    ]
