@@ -46,6 +46,7 @@ from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
+_ATTENTE_SYSTEME_S = 600  # premier démarrage sans réseau : cloud-init attend longtemps
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
@@ -366,8 +367,9 @@ class VmProxmox(_Pve):
         fin = time.monotonic() + _ATTENTE_TACHE_S
         attendus: set[str] | None = None
         while True:
-            taches = self._api("GET", f"/nodes/{n}/tasks", source="active", typefilter="qmclone")
-            actifs = {t["upid"] for t in taches or []}
+            taches = self._api("GET", f"/nodes/{n}/tasks", source="active")
+            # `qmrestore` : la copie qu'un exercice de reprise essaie.
+            actifs = {t["upid"] for t in taches or [] if t.get("type") in ("qmclone", "qmrestore")}
             attendus = actifs if attendus is None else attendus & actifs
             if not attendus:
                 break
@@ -452,6 +454,72 @@ class VmProxmox(_Pve):
             pool=self.cfg.pool,
         )
         self._tache("POST", self._qemu(vm_id) + "/status/start")
+
+    def essayer_copie(self, vm_id: str, instantane_id: str) -> bool:
+        n = self.cfg.noeud
+        vmid = int(self._api("GET", "/cluster/nextid"))
+        essai = f"{n}/{vmid}"
+        nom = f"essai-reprise-{vmid}"
+        marque = marque_courante.get()
+        description = f"{_MARQUE}{marque}" if marque else None
+        try:
+            if ":" in instantane_id:
+                self._tache(
+                    "POST",
+                    f"/nodes/{n}/qemu",
+                    vmid=vmid,
+                    archive=instantane_id,
+                    unique=1,  # ni l'adresse MAC ni l'identité de l'original
+                    storage=self.cfg.stockage,
+                    pool=self.cfg.pool,
+                    name=nom,
+                    description=description,
+                )
+            else:
+                self._tache(
+                    "POST",
+                    self._qemu(vm_id) + "/clone",
+                    newid=vmid,
+                    snapname=instantane_id,
+                    name=nom,
+                    full=1,
+                    storage=self.cfg.stockage,
+                    pool=self.cfg.pool,
+                    description=description,
+                )
+            conf = self._api("GET", self._qemu(essai) + "/config") or {}
+            # Sans carte réseau : la copie ne doit ni répondre à la place de l'original, ni
+            # rejouer ses envois (courriels, tâches planifiées vers d'autres systèmes).
+            cartes = ",".join(k for k in conf if re.fullmatch(r"net\d+", k))
+            self._api("PUT", self._qemu(essai) + "/config", onboot=0, delete=cartes or None)
+            self._tache("POST", self._qemu(essai) + "/status/start")
+            # Sans agent invité, rien ne dit ce que fait le système.
+            vivante = bool(re.match(r"(enabled=)?1\b", str(conf.get("agent") or "")))
+            if vivante:
+                self._attendre_agent(essai)
+        except Exception:
+            try:
+                self.supprimer(essai)
+            except Exception:  # noqa: BLE001, S110 — l'erreur d'origine prime ; l'appelant purge
+                pass
+            raise
+        self.supprimer(essai)
+        return vivante
+
+    def _attendre_agent(self, vm_id: str) -> None:
+        fin = time.monotonic() + _ATTENTE_SYSTEME_S
+        while True:
+            try:
+                self._api("POST", self._qemu(vm_id) + "/agent/ping")
+                return
+            except erreurs.AppError as exc:
+                if exc.statut == 404:
+                    raise
+                if time.monotonic() > fin:
+                    raise erreurs.amont_indisponible(
+                        "proxmox", "La copie démarre, mais son système ne répond pas."
+                    ) from None
+            time.sleep(5)
 
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
         if ":" in instantane_id:

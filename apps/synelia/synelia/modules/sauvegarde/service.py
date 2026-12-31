@@ -300,7 +300,7 @@ async def _copier(
         await noter(copie)
 
 
-async def _copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
+async def copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
     if copie.get("image_id"):
         espace_id, sid = await _machine(ctx, copie["cible_id"])
         p = await pilote_vm(ctx, espace_id)
@@ -446,7 +446,7 @@ class ExecuteurSauvegarde(Executeur):
             return f"{message} En échec : {' ; '.join(echecs)}" if echecs else message
         if index == 2:  # noqa: PLR2004
             for copie in copies.values():
-                if not await _copie_presente(ctx, copie):
+                if not await copie_presente(ctx, copie):
                     raise erreurs.conflit(
                         f"La copie de {copie['cible_nom']} est introuvable sur le socle.",
                         code="copie_introuvable",
@@ -506,7 +506,7 @@ class ExecuteurVerification(Executeur):
         if index != 0:
             return None
         point = await points.obtenir(ctx, travail.cible_id or "")
-        presente = await _copie_presente(ctx, await copie_du_point(ctx, point))
+        presente = await copie_presente(ctx, await copie_du_point(ctx, point))
         await points.modifier(ctx, point.id, {"verifie": presente})
         if not presente:
             raise erreurs.conflit(
@@ -586,7 +586,7 @@ class ExecuteurRestauration(Executeur):
         point = await points.obtenir(ctx, restauration.pointId)
         copie = await copie_du_point(ctx, point)
         if index == 0:
-            if not await _copie_presente(ctx, copie):
+            if not await copie_presente(ctx, copie):
                 raise erreurs.conflit(
                     "Aucune copie utilisable sur le socle pour ce point : rien à restaurer.",
                     code="copie_introuvable",

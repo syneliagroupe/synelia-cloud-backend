@@ -119,6 +119,11 @@ class VmSimulee:
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         self._instantanes.pop(instantane_id, None)
 
+    def essayer_copie(self, vm_id: str, instantane_id: str) -> bool:
+        self._joindre(vm_id)
+        self.restaurer(vm_id, instantane_id)  # refuse une copie inconnue
+        return True
+
     def console(self, vm_id: str) -> str:
         self._joindre(vm_id)
         return f"https://console.synelia.cloud/novnc/{vm_id}"

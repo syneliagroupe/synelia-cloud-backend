@@ -110,6 +110,9 @@ class VmOpenStack:
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         self._nova.supprimer_image(instantane_id)  # un instantané Nova est une image Glance
 
+    def essayer_copie(self, vm_id: str, instantane_id: str) -> bool:
+        return self._nova.essayer_image(vm_id, instantane_id)
+
     def console(self, vm_id: str) -> str:
         return self._nova.console(vm_id)
 
