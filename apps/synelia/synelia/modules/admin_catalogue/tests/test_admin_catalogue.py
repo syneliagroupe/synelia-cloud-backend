@@ -1,6 +1,9 @@
 """Admin catalogue : offres, familles, fiches de service, modèles, cycle de facturation plateforme."""
 
 from synelia.modules.admin_catalogue.service import CATALOGUE_REEL
+from synelia_db.modeles import Ressource
+from synelia_db.session import fabrique
+from synelia_kernel import courriel
 
 
 async def test_catalogue_reel_semé(client):
@@ -192,33 +195,47 @@ async def test_impayes(client):
     assert r.json()["echecs"] == 1
 
 
-async def test_relance_sur_facture_reelle(client):
-    """Régression : `facture.relances` n'a jamais existé sur le modèle `Facture` — accéder à
-    cet attribut levait une `AttributeError`, interceptée par un `except Exception` trop large,
-    si bien que relancer une facture réellement impayée échouait toujours silencieusement
-    (`envoyees` restait à 0 quelle que soit la facture ciblée)."""
+async def test_relance_sur_facture_reelle(client, monkeypatch):
+    """La console envoie le numéro : la relance part par courriel, se compte et se relit."""
+    boite: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        courriel, "_envoyer_bloquant", lambda a, sujet, texte, html: boite.append((a, sujet))
+    )
     r = await client.get("/v1/admin/facturation/factures")
-    assert r.status_code == 200, r.text
     facture = next(f for f in r.json()["donnees"] if f["statut"] == "emise")
+    async with fabrique()() as s:
+        ligne = await s.get(Ressource, facture["id"])
+        ligne.donnees = {**ligne.donnees, "echeance": "2026-01-01"}
+        await s.commit()
 
-    r = await client.post(
-        "/v1/admin/facturation/impayes/relances",
-        json={"factures": [facture["id"]], "niveau": "rappel"},
-    )
-    assert r.status_code == 200, r.text
-    assert r.json() == {"envoyees": 1, "echecs": 0}
+    async def relancer(ref: str, niveau: str = "rappel"):
+        return await client.post(
+            "/v1/admin/facturation/impayes/relances", json={"factures": [ref], "niveau": niveau}
+        )
 
-    # Une facture déjà payée n'est pas relancée.
-    r = await client.post(
-        f"/v1/facturation/factures/{facture['id']}/paiement", json={"moyenId": "moyen-x"}
-    )
-    assert r.status_code == 200, r.text
-    r = await client.post(
-        "/v1/admin/facturation/impayes/relances",
-        json={"factures": [facture["id"]], "niveau": "rappel"},
-    )
-    assert r.status_code == 200, r.text
-    assert r.json() == {"envoyees": 0, "echecs": 1}
+    async def compte() -> int:
+        r = await client.get("/v1/admin/facturation/impayes")
+        return next(i for i in r.json()["donnees"] if i["facture"] == facture["numero"])["relances"]
+
+    # Sans compte SMTP rien ne part : l'écran le dit, et rien n'est compté.
+    r = await relancer(facture["numero"])
+    assert r.status_code == 424 and not boite and await compte() == 0, r.text
+
+    monkeypatch.setenv(courriel.ENV_HOTE, "smtp.invalid")
+    monkeypatch.setenv(courriel.ENV_UTILISATEUR, "test@invalid")
+    r = await relancer(facture["numero"])
+    assert r.json() == {"envoyees": 1, "echecs": 0}, r.text
+    assert boite and all(sujet.startswith("Rappel : facture") for _, sujet in boite)
+    r = await relancer(facture["id"], "mise_en_demeure")
+    assert r.json() == {"envoyees": 1, "echecs": 0} and await compte() == 2, r.text
+
+    # Une facture payée n'est pas relancée.
+    async with fabrique()() as s:
+        ligne = await s.get(Ressource, facture["id"])
+        ligne.donnees = {**ligne.donnees, "statut": "payee"}
+        await s.commit()
+    r = await relancer(facture["id"])
+    assert r.json() == {"envoyees": 0, "echecs": 1}, r.text
 
 
 async def test_marges(client):

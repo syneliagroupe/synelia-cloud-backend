@@ -77,16 +77,22 @@ def contexte_pour(ctx: Contexte, org_id: str) -> Contexte:
     return dataclasses.replace(ctx, principal=dataclasses.replace(ctx.principal, org_id=org_id))
 
 
-async def impayes(ctx: Contexte, org_id: str) -> list[m.Impaye]:
-    """Factures émises/impayées en retard d'échéance pour cette organisation — même règle
-    que `/admin/facturation/impayes`, restreinte à `org_id` (les factures sont stockées à
-    portée plateforme : le filtre par organisation se fait sur le champ `orgId`, pas la
-    colonne `Ressource.org_id`)."""
-    depot_f = Depot("facture", m.Facture, plateforme=True)
+async def impayes(ctx: Contexte, org_id: str | None = None) -> list[m.Impaye]:
+    """Factures émises/impayées en retard d'échéance, de toute la plateforme ou d'une seule
+    organisation (les factures se lisent à portée plateforme : le filtre porte sur `orgId`)."""
     aujourdhui = date.today()
+    q = (
+        select(Ressource.parent_id, func.count())
+        .where(Ressource.type == "relance_facture", Ressource.supprime_le.is_(None))
+        .group_by(Ressource.parent_id)
+    )
+    relances = {parent: n for parent, n in (await ctx.session.execute(q)).all()}
+    noms = dict((await ctx.session.execute(select(Organisation.id, Organisation.nom))).all())
     out = []
-    for f in await depot_f.tous(ctx):
-        if f.orgId != org_id or f.statut not in ("emise", "impayee") or not f.echeance:
+    for f in await Depot("facture", m.Facture, plateforme=True).tous(ctx):
+        if org_id and f.orgId != org_id:
+            continue
+        if f.statut not in ("emise", "impayee") or not f.echeance:
             continue
         retard = (aujourdhui - f.echeance).days
         if retard < 0:
@@ -94,12 +100,12 @@ async def impayes(ctx: Contexte, org_id: str) -> list[m.Impaye]:
         out.append(
             m.Impaye(
                 id=f.numero,
-                org=f.orgId,
+                org=noms.get(f.orgId, f.orgId),
                 orgId=f.orgId,
                 facture=f.numero,
                 montant=f.total,
                 echeance=f.echeance,
-                relances=0,
+                relances=relances.get(f.id, 0),
                 retardJours=retard,
                 prochaineAction="mise_en_demeure" if retard >= 15 else "rappel",
             )

@@ -267,19 +267,57 @@ def test_hote_docker(cfg: ConfigProxmox) -> None:
 
 
 def test_kubernetes_k3s(cfg: ConfigProxmox) -> None:
+    """Création en 1.32.2, agrandissement, montée en 1.33.0, module, réduction, retrait."""
     k8s = K8sProxmox(cfg)
-    cl = k8s.creer(SpecCluster("prod", 1, (PoolSpec("w", 1, 1, 2, 12),), cfg.pont, CIDR))
+    spec = SpecCluster("prod", "1.32.2", 1, (PoolSpec("Web", 1, 1, 2, 12),), cfg.pont, CIDR)
+    cl = k8s.creer(spec)["id"]
+    cp = cl.split(";")[0]
+
+    def noeuds() -> dict[str, str]:
+        """Nom → version des nœuds prêts, tels que Kubernetes les voit."""
+        lignes = k8s.executer(cp, "k3s kubectl get nodes --no-headers").splitlines()
+        return {x.split()[0]: x.split()[4] for x in lignes if x.split()[1] == "Ready"}
+
     try:
-        assert k8s.statut(cl["id"]) == "CREATE_COMPLETE"
-        assert "server: https://10.77.0." in (k8s.kubeconfig(cl["id"]) or "")
-        cp = cl["id"].split(";")[0]
-        fin = time.monotonic() + 120
-        while time.monotonic() < fin:
-            noeuds = k8s.executer(cp, "k3s kubectl get nodes --no-headers")
-            if noeuds.count(" Ready") == 2:
-                break
-            time.sleep(5)
-        assert noeuds.count(" Ready") == 2, noeuds
+        assert k8s.statut(cl) == "CREATE_COMPLETE"
+        assert "server: https://10.77.0." in (k8s.kubeconfig(cl) or "")
+        depart = noeuds()
+        assert len(depart) == 2 and set(depart.values()) == {"v1.32.2+k3s1"}, depart
+
+        k8s.executer(cp, "k3s kubectl create deployment essai --image=nginx:alpine --replicas=2")
+        grand = PoolSpec("Web", 2, 1, 2, 12)
+        k8s.regler_pool(cl, spec, grand, ["Web"])
+        k8s.regler_pool(cl, spec, grand, ["Web"])  # rejoué : rien de plus
+        assert len(noeuds()) == 3
+        assert set(depart) < set(noeuds())
+
+        for v_ in ("1.33.0", "1.33.0"):  # rejoué : sans effet
+            k8s.sauvegarder(cl, v_)
+            k8s.monter_maitres(cl, v_)
+            k8s.monter_noeuds(cl, v_)
+        apres = noeuds()
+        assert len(apres) == 3 and set(apres.values()) == {"v1.33.0+k3s1"}, apres
+        k8s.executer(cp, "k3s kubectl rollout status deployment/essai --timeout=180s")
+        with pytest.raises(erreurs.AppError):
+            k8s.monter_maitres(cl, "1.33.99")  # version qui n'existe pas
+        assert noeuds() == apres
+
+        k8s.regler_modules(cl, ["cert-manager"], [])
+        assert "cert-manager" in k8s.executer(cp, "k3s kubectl -n cert-manager get deploy -o name")
+        k8s.regler_modules(cl, [], ["cert-manager"])
+        assert "deployment" not in k8s.executer(
+            cp, "k3s kubectl -n cert-manager get deploy -o name"
+        )
+
+        mesures = k8s.noeuds(cl)
+        assert mesures and len(mesures) == 3 and all(x["statut"] == "ACTIVE" for x in mesures)
+        assert any(x.get("ram") for x in mesures), mesures
+
+        k8s.regler_pool(cl, spec, PoolSpec("Web", 1, 1, 2, 12), ["Web"])
+        assert len(noeuds()) == 2
+        k8s.supprimer_pool(cl, "Web", ["Web"])
+        assert list(noeuds()) == ["prod-cp0"]
+        assert k8s.statut(cl) == "CREATE_COMPLETE"
     finally:
-        k8s.supprimer(cl["id"])
-    assert k8s.statut(cl["id"]) == "DELETE_COMPLETE"
+        k8s.supprimer(cl)
+    assert k8s.statut(cl) == "DELETE_COMPLETE"
