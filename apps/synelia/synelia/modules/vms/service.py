@@ -827,7 +827,14 @@ class ExecuteurVmDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
-            await (await pilote_de_vm(ctx, travail.cible_id or "")).supprimer(sid)
+            p = await pilote_de_vm(ctx, travail.cible_id or "")
+            # Sur OpenStack, un instantané est une image à part, qui survivrait à sa machine.
+            for i in await instantane_depot.tous(ctx, parent_id=travail.cible_id):
+                secrets = await instantane_depot.secrets(ctx, i.id)
+                if image_id := secrets.get("image_id"):
+                    await p.supprimer_instantane(sid, image_id)
+                await instantane_depot.supprimer(ctx, i.id, logique=False)
+            await p.supprimer(sid)
         await _rendre_ips_publiques(ctx, travail.cible_id or "")
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)
 
