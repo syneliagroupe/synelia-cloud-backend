@@ -938,8 +938,10 @@ class VolumeProxmox(_Pve):
                     "Sur ce socle, un volume ne se rattache qu'à la VM qui l'a créé.",
                     "volume_detache",
                 )
-            if ancien := self._emplacement(vm_id, volume_id):
-                self._api("PUT", self._qemu(vm_id) + "/config", delete=ancien)
+            # Ne jamais `delete=unusedN` avant de rattacher : Proxmox détruit alors le disque et
+            # ses données. Poser le volid sur `scsiN` suffit, l'entrée `unusedN` part seule.
+            if (self._emplacement(vm_id, volume_id) or "").startswith("scsi"):
+                return volume_id
             valeur = volume_id
         self._api("PUT", self._qemu(vm_id) + "/config", **{libre: valeur})
         apres = self._api("GET", self._qemu(vm_id) + "/config") or {}

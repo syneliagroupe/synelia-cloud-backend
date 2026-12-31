@@ -51,6 +51,12 @@ async def essai(app: Any) -> None:
             },
         ),
     )
+    t = (await c.post(f"/admin/backends/{socle['id']}/test")).json()
+    print("Test de connexion :", t)
+    assert t["ok"], t
+    # Un socle à pont public pose une passerelle VPN par Espace : il lui faut une plage.
+    r = await c.post(f"/admin/backends/{socle['id']}/plages-ip", json={"cidr": "203.0.113.0/24"})
+    await travail(c, r)
     offre = next(
         o
         for o in (await c.get("/admin/catalogue/offres?parPage=50")).json()["donnees"]

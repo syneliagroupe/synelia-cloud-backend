@@ -186,9 +186,13 @@ def test_volume(cfg: ConfigProxmox, vm: str) -> None:
     assert "2" in pil.executer(vm, disques).split()  # vu à chaud par l'invité
     vol.etendre(volid, 3)
     assert "3" in pil.executer(vm, disques).split()
+    dernier = "$(lsblk -bdno NAME,SIZE | awk '$2==3221225472{print \"/dev/\"$1}')"
+    pil.executer(vm, f"echo donnees | dd of={dernier} conv=notrunc,fsync")
     vol.detacher(volid, vm)
     assert vol.statut_volume(volid) == "available"
     assert vol.attacher(volid, vm) == volid
+    assert vol.attacher(volid, vm) == volid  # déjà attaché : rien à faire
+    assert "donnees" in pil.executer(vm, f"head -c 7 {dernier}")
     vol.detacher(volid, vm)
     vol.supprimer(volid)
     assert vol._emplacement(vm, volid) is None
