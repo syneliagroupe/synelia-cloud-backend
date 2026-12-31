@@ -109,6 +109,13 @@ PLANIFICATIONS = [
         pas_min=5,
         retention=timedelta(days=1),
     ),
+    Planification(
+        "domaines-suivi",
+        "domaine.suivi",
+        "Suivi des commandes et transferts de domaines",
+        pas_min=10,
+        retention=timedelta(days=1),
+    ),
 ]
 
 
@@ -252,6 +259,9 @@ async def apercu(quand: datetime) -> list[str]:
         )
         for org, facture in await cycle.a_emettre(ctx, periode):
             res.append(f"  {org.nom} : {facture['total']} XOF TTC, échéance {facture['echeance']}")
+        res.append("Trafic sortant des VM, relevé sans être facturé :")
+        for org, usage in await cycle.non_facture(ctx, periode):
+            res.append(f"  {org.nom} : {usage['traficSortantGo']} Go")
         jour = prochaines["facturation.relances"].date()
         res.append(f"Relances du {jour} :")
         for f, palier in await cycle.relances_dues(ctx, jour):

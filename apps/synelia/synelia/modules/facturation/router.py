@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response, status
 from synelia_contract import modeles as m
 from synelia_db.modeles import Utilisateur
-from synelia_kernel import courriel, erreurs
+from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
@@ -28,11 +28,20 @@ router = APIRouter(prefix="/facturation", tags=["Facturation"])
 _RE_PERIODE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
 
+def _periode(periode: str | None) -> str:
+    """Le mois demandé, à défaut le mois en cours ; 422 s'il est mal écrit."""
+    if periode and not _RE_PERIODE.match(periode):
+        raise erreurs.validation(
+            "Periode invalide, attendu AAAA-MM.", {"periode": "Format attendu : AAAA-MM."}
+        )
+    return periode or maintenant().strftime("%Y-%m")
+
+
 @router.get("/consommation", response_model=m.Consommation, response_model_exclude_none=True)
 async def obtenir_consommation(
     periode: str | None = None, ctx: Contexte = Depends(exige("invoice.view", lecture=True))
 ) -> Any:
-    return await metrologie.consommation(ctx, periode or maintenant().strftime("%Y-%m"))
+    return await metrologie.consommation(ctx, _periode(periode))
 
 
 @router.post(
@@ -147,6 +156,17 @@ async def obtenir_facture(
     return await Depot("facture", m.Facture).obtenir(ctx, factureId)
 
 
+async def _facture_payable(ctx: Contexte, facture_id: str) -> m.Facture:
+    facture = await Depot("facture", m.Facture).obtenir(ctx, facture_id)
+    if facture.statut == "payee":
+        raise erreurs.conflit("Cette facture est déjà payée.", code="facture_deja_payee")
+    if facture.statut not in paystack.STATUTS_PAYABLES:
+        raise erreurs.conflit("Cette facture n'est pas à régler.", code="facture_non_payable")
+    if facture.devise != "XOF":
+        raise erreurs.non_porte("Le paiement en ligne n'accepte que les factures en FCFA.")
+    return facture
+
+
 @router.post(
     "/factures/{factureId}/paiement",
     response_model=m.FacturationFacturesFactureIdPaiementPostResponse,
@@ -157,52 +177,23 @@ async def payer_facture(
     corps: m.FacturationFacturesFactureIdPaiementPostRequest,
     ctx: Contexte = Depends(exige("payment.update")),
 ) -> Any:  # noqa: N803
-    depot = Depot("facture", m.Facture)
-    facture = await depot.obtenir(ctx, factureId)
-    if facture.statut == "payee":
-        raise erreurs.conflit("Cette facture est déjà payée.", code="facture_deja_payee")
-    await crediter(ctx, ctx.org_id, f"Paiement facture {facture.numero}", facture.total)
-    # `corps.moyenId` pointe un `moyen_paiement` (id opaque) : la facture ne stocke que le
-    # `type` (`Literal` affiché en colonne « Règlement »), résolu ici plutôt que laissé de
-    # côté — sans ça `facture.moyen` restait `None` après tout règlement, quel que soit le
-    # moyen choisi côté écran.
-    moyen_type = None
-    if corps.moyenId:
-        m_paiement = await Depot("moyen_paiement", m.MoyenPaiement).trouver(ctx, corps.moyenId)
-        moyen_type = m_paiement.type if m_paiement else None
-    facture = await depot.definir_statut(ctx, factureId, "payee", moyen=moyen_type)
-    await journaliser(ctx, action="facture.paiement", cible_type="facture", cible_id=factureId)
-    if ctx.principal and ctx.principal.utilisateur_id:
-        u = await ctx.session.get(Utilisateur, ctx.principal.utilisateur_id)
-        if u is not None:
-            await courriel.envoyer(
-                u.email,
-                f"Paiement reçu — facture {facture.numero}",
-                f"Bonjour {u.nom},",
-                [
-                    f"Nous avons bien reçu le paiement de la facture {facture.numero}, "
-                    f"d'un montant de {facture.total} {facture.devise}.",
-                    "Vous pouvez la retrouver à tout moment dans votre espace Facturation.",
-                ],
-                bouton_texte="Voir la facture",
-                bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{factureId}",
-            )
+    facture = await _facture_payable(ctx, factureId)
+    await ctx.session.commit()  # l'enregistrement ouvre sa propre transaction
+    await paystack.regler_en_simulation(paystack.generer_reference(ctx.org_id, facture.id))
+    ctx.session.expire_all()
+    facture = await Depot("facture", m.Facture).obtenir(ctx, factureId)
     return {"facture": facture, "urlRedirection": None, "statut": "payee"}
-
-
-_PDF = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R>>endobj\n4 0 obj<</Length 80>>stream\nBT /F1 14 Tf 60 780 Td (FACTURE {numero}) Tj 0 -20 Td (Total: {total} FCFA) Tj ET\nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF"
 
 
 @router.get("/factures/{factureId}/pdf")
 async def obtenir_pdf_facture(
     factureId: str, ctx: Contexte = Depends(exige("invoice.view", lecture=True))
 ) -> Response:  # noqa: N803
-    facture = await Depot("facture", m.Facture).obtenir(ctx, factureId)
-    pdf = _PDF.format(numero=facture.numero, total=facture.total).encode("latin-1")
+    numero, contenu = await service.pdf_facture(ctx, factureId)
     return Response(
-        content=pdf,
+        content=contenu,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{facture.numero}.pdf"'},
+        headers={"Content-Disposition": f'inline; filename="{numero}.pdf"'},
     )
 
 
@@ -212,9 +203,7 @@ async def initier_paiement_paystack(
 ) -> dict[str, Any]:  # noqa: N803
     """Prépare le popup Inline.js côté client : une référence propre à Synelia (pas celle
     de Paystack), pour retrouver la facture au retour sans dépendre d'un état côté serveur."""
-    facture = await Depot("facture", m.Facture).obtenir(ctx, factureId)
-    if facture.statut == "payee":
-        raise erreurs.conflit("Cette facture est déjà payée.", code="facture_deja_payee")
+    facture = await _facture_payable(ctx, factureId)
     cle_publique = os.environ.get("PAYSTACK_PUBLIC_KEY", "")
     u = await ctx.session.get(Utilisateur, ctx.utilisateur_id) if ctx.utilisateur_id else None
     return {
@@ -265,11 +254,8 @@ async def verifier_paiement_paystack(reference: str) -> dict[str, Any]:
     donnees = await paystack.verifier_aupres_de_paystack(reference)
     if donnees is None:
         raise erreurs.introuvable("Transaction Paystack", reference)
-    confirme = await paystack.traiter_evenement_charge_reussie(donnees)
-    return {
-        "reference": reference,
-        "statut": "payee" if confirme or donnees.get("status") == "success" else "en_attente",
-    }
+    compte = await paystack.traiter_evenement_charge_reussie(donnees)
+    return {"reference": reference, "statut": "payee" if compte else "en_attente"}
 
 
 @router.post("/paystack/webhook", status_code=status.HTTP_200_OK)
@@ -365,15 +351,11 @@ async def recharger_prepaye(
         raise erreurs.validation(
             "Montant invalide.", {"montant": "Doit etre un entier positif raisonnable."}
         )
-    await crediter(ctx, ctx.org_id, f"Rechargement prépayé {corps.montant} FCFA", corps.montant)
-    solde = await service.solde_credit(ctx)
-    await journaliser(
-        ctx,
-        action="prepaye.rechargement",
-        cible_type="organisation",
-        cible_id=ctx.org_id,
-        details={"montant": corps.montant},
+    await ctx.session.commit()  # l'enregistrement ouvre sa propre transaction
+    await paystack.regler_en_simulation(
+        paystack.generer_reference_prepaiement(ctx.org_id, corps.montant)
     )
+    solde = await service.solde_credit(ctx)
     return {"solde": solde, "urlRedirection": None, "statut": "credite"}
 
 
@@ -498,22 +480,8 @@ async def obtenir_ventilation(
     periode: str | None = None,
     ctx: Contexte = Depends(exige("invoice.view", lecture=True)),
 ) -> Any:
-    codes_espace = {e.id: e.code for e in await Depot("espace", m.EspaceCloud).tous(ctx)}
-    lignes: dict[str, int] = {}
-    for p in await metrologie.postes(ctx):
-        if axe == "famille":
-            for famille in ("Calcul", "Stockage", "Réseau"):
-                lignes[famille] = lignes.get(famille, 0) + p[famille]
-            continue
-        if axe == "application":
-            label = p["application"]
-        elif axe == "site":
-            label = p["site"]
-        else:
-            label = codes_espace.get(p["espace"], p["espace"]) or p["application"]
-        label = label or "Général"
-        lignes[label] = lignes.get(label, 0) + p["Calcul"] + p["Stockage"] + p["Réseau"]
-
+    montants = await metrologie.ventilation(ctx, axe, _periode(periode))
+    lignes = {k: round(v) for k, v in montants.items()}
     total = sum(lignes.values())
     if not lignes:
         lignes["Général"] = 0

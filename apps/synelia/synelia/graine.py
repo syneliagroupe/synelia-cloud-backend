@@ -20,7 +20,13 @@ from sqlalchemy import text
 from synelia_kernel.config import reglages
 from synelia_kernel.journal import journal
 
+from synelia.graine_ressources import Profil, garnir, plateforme
+
 log = journal("graine")
+
+SYNELIA = Profil("synelia", "synelia-demo.example", "Portail interne", "Administrateur Synelia")
+KANGA = Profil("kanga", "kanga-distribution.example", "Boutique en ligne", "Awa Koné")
+LAGUNE = Profil("lagune", "clinique-lagune.example", "Prise de rendez-vous", "Yao N'Guessan")
 Client = httpx.AsyncClient
 
 
@@ -85,6 +91,15 @@ async def espace_avec_vm(
 
 
 async def semer(app: Any) -> None:
+    # Les travaux de la graine ne s'attendent pas : la durée simulée des étapes est pour l'écran.
+    duree, reglages().simulation_duree_etape_ms = reglages().simulation_duree_etape_ms, 0
+    try:
+        await _semer(app)
+    finally:
+        reglages().simulation_duree_etape_ms = duree
+
+
+async def _semer(app: Any) -> None:
     c = await client(app, "admin@synelia.cloud", "Synelia!2026")
 
     socles = (await c.get("/admin/backends")).json()["donnees"]
@@ -137,6 +152,10 @@ async def semer(app: Any) -> None:
     await espace_avec_vm(
         lagune, offre, "lagune-dpi", "GBM", "10.40.0.0/24", pve["id"], "lagune-dpi-01"
     )
+    await garnir(c, SYNELIA, "demo-abj", "web-01")
+    await garnir(kanga, KANGA, "kanga-prod", "kanga-erp-01")
+    await garnir(lagune, LAGUNE, "lagune-dpi", "lagune-dpi-01")
+    await plateforme(c, openstack["id"], pve["id"])
     for x in (c, kanga, lagune):
         await x.aclose()
     log.info("graine.posee", clients=["kanga", "lagune"])
