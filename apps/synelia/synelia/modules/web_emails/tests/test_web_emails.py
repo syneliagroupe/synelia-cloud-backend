@@ -1,7 +1,7 @@
 """Messagerie (Web Cloud emails) : activation 202, boîtes 201/409/402, alias, authentification, webmail."""
 
 
-async def test_cycle_messagerie(client_org):
+async def test_cycle_messagerie(client_org, monkeypatch):
     r = await client_org.post(
         "/v1/web/emails", json={"domaine": "exemple.ci", "palier": "pro", "boites": 4}
     )
@@ -38,6 +38,27 @@ async def test_cycle_messagerie(client_org):
         f"/v1/web/emails/{mid}/boites/a@exemple.ci", json={"quotaGo": 8, "mfa": True}
     )
     assert r.status_code == 200 and r.json()["quotaGo"] == 8 and r.json()["mfa"] is True
+
+    # Le statut et le quota partent chez Zimbra, pas seulement en base.
+    from synelia_openstack import zimbra
+
+    recus: list[dict] = []
+    monkeypatch.setattr(
+        zimbra.ZimbraSimule, "maj_boite", lambda self, domaine, adresse, **c: recus.append(c)
+    )
+    r = await client_org.patch(
+        f"/v1/web/emails/{mid}/boites/a@exemple.ci", json={"statut": "suspendue", "quotaGo": 2}
+    )
+    assert r.status_code == 200 and r.json()["statut"] == "suspendue"
+    assert recus == [{"zimbraAccountStatus": "locked", "zimbraMailQuota": str(2 * 1024**3)}]
+
+    # Une adresse hors du domaine ne se crée pas et ne s'ouvre pas.
+    r = await client_org.post(
+        f"/v1/web/emails/{mid}/boites", json={"adresse": "a@ailleurs.ci", "nom": "A"}
+    )
+    assert r.status_code == 422
+    r = await client_org.post(f"/v1/web/emails/{mid}/ouverture", json={"adresse": "a@ailleurs.ci"})
+    assert r.status_code == 404
 
     r = await client_org.put(
         f"/v1/web/emails/{mid}/alias",
