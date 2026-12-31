@@ -98,6 +98,8 @@ async def essai(app: Any) -> None:
             "vcpu": 1,
             "ramGo": 1,
             "diskGo": 10,
+            "ipPubliqueDemandee": True,
+            "hardware": {"scsiControllers": 1, "nics": 2, "usb": False, "secureBoot": False},
         },
     )
     await travail(c, r)
@@ -112,9 +114,26 @@ async def essai(app: Any) -> None:
         if x["ips"]:
             break
         await asyncio.sleep(3)
-    print("VM :", {k: x.get(k) for k in ("statut", "ips", "vcpu", "ramGo", "diskGo")})
+    print("VM :", {k: x.get(k) for k in ("statut", "ips", "hardware", "vcpu", "ramGo", "diskGo")})
     assert x["statut"] == "running" and x["ips"][0]["adresse"].startswith("10.79.0.")
+
+    async def ips() -> list[dict]:
+        return (await c.get("/ips?parPage=200")).json()["donnees"]
+
+    publique = next(i["adresse"] for i in x["ips"] if i["type"] == "publique")
+    ligne = next(i for i in await ips() if i["adresse"] == publique)
+    assert ligne["attachedTo"] == x["id"] and x["hardware"]["nics"] == 2
+    await travail(c, await c.put(f"/vms/{x['id']}/materiel", json={**x["hardware"], "nics": 1}))
+    corps = {"nom": "chaud", "avecMemoire": True}
+    await travail(c, await c.post(f"/vms/{x['id']}/instantanes", json=corps))
+    (snap,) = (await c.get(f"/vms/{x['id']}/instantanes")).json()
+    print("Instantané :", snap)
+    assert snap["avecMemoire"] and snap["tailleGo"] > 0
+    x = (await c.get(f"/vms/{x['id']}")).json()
+    print("VM :", x["statut"], x["ips"], x["hardware"])
+    assert x["hardware"]["nics"] == 1 and len(x["ips"]) == 2
     await travail(c, await c.delete(f"/vms/{x['id']}", params={"confirmation": "web-01"}))
+    assert publique not in {i["adresse"] for i in await ips()}  # rendue avec la machine
     await fermer_espace(c, esp)
     print("OK : Espace et VM créés puis supprimés par le portail.")
 
