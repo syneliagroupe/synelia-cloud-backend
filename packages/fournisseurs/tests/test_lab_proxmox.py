@@ -178,6 +178,34 @@ def test_sauvegarde_vzdump(cfg: ConfigProxmox, vm: str) -> None:
     assert not pil.instantane_utilisable(vm, ref)
 
 
+@pytest.mark.parametrize("archive", [True, False])
+def test_essayer_copie(cfg: ConfigProxmox, vm: str, archive: bool) -> None:
+    """L'exercice de reprise : la copie démarre à côté, sans réseau, et rien n'en reste."""
+    pil = VmProxmox(cfg)
+    ref = pil.sauvegarder(vm, "exercice") if archive else pil.instantane(vm, "exercice")
+
+    def vmids() -> set[int]:
+        return {x["vmid"] for x in pil._api("GET", f"/nodes/{cfg.noeud}/qemu")}
+
+    avant = vmids()
+    vues: list[dict] = []
+    origine = pil._attendre_agent
+
+    def _observer(essai: str) -> None:
+        vues.append(pil._api("GET", pil._qemu(essai) + "/config"))
+        origine(essai)
+
+    pil._attendre_agent = _observer  # type: ignore[method-assign]
+    try:
+        with marquer("lab-essai/1"):
+            assert pil.essayer_copie(vm, ref) is True
+        assert not [k for k in vues[0] if k.startswith("net")]
+        assert "lab-essai/1" in vues[0]["description"]
+        assert vmids() == avant and pil.statut(vm) == v.StatutVm.en_marche
+    finally:
+        pil.supprimer_instantane(vm, ref)
+
+
 def test_pare_feu_et_groupes(cfg: ConfigProxmox, vm: str) -> None:
     pil, res = VmProxmox(cfg), ReseauProxmox(cfg)
     ip = pil._attendre_ip(vm)
