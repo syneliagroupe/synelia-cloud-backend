@@ -53,7 +53,9 @@ def _connexion() -> tuple[str, str]:
     mdp = os.environ.get("SYNELIA_SEED_ADMIN_MOT_DE_PASSE") or os.environ.get("PROBE_MDP", "")
     if not mdp:
         sys.exit("SYNELIA_SEED_ADMIN_MOT_DE_PASSE requis")
-    a = _req("POST", "/auth/connexion", token="", org_id=org, body={"email": admin, "motDePasse": mdp})
+    a = _req(
+        "POST", "/auth/connexion", token="", org_id=org, body={"email": admin, "motDePasse": mdp}
+    )
     e = _req(
         "POST",
         f"/organisations/{org}/emprunt-identite",
@@ -124,11 +126,7 @@ def main() -> int:
     hosts = {s.get("hote"): s for s in (sites.get("donnees") or [])}
 
     resultats: list[tuple[str, str, str, str]] = []
-    retest = {
-        p.strip()
-        for p in os.environ.get("RETEST_APPS", "").split(",")
-        if p.strip()
-    }
+    retest = {p.strip() for p in os.environ.get("RETEST_APPS", "").split(",") if p.strip()}
 
     for prefix, php in APPS:
         hote = f"{prefix}.{DOMAIN}"
@@ -177,7 +175,7 @@ def main() -> int:
                 resultats.append((prefix, hote, "http", f"{code}"))
                 break
             if code == 502 and essai < 5:
-                print(f"  502, nouvel essai dans 20s…")
+                print("  502, nouvel essai dans 20s…")
                 time.sleep(20)
                 continue
             print(f"HTTP {code} — {extrait!r}")

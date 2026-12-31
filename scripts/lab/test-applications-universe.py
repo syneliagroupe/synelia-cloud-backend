@@ -15,12 +15,11 @@ import json
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
-
-import urllib.error
-import urllib.request
 
 API = os.environ.get("API", "http://127.0.0.1:4000/v1").rstrip("/")
 EMAIL = os.environ.get("PROBE_EMAIL", "admin@synelia.cloud")
@@ -99,7 +98,9 @@ def main() -> int:
     # --- Synthèse & zone ---
     code, synthese = _req("GET", "/projets/synthese", token=token, org_id=org)
     steps.append(
-        Step("A-01", "GET /projets/synthese", 200 <= code < 300, f"HTTP {code}", {"corps": synthese})
+        Step(
+            "A-01", "GET /projets/synthese", 200 <= code < 300, f"HTTP {code}", {"corps": synthese}
+        )
     )
 
     code, zone = _req("GET", "/zone-applicative", token=token, org_id=org)
@@ -110,7 +111,11 @@ def main() -> int:
     code, espaces = _req("GET", "/espaces", token=token, org_id=org)
     espace_id = None
     if code == 200 and espaces:
-        donnees = espaces.get("donnees") or espaces if isinstance(espaces, list) else espaces.get("donnees", [])
+        donnees = (
+            espaces.get("donnees") or espaces
+            if isinstance(espaces, list)
+            else espaces.get("donnees", [])
+        )
         if isinstance(espaces, dict):
             donnees = espaces.get("donnees", [])
         for e in donnees:
@@ -167,10 +172,10 @@ def main() -> int:
     sid = None
     travail_svc = None
     if pid:
-        code_svc, services_existants = _req("GET", f"/projets/{pid}/services", token=token, org_id=org)
-        running = [
-            s for s in (services_existants or []) if s.get("statut") == "running"
-        ]
+        code_svc, services_existants = _req(
+            "GET", f"/projets/{pid}/services", token=token, org_id=org
+        )
+        running = [s for s in (services_existants or []) if s.get("statut") == "running"]
         if code_svc == 200 and running:
             sid = running[0]["id"]
             steps.append(
@@ -239,7 +244,9 @@ def main() -> int:
             body={"hote": hote, "serviceId": sid},
         )
         did = domaine.get("id") if code == 201 else None
-        steps.append(Step("A-40", "POST domaine applicatif", code == 201, f"hote={hote} HTTP {code}"))
+        steps.append(
+            Step("A-40", "POST domaine applicatif", code == 201, f"hote={hote} HTTP {code}")
+        )
 
         if did:
             code, _ = _req(
@@ -312,7 +319,7 @@ def main() -> int:
 
     # --- Variables ---
     if pid:
-        code, vars_ = _req(
+        code, _ = _req(
             "PUT",
             f"/projets/{pid}/variables",
             token=token,
@@ -330,12 +337,13 @@ def main() -> int:
             },
         )
         steps.append(Step("A-50", "PUT variables", code == 200, f"HTTP {code}"))
-        code, lues = _req("GET", f"/projets/{pid}/variables", token=token, org_id=org)
-        masque = lues[0].get("valeur") is None if code == 200 and lues else False
+        code, _ = _req("GET", f"/projets/{pid}/variables", token=token, org_id=org)
         steps.append(Step("A-51", "GET variables (secret masqué N/A)", code == 200, f"HTTP {code}"))
 
     # --- Déploiement ---
-    code, env = _req("POST", "/environnements", token=token, org_id=org, body={"nom": f"qa-{suffix}"})
+    code, env = _req(
+        "POST", "/environnements", token=token, org_id=org, body={"nom": f"qa-{suffix}"}
+    )
     env_id = env.get("id") if code == 201 else None
     steps.append(Step("A-10", "POST /environnements", code == 201, f"HTTP {code}"))
     if env_id:
@@ -378,7 +386,7 @@ def main() -> int:
             (f"/projets/{pid}/services/{sid}/journaux", "A-21", "journaux"),
             (f"/projets/{pid}/services/{sid}/metriques", "A-22", "métriques"),
         ]:
-            code, corps = _req("GET", path, token=token, org_id=org)
+            code, _ = _req("GET", path, token=token, org_id=org)
             steps.append(Step(step_id, f"GET {note}", code == 200, f"HTTP {code}"))
 
     # --- Nettoyage ---

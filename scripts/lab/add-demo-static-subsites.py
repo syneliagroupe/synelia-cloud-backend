@@ -46,7 +46,9 @@ def _connexion() -> tuple[str, str]:
     mdp = os.environ.get("SYNELIA_SEED_ADMIN_MOT_DE_PASSE") or os.environ.get("PROBE_MDP", "")
     if not mdp:
         sys.exit("SYNELIA_SEED_ADMIN_MOT_DE_PASSE requis")
-    a = _req("POST", "/auth/connexion", token="", org_id=org, body={"email": admin, "motDePasse": mdp})
+    a = _req(
+        "POST", "/auth/connexion", token="", org_id=org, body={"email": admin, "motDePasse": mdp}
+    )
     e = _req(
         "POST",
         f"/organisations/{org}/emprunt-identite",
@@ -74,9 +76,7 @@ def main() -> int:
     hid = os.environ.get("HEBERGEMENT_ID")
     if not hid:
         hebs = _req("GET", "/web/hebergements", token=token, org_id=org)
-        hid = next(
-            h["id"] for h in (hebs.get("donnees") or []) if h.get("domaine") == DOMAIN
-        )
+        hid = next(h["id"] for h in (hebs.get("donnees") or []) if h.get("domaine") == DOMAIN)
 
     sites = _req("GET", "/web/sites", token=token, org_id=org)
     hosts = {s.get("hote"): s for s in (sites.get("donnees") or [])}
@@ -100,11 +100,7 @@ def main() -> int:
         print("créé", hote)
 
     sites = _req("GET", "/web/sites", token=token, org_id=org)
-    by_host = {
-        s["hote"]: s
-        for s in (sites.get("donnees") or [])
-        if s.get("hebergementId") == hid
-    }
+    by_host = {s["hote"]: s for s in (sites.get("donnees") or []) if s.get("hebergementId") == hid}
 
     comptes = _req("GET", f"/web/hebergements/{hid}/comptes-fichiers", token=token, org_id=org)
     cid = None
