@@ -33,23 +33,26 @@ Tout ce qui dépasse 45 s se lance détaché : `setsid nohup … > journal 2>&1 
 
 ## Trois nœuds
 
-Un play `flexbox` de trois machines `pve1`, `pve2`, `pve3` (chacune comme ci-dessus : 4 vCPU,
-10 Gio, `nestedVirt`), le dépôt cloné et `./installer.sh` passé sur les trois. Puis, sur `pve1` :
+Un play `flexbox` de trois machines `pve1`, `pve2`, `pve3`, `nestedVirt`, 3 vCPU et 5 Gio chacune
+(iximiuz borne un play à 10 vCPU et 16 Gio en tout), un disque système de 30 Gio et un disque vide
+de 45 Gio (`/dev/vdb`, la réserve ZFS). Noyau `6.18-dev` : il porte de quoi compiler les modules
+qui lui manquent. `./installer.sh` sur les trois, puis, sur `pve1` :
 
-    ./grappe.sh monter pve2 pve3     # grappe, EVPN, partage NFS, gabarit et sa copie (~8 min)
-    ./grappe.sh essai                # réseau, isolation, internet, IP publique, migration (~10 min)
-    ./grappe.sh relance              # redémarre un nœud deux fois : VM allumées, puis éteintes (~15 min)
-    ./grappe.sh panne                # éteint le nœud d'une VM et la regarde repartir ailleurs (~5 min)
+    ./modules.sh                     # VRF, softdog et ZFS pour ce noyau (~3 min)
+    ./grappe.sh monter pve2 pve3     # grappe, EVPN, ZFS, sauvegardes, gabarit et sa copie (~3 min)
+    ./grappe.sh essai                # réseau, isolation, internet, migration, instantanés, sauvegarde
+    ./grappe.sh relance              # redémarre un nœud deux fois : VM allumées, puis éteintes
+    ./grappe.sh panne                # éteint le nœud d'une VM et la regarde repartir ailleurs
 
-`pve1` porte le partage NFS qui tient lieu de Ceph : ne pas l'éteindre. **Pas encore joué** : écrit
-contre la documentation et le code de Proxmox 9.3.1, et contre la grappe imitée des tests.
+Les disques des VM vivent sur ZFS, copiés entre nœuds. `pve1` porte en plus le partage NFS des
+sauvegardes : ne pas l'éteindre.
 
 ## Limites
 
 - **2 heures par labo**, non prolongeables : iximiuz borne la virtualisation imbriquée. Rien ne
   survit, on en relance un. N'y mettre aucun secret.
 - 4 vCPU et 10 Gio : deux ou trois petites VM à la fois, un nœud k3s et un worker au plus.
-- Un seul nœud avec `configurer.sh` ; `grappe.sh` en demande trois. Ni Ceph ni ZFS dans les deux cas.
+- Un seul nœud avec `configurer.sh` ; `grappe.sh` en demande trois, sur ZFS. Pas de Ceph.
 - `vmbr1` imite le lien public avec 203.0.113.0/24, joignable depuis l'hôte seulement : pas
   d'entrée depuis Internet, donc pas de certificat ACME ni de client VPN extérieur.
 - Noyau de l'hébergeur, pas celui de Proxmox ; pas de PBS (les archives vont sur `local`).
