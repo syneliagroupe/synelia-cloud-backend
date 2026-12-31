@@ -54,7 +54,7 @@ git fetch -q origin master
 if [ "$(git rev-parse origin/master)" != "$(cat /srv/synelia/api.sha 2>/dev/null)" ]; then
   git reset -q --hard origin/master
   uv sync --frozen
-  systemctl restart synelia-api
+  rm -f /run/synelia/pret; systemctl restart synelia-api
   for _ in $(seq 180); do [ -f /run/synelia/pret ] && break; sleep 1; done
   [ -f /run/synelia/pret ]
   git rev-parse HEAD > /srv/synelia/api.sha
