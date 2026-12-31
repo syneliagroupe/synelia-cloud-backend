@@ -58,7 +58,7 @@ async def reprendre_orphelins(session: Any) -> int:
                 t["message"] = "Interrompu par un redémarrage du worker"
         travail.taches = taches
         index = moteur.point_de_reprise(travail)
-        if ex.cree_serveurs and index < len(taches):
+        if ex.cree_serveurs:  # `terminer` compte pour une étape de plus
             travail.contexte = {**travail.contexte, "etape_interrompue": index}
         if moteur.annulation_demandee(travail):
             travail.contexte = {**travail.contexte, "compensation_due": True}

@@ -766,6 +766,8 @@ class ExecuteurVmSnapshot(Executeur):
     `vm-snapshot-restore-fake-success-bug`). Persisté ici en secret (`image_id`), même motif
     que `serveur_id` sur la VM elle-même et `image_{p.id}` sur `web_backup`."""
 
+    cree_serveurs = True  # une image, purgée par la même marque
+
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         vm = await depot.obtenir(ctx, travail.cible_id or "")
         entre = travail.entree or {}
