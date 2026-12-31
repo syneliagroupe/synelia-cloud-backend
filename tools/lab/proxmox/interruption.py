@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from invites import dire, jusqu_a, machines
-from portail import fermer_espace, image, ouvrir_espace, principal
+from portail import fermer_espace, image, ouvrir_espace, principal, travail
 
 os.environ |= {"SYNELIA_TRAVAUX_WORKER": "true", "SYNELIA_TRAVAUX_EN_LIGNE": "0"}
 BASE = Path(os.environ["SYNELIA_DATABASE_URL"].partition(":///")[2])
@@ -80,13 +80,9 @@ async def essai(app: Any) -> None:
             (x,) = [x for x in liste if x["nom"] == nom]
             assert x["statut"] == "running", x
             r = await c.delete(f"/{chemin}/{x['id']}", params={"confirmation": nom})
-            assert r.status_code < 300, r.text
-
-        async def parties() -> bool:
-            noms = await asyncio.to_thread(machines)
-            return not [n for n in noms if n.startswith(("web-01", "db-"))]
-
-        await jusqu_a("les machines sont supprimées", parties, 180)
+            await travail(c, r)
+        restes = {n for n in machines() if n.startswith(("web-01", "db-"))}
+        assert not restes, restes
         await fermer_espace(c, esp)
         dire("OK : worker tué pendant une VM et une base, rien ne reste et la relance aboutit.")
     finally:
