@@ -7,8 +7,11 @@ services:
       POSTGRES_USER: synelia
       POSTGRES_PASSWORD: synelia
       POSTGRES_DB: synelia
-    ports: ["5432:5432"]
-    volumes: [pgdata:/var/lib/postgresql]
+      SYNELIA_APP_DB_PASSWORD: ${SYNELIA_APP_DB_PASSWORD:-synelia_app}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./tools/postgres/role-applicatif.sh:/docker-entrypoint-initdb.d/role-applicatif.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U synelia"]
       interval: 5s
@@ -16,7 +19,7 @@ services:
 
   valkey:
     image: valkey/valkey:8
-    ports: ["6379:6379"]
+    ports: ["127.0.0.1:6379:6379"]
 
   temporal:
     image: temporalio/auto-setup:1.28
@@ -27,7 +30,7 @@ services:
       POSTGRES_USER: synelia
       POSTGRES_PWD: synelia
       POSTGRES_SEEDS: postgres
-    ports: ["7233:7233"]
+    ports: ["127.0.0.1:7233:7233"]
 
   temporal-ui:
     image: temporalio/ui:2.34.0
@@ -43,7 +46,7 @@ services:
     depends_on: { postgres: { condition: service_healthy } }
     environment:
       SYNELIA_ENV: local
-      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia:synelia@postgres:5432/synelia
+      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia_app:${SYNELIA_APP_DB_PASSWORD:-synelia_app}@postgres:5432/synelia
       SYNELIA_TEMPORAL_ADRESSE: temporal:7233
       SYNELIA_VALKEY_URL: redis://valkey:6379/0
     ports: ["4000:4000"]
@@ -53,7 +56,7 @@ services:
     command: ["worker"]
     depends_on: [api, temporal]
     environment:
-      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia:synelia@postgres:5432/synelia
+      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia_app:${SYNELIA_APP_DB_PASSWORD:-synelia_app}@postgres:5432/synelia
       SYNELIA_TEMPORAL_ADRESSE: temporal:7233
 
   relais-smtp:
@@ -61,7 +64,7 @@ services:
     command: ["relais-smtp"]
     depends_on: { postgres: { condition: service_healthy } }
     environment:
-      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia:synelia@postgres:5432/synelia
+      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia_app:${SYNELIA_APP_DB_PASSWORD:-synelia_app}@postgres:5432/synelia
       SYNELIA_SMTP_RELAIS_HOTE: "0.0.0.0"
       SYNELIA_SMTP_RELAIS_PORT: "587"
       # En local, l'amont est Mailpit (aucune auth, tout est accepté) : pratique pour vérifier
