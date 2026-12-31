@@ -668,3 +668,23 @@ async def test_reconciliation_vm_sans_serveur_id(client, monkeypatch):
     corriger_amont(monkeypatch, vms_service, "VmSimulee", "VmOpenStack", "statut", _interdit)
     r = await client.get(f"/v1/vms/{vid}")
     assert r.status_code == 200 and r.json()["statut"] == "running"
+
+
+async def test_ip_privee_relevee_jamais_inventee(client, monkeypatch):
+    """Proxmox ne rend l'adresse qu'une fois l'agent invité démarré : la VM n'en montre aucune
+    d'ici là (elle en affichait une inventée), puis la lecture la relève."""
+    from dataclasses import replace
+
+    from synelia_fournisseurs.simule import VmSimulee
+
+    creer, connue = VmSimulee.creer, {"ip": None}
+    monkeypatch.setattr(VmSimulee, "est_reel", True)
+    monkeypatch.setattr(
+        VmSimulee, "creer", lambda self, spec: replace(creer(self, spec), ip_privee=None)
+    )
+    monkeypatch.setattr(VmSimulee, "ip_privee", lambda self, vm_id: connue["ip"])
+    vid = await _creer_vm(client, await _espace_demo(client), "vm-sans-ip")
+    assert (await client.get(f"/v1/vms/{vid}")).json()["ips"] == []
+    connue["ip"] = "10.20.0.7"
+    ips = (await client.get(f"/v1/vms/{vid}")).json()["ips"]
+    assert [(i["adresse"], i["type"]) for i in ips] == [("10.20.0.7", "privee")]
