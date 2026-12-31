@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -308,7 +309,7 @@ _SANS_ACCES_TEMPORAIRE = re.compile(
     r"/(?:(?:admin|organisations|auth|moi|support/pieces)(?:/.*)?"
     r"|travaux/[^/]+(?:/relance|/annulation)?|audit/integrite)/?"
 )
-_LECTURES = {"GET", "HEAD", "OPTIONS"}
+LECTURES = {"GET", "HEAD", "OPTIONS"}
 
 
 async def exiger_acces_temporaire(
@@ -358,6 +359,57 @@ async def exiger_acces_temporaire(
         )
 
 
+async def exiger_membre(ctx: Contexte, action: str) -> None:
+    """Ce qui survivrait à un accès temporaire revient aux membres de l'organisation."""
+    p = ctx.principal
+    if (
+        ctx.reglages.acces_temporaire_requis
+        and p is not None
+        and p.est_admin_plateforme
+        and p.org_id not in p.roles_par_org
+    ):
+        raise erreurs.interdit(
+            f"{action} revient à un membre de l'organisation : un accès temporaire se termine, "
+            "il ne laisse pas d'accès permanent.",
+            code="reserve_aux_membres",
+        )
+
+
+# Une taille négative passerait sous le quota et se déduirait de la facture.
+_QUANTITES = {
+    *("cpu", "vcpu", "ramMo", "ramGo", "diskGo", "tailleGo", "stockageGo", "stockageTo"),
+    *("quotaGo", "quotaMo", "quantite", "replicas", "sieges", "siegesSouscrits", "boites"),
+}
+
+
+def _quantites_invalides(corps: Any, chemin: str = "") -> dict[str, str]:
+    if isinstance(corps, list):
+        paires = [(str(i), v) for i, v in enumerate(corps)]
+    elif isinstance(corps, dict):
+        paires = list(corps.items())
+    else:
+        return {}
+    fautes: dict[str, str] = {}
+    for cle, v in paires:
+        ici = f"{chemin}.{cle}" if chemin else cle
+        # `not 0 <= v` écarte aussi NaN, que JSON laisse passer.
+        if cle in _QUANTITES and isinstance(v, int | float) and not 0 <= v <= 10**9:
+            fautes[ici] = "Doit être positif."
+        fautes |= _quantites_invalides(v, ici)
+    return fautes
+
+
+async def _exiger_quantites(request: Request) -> None:
+    if request.method in LECTURES or "json" not in request.headers.get("content-type", ""):
+        return
+    try:
+        fautes = _quantites_invalides(json.loads(await request.body() or b"null"))
+    except (ValueError, RecursionError):  # corps illisible : la route qui l'attend le dira
+        return
+    if fautes:
+        raise erreurs.validation("Quantité invalide.", fautes)
+
+
 async def contexte(
     request: Request,
     session: Annotated[AsyncSession, Depends(_session)],
@@ -392,7 +444,7 @@ async def contexte(
     chemin = request.scope["path"].removeprefix(reglages().prefixe_api)
     if not _SANS_ACCES_TEMPORAIRE.fullmatch(chemin):
         await exiger_acces_temporaire(
-            session, principal, principal.org_id, ecriture=request.method not in _LECTURES
+            session, principal, principal.org_id, ecriture=request.method not in LECTURES
         )
 
     rls.org_id_transaction.set(principal.org_id)
@@ -410,6 +462,7 @@ async def contexte(
     await rls.poser(session, principal.org_id)
     if principal.org_id:
         await _verifier_restriction_ip(session, request, principal)
+    await _exiger_quantites(request)
     request.state.principal = principal
     return Contexte(
         request=request,
