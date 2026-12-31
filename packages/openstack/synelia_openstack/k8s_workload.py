@@ -122,6 +122,9 @@ class K8sWorkloadSimule:
     def attendre_deployment(self, namespace: str, nom: str, attente_s: float = 300.0) -> str | None:
         return None
 
+    def journaux(self, namespace: str, nom: str, lignes: int) -> str:
+        return ""
+
     def supprimer_deployment(self, namespace: str, nom: str) -> None:
         return None
 
@@ -435,6 +438,24 @@ class K8sWorkloadReel(K8sWorkloadSimule):
                     "kubernetes", f"Le déploiement n'est pas devenu disponible ({raison[:300]})."
                 )
             time.sleep(3)
+
+    def journaux(self, namespace: str, nom: str, lignes: int) -> str:
+        """Dernières lignes, datées, du pod le plus récent ; vide tant qu'il n'a pas démarré."""
+        from kubernetes import client as k8s_client
+
+        core = k8s_client.CoreV1Api(self._api_client())
+        try:
+            pods = core.list_namespaced_pod(namespace, label_selector=f"app={nom}").items
+            if not pods:
+                return ""
+            pod = max(pods, key=lambda p: p.metadata.creation_timestamp)
+            return core.read_namespaced_pod_log(
+                pod.metadata.name, namespace, tail_lines=lignes, timestamps=True
+            )
+        except k8s_client.exceptions.ApiException as exc:
+            if exc.status in {400, 404}:  # conteneur en attente de démarrage, pod parti
+                return ""
+            raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
 
     def supprimer_deployment(self, namespace: str, nom: str) -> None:
         from kubernetes import client as k8s_client

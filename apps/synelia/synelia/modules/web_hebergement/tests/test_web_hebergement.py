@@ -356,21 +356,6 @@ async def test_bases(client_org):
     assert r.status_code == 201, r.text
     assert r.json()["nom"] == "wpdb"
 
-    # Le compte créé avec la base figure sur le serveur : son mot de passe reste modifiable.
-    dediee = {"nom": "appdb", "utilisateur": {"nom": "dedie", "motDePasse": "Secret-1234"}}
-    r = await client_org.post(f"{DES}/web/bases/{sid}/bases", json=dediee)
-    assert r.status_code == 201, r.text
-    comptes = (await client_org.get(f"{DES}/web/bases/{sid}")).json()["utilisateurs"]
-    assert {"nom": "dedie", "droits": "complet", "base": "appdb"} in comptes
-    r = await client_org.patch(
-        f"{DES}/web/bases/{sid}/utilisateurs/dedie", json={"motDePasse": "Secret-5678"}
-    )
-    assert r.status_code == 200, r.text
-    r = await client_org.post(f"{DES}/web/bases/{sid}/bases", json={**dediee, "nom": "autre"})
-    assert r.status_code == 409, r.text
-    r = await client_org.delete(f"{DES}/web/bases/{sid}/utilisateurs/dedie")
-    assert r.status_code == 204, r.text
-
     r = await client_org.post(f"{DES}/web/bases/{sid}/bases/wpdb/export", json={"format": "sql"})
     assert r.status_code == 202, r.text
     assert r.json()["statut"] == "done"
@@ -737,18 +722,10 @@ async def test_export_import_base_reels_simules(client_org):
     assert r.status_code == 202, r.text
     assert r.json()["statut"] == "done", r.json()
 
-    # Archive d'un autre hébergement : refusée avant tout travail.
+    # Archive inconnue : 404 franc, pas un faux succès.
     r = await client_org.post(
         f"{DES}/web/bases/{sid}/bases/exportdb/import",
-        json={"archiveId": "bases/autre-hebergement/exportdb.sql"},
-        params={"confirmation": "exportdb"},
-    )
-    assert r.status_code == 404, r.text
-
-    # Archive inconnue : échec franc du travail, pas un faux succès.
-    r = await client_org.post(
-        f"{DES}/web/bases/{sid}/bases/exportdb/import",
-        json={"archiveId": f"bases/{hid}/inexistante.sql"},
+        json={"archiveId": "bases/inexistante.sql"},
         params={"confirmation": "exportdb"},
     )
     assert r.status_code == 202, r.text

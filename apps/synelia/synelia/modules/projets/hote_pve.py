@@ -178,6 +178,10 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     return {**zone, **maj}
 
 
+async def ip_hote(ctx: Contexte, projet: m.Projet) -> str:
+    return (await _lire_hote(ctx, projet))["pve_ip_privee"]
+
+
 async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     """(pilote, hote_id, ip privée) de l'hôte Docker du projet, créé et configuré au besoin.
     L'hôte est inscrit avant sa configuration : un échec laisse de quoi le supprimer."""

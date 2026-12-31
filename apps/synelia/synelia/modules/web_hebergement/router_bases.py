@@ -27,9 +27,6 @@ from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/web/bases", tags=["Web Cloud — bases"])
 
-# `BaseHebergementCreation` et `ServeurBases` ne nomment pas les droits pareil au contrat.
-DROITS_COMPTE = {"tous": "complet", "lecture": "lecture", "lecture_ecriture": "ecriture"}
-
 
 @router.get("", response_model=m.WebBasesGetResponse, response_model_exclude_none=True)
 async def lister_serveurs_bases(
@@ -92,8 +89,6 @@ async def creer_base_hebergement(
     for b in s.bases:
         if b.nom == corps.nom:
             raise erreurs.nom_deja_pris(corps.nom)
-    if corps.utilisateur and any(u.nom == corps.utilisateur.nom for u in s.utilisateurs):
-        raise erreurs.nom_deja_pris(corps.utilisateur.nom)
     # Exécution réelle sur le VPS *avant* persistance : en mode réel, un échec SSH
     # ne laisse jamais une ligne fantôme (424 franc) ; en simulation (`SshSimule`),
     # no-op documenté et la ligne est posée comme avant. Redis n'a pas de bases
@@ -139,22 +134,6 @@ async def creer_base_hebergement(
         s.model_copy(
             update={
                 "bases": [*s.bases, m.Base(nom=base.nom, tailleMo=base.tailleMo, utilise="actif")],
-                # Le compte dédié rejoint la liste du serveur : sans cela, son mot de passe ne
-                # pouvait plus être tourné ni le compte supprimé.
-                "utilisateurs": [
-                    *s.utilisateurs,
-                    *(
-                        [
-                            m.Utilisateur2(
-                                nom=corps.utilisateur.nom,
-                                droits=DROITS_COMPTE[corps.utilisateur.droits or "tous"],
-                                base=base.nom,
-                            )
-                        ]
-                        if corps.utilisateur
-                        else []
-                    ),
-                ],
                 "connexions": m.Connexions1(
                     actives=(s.connexions.actives or 0) + 1,
                     max=(s.connexions.max if s.connexions else 20),
@@ -305,10 +284,6 @@ async def importer_base_hebergement(
     s = await depot_bases.obtenir(ctx, serveurId)
     await depot.obtenir(ctx, s.hebergementId)
     exiger_confirmation(baseNom, confirmation)
-    # Le bucket des archives est commun à la plateforme : seules celles de cet hébergement
-    # se restaurent ici.
-    if not corps.archiveId.startswith(f"bases/{s.hebergementId}/"):
-        raise erreurs.introuvable("Archive", corps.archiveId)
     await journaliser(
         ctx,
         action="bases.base.import",

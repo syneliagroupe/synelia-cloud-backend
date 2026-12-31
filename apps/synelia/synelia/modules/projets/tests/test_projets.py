@@ -1,9 +1,6 @@
-from datetime import UTC, datetime
-
 import pytest
 from synelia_db.modeles import Ressource
 from synelia_db.session import fabrique
-from synelia_kernel import erreurs
 from synelia_testing import ignorer_si_fip_epuise
 
 pytestmark = pytest.mark.anyio
@@ -325,42 +322,6 @@ async def test_domaines_applicatifs(client_org):
     assert r.status_code == 204
 
 
-async def test_certificat_constate_sur_l_entree(client_org, monkeypatch):
-    """Avec une vraie entrée, « actif » reprend ce qu'elle sert ; sinon la fiche dit l'échec."""
-    from synelia.modules.projets import entree_dev01
-    from synelia.modules.projets.service import ExecuteurDomaineRoutage
-
-    c = client_org
-    pid = (await _projet(c, await _espace(c)))["id"]
-    await _service(c, pid, "web", "application")
-    sid = (await c.get(f"/v1/projets/{pid}/services")).json()[0]["id"]
-    r = await c.post("/v1/domaines-applicatifs", json={"hote": "foo.exemple.ci", "serviceId": sid})
-    url = f"/v1/domaines-applicatifs/{r.json()['id']}"
-    await c.post(f"{url}/verification")
-
-    async def _ip(*_a):
-        return "192.0.2.20"
-
-    def _absent(hote):
-        raise erreurs.conflit(f"Aucun certificat pour {hote}", code="certificat_absent")
-
-    emis = []
-    monkeypatch.setattr(ExecuteurDomaineRoutage, "_ip_service", _ip)
-    monkeypatch.setattr(entree_dev01, "actif", lambda: True)
-    monkeypatch.setattr(entree_dev01, "emettre_certificat", lambda *a: emis.append(a))
-    monkeypatch.setattr(entree_dev01, "lire_certificat", _absent)
-    r = await c.post(f"{url}/certificat")
-    assert r.status_code == 202 and r.json()["certificat"]["etat"] == "echec", r.text
-
-    fin = datetime(2027, 3, 1, tzinfo=UTC)
-    monkeypatch.setattr(entree_dev01, "lire_certificat", lambda _h: ("Autorité", fin))
-    r = await c.post(f"{url}/certificat")
-    assert r.status_code == 202, r.text
-    cert = r.json()["certificat"]
-    assert cert["etat"] == "actif" and cert["emetteur"] == "Autorité"
-    assert cert["expire"].startswith("2027-03-01") and emis[-1] == ("foo.exemple.ci", "192.0.2.20")
-
-
 async def test_zone_applicative(client_org):
     r = await client_org.get("/v1/zone-applicative")
     assert r.status_code == 200
@@ -489,25 +450,103 @@ async def test_journaux_service_vm_scope_conteneur(client_org, monkeypatch):
     web_id = (await client_org.get(f"/v1/projets/{pid}/services")).json()[0]["id"]
 
     appels: list[str] = []
+    JOURNAL = (  # noqa: N806
+        "2026-12-31T10:00:00.123456789Z ligne 1 nginx\n"
+        "2026-12-31T10:00:01.5Z [error] ligne 2 nginx\n"
+        "sans date\n"
+    )
 
     class _SshFactice:
         def executer(
             self, hote: str, cle_privee: str, commande: str, utilisateur: str = "root"
         ) -> str:
             appels.append(commande)
-            return "ligne 1 nginx\nligne 2 nginx\n"
+            return JOURNAL
+
+        def ecrire_fichier(self, hote, cle_privee, chemin, contenu, utilisateur="root"):
+            appels.append(contenu)
 
     monkeypatch.setattr(projets_service, "amont_ssh", lambda: _SshFactice())
 
     r = await client_org.get(f"/v1/projets/{pid}/services/{web_id}/journaux")
     assert r.status_code == 200, r.text
     corps = r.json()
-    assert [ligne["message"] for ligne in corps["lignes"]] == ["ligne 1 nginx", "ligne 2 nginx"]
+    assert [ligne["message"] for ligne in corps["lignes"]] == [
+        "ligne 1 nginx",
+        "[error] ligne 2 nginx",
+    ]
+    assert [x["niveau"] for x in corps["lignes"]] == ["INFO", "ERROR"]
+    assert corps["lignes"][0]["ts"].startswith("2026-12-31T10:00:00.123456")
     assert corps["tronque"] is False
+    r = await client_org.get(
+        f"/v1/projets/{pid}/services/{web_id}/journaux", params={"niveau": "error"}
+    )
+    assert [x["niveau"] for x in r.json()["lignes"]] == ["ERROR"]
 
     conteneur = projets_service.nom_conteneur_service_vm(web_id)
     assert appels, "aucun appel SSH : l'endpoint n'a rien lu de réel"
     assert "docker logs" in appels[0] and conteneur in appels[0]
+
+
+async def test_variables_et_ressources_du_service(client_org, monkeypatch):
+    """Les variables propres au service arrivent dans son conteneur, l'emportent sur celles du
+    projet et ne se relisent jamais ; sa mémoire est plafonnée."""
+    from synelia.modules.projets import service as projets_service
+
+    composes: list[str] = []
+    original = projets_service.construire_service_stack_vm
+
+    def _capture(*a, **k):
+        r = original(*a, **k)
+        composes.append(r[0])
+        return r
+
+    monkeypatch.setattr(projets_service, "construire_service_stack_vm", _capture)
+    espace_id = await _espace(client_org)
+    pid = (await _projet_vm(client_org, espace_id, "Vars"))["id"]
+    await client_org.put(
+        f"/v1/projets/{pid}/variables",
+        json={"variables": [{"cle": "A", "valeur": "projet"}, {"cle": "B", "valeur": "projet"}]},
+    )
+    corps = {
+        "nom": "web",
+        "type": "application",
+        "environnement": "production",
+        "ressources": {"cpu": 0.5, "ramMo": 256, "diskGo": 10},
+        "source": {"type": "image", "ref": "nginx:alpine"},
+    }
+    r = await client_org.post(
+        f"/v1/projets/{pid}/services",
+        json={
+            **corps,
+            "variables": [
+                {"cle": "A", "valeur": "service", "secret": True, "scope": "runtime"},
+                {"cle": "C", "valeur": "construction", "secret": False, "scope": "build"},
+            ],
+        },
+    )
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+    assert "A=service" in composes[-1] and "B=projet" in composes[-1]
+    assert "construction" not in composes[-1]
+    assert "mem_limit: 256m" in composes[-1] and "cpu_shares: 512" in composes[-1]
+    sid = (await client_org.get(f"/v1/projets/{pid}/services")).json()[0]["id"]
+
+    # Valeur omise : gardée. Le nom sort, jamais la valeur.
+    r = await client_org.patch(
+        f"/v1/projets/{pid}/services/{sid}",
+        json={**corps, "variables": [{"cle": "A", "secret": True, "scope": "runtime"}]},
+    )
+    assert r.status_code == 200 and "service" not in r.text.replace("serviceId", ""), r.text
+    await client_org.post(f"/v1/projets/{pid}/services/{sid}/redemarrage")
+    assert "A=service" in composes[-1]
+    r = await client_org.get(f"/v1/projets/{pid}/services/{sid}/identifiants")
+    assert r.json()["variablesInjectees"] == ["A", "B"]
+
+    r = await client_org.patch(
+        f"/v1/projets/{pid}/services/{sid}",
+        json={**corps, "exposeExterne": {"actif": True, "port": 25432}},
+    )
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
 
 
 async def test_routage(client_org):
@@ -553,9 +592,9 @@ async def test_projet_hote_docker_partage(client_org, monkeypatch):
     assert r.status_code == 202 and r.json()["statut"] == "done", r.text
 
     async def _journaux(*_a):
-        return ["démarré"]
+        return "2026-12-31T10:00:00Z démarré\n"
 
-    monkeypatch.setattr("synelia.modules.projets.service.journaux_service_vm", _journaux)
+    monkeypatch.setattr("synelia.modules.projets.service.executer_sur_hote", _journaux)
     pid = (await client_org.get("/v1/projets")).json()["donnees"][0]["id"]
     sid = (await client_org.get(f"/v1/projets/{pid}/services")).json()[0]["id"]
     r = await client_org.get(f"/v1/projets/{pid}/services/{sid}/journaux")

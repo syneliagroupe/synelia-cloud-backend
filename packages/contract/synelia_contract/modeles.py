@@ -5989,12 +5989,6 @@ class Corbeille1(BaseModel):
 
 class WebDriveDriveIdPatchRequest(BaseModel):
     palier: str | None = None
-    sieges: Annotated[
-        int | None,
-        Field(
-            description="Sièges souscrits. Jamais sous le nombre de sièges attribués, ni au-delà du palier."
-        ),
-    ] = None
     partage: Partage1 | None = None
     versionsFichiers: VersionsFichiers1 | None = None
     corbeille: Corbeille1 | None = None

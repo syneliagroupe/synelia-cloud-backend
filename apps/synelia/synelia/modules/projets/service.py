@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import time
-from datetime import timedelta
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
+from sqlalchemy import select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Travail
-from synelia_fournisseurs import PiloteHote, PiloteLb
+from synelia_db.modeles import Ressource, Travail
+from synelia_db.rls import sans_org
+from synelia_fournisseurs import PiloteHote
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id, slug_court
@@ -221,7 +227,10 @@ def construire_service_stack_vm(
     """`docker-compose.yml` (+ route Traefik si `hote`) pour un service de plus sur une VM de
     projet déjà en service — même patron que `web_hebergement.construire_site_stack`. Pas de
     volume : ni ce chemin ni le chemin k8s (`appliquer_deployment`, sans PVC) ne persistent le
-    stockage d'un conteneur applicatif à ce stade, les deux cibles restent cohérentes."""
+    stockage d'un conteneur applicatif à ce stade, les deux cibles restent cohérentes.
+
+    La mémoire est plafonnée ; le CPU est une part relative : un plafond supérieur aux cœurs de
+    l'hôte ferait refuser le conteneur par Docker."""
     nom = nom_conteneur_service_vm(service.id)
     lignes_env = "\n".join(f"      - {_yaml(f'{k}={v}')}" for k, v in env.items())
     compose = f"""services:
@@ -229,6 +238,8 @@ def construire_service_stack_vm(
     container_name: {nom}
     image: {_yaml(image)}
     restart: unless-stopped
+    mem_limit: {service.ressources.ramMo}m
+    cpu_shares: {min(max(2, int(service.ressources.cpu * 1024)), 262144)}
 {"    environment:\n" + lignes_env if env else ""}
     networks:
       - {reseau}
@@ -539,10 +550,7 @@ async def _installer_service_vm(
     secrets_projet = await _assurer_vm_projet(ctx, projet)
     zone = await web_heb.zone_vps_secrets(ctx)
     ssh, ip, cle_privee = _acces_ssh(secrets_projet, zone)
-    env = env_projet(projet, service)
-    if service.type == "base" and service.moteur:
-        secrets_service = await depot_service.secrets(ctx, service.id)
-        env = {**env, **env_base(service, secrets_service)}
+    env = await env_service(ctx, projet, service)
     port = service.portConteneur or PORT_DEFAUT_SERVICE
     expose = expose_http_vm(service)
     hote = domaine_service_vm(service.id) if expose else None
@@ -583,9 +591,7 @@ async def _installer_service_pve(
     ctx: Contexte, service: m.ServiceProjet, projet: m.Projet, image: str
 ) -> None:
     """Zone sur Proxmox : même pile Compose, posée par l'agent invité (`hote_pve`)."""
-    env = env_projet(projet, service)
-    if service.type == "base" and service.moteur:
-        env = {**env, **env_base(service, await depot_service.secrets(ctx, service.id))}
+    env = await env_service(ctx, projet, service)
     hote = domaine_service_vm(service.id) if expose_http_vm(service) else None
     compose, routage = construire_service_stack_vm(
         service,
@@ -627,31 +633,53 @@ async def _arreter_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m
     )
 
 
-async def journaux_service_vm(
-    ctx: Contexte, service: m.ServiceProjet, projet: m.Projet, lignes: int = 20
-) -> list[str]:
-    """Journaux réels du conteneur applicatif de `service` sur la VM Docker Compose de son
-    projet (cible `vm`) — `docker logs`, scopé exactement au conteneur DE CE service
-    (`nom_conteneur_service_vm`), jamais ceux des autres services de la même VM partagée
-    (contrairement aux journaux d'une VM `vms` classique, une VM de projet en cible `vm` peut
-    héberger plusieurs services : le seul journal honnête est celui du conteneur concerné, pas
-    celui de toute la VM). Même discipline IP/clé que `_installer_service_vm` : 424 franc en
-    réel si l'accès SSH backend manque, repli simulé sinon."""
-    conteneur = nom_conteneur_service_vm(service.id)
-    if await hote_pve.pilote_zone(ctx, PiloteHote):
-        sortie = await hote_pve.executer(
-            ctx, projet, f"docker logs --tail {int(lignes)} {conteneur} 2>&1 || true"
-        )
-        return [ligne for ligne in (sortie or "").splitlines() if ligne]
-    secrets_projet = await depot_projet.secrets(ctx, projet.id)
-    if not secrets_projet.get("vm_serveur_id"):
-        return []  # jamais provisionnée réellement (aucun service n'a jamais tourné) : rien à lire
-    zone = await web_heb.zone_vps_secrets(ctx)
-    ssh, ip, cle_privee = _acces_ssh(secrets_projet, zone)
-    sortie = await asyncio.to_thread(
-        ssh.executer, ip, cle_privee, f"docker logs --tail {lignes} {conteneur} 2>&1"
+_NIVEAU = re.compile(r"\b(ERROR|ERR|FATAL|CRITICAL|WARN(?:ING)?|DEBUG|TRACE)\b", re.IGNORECASE)
+LIGNES_JOURNAL = 20
+
+
+def lire_ligne_journal(ligne: str, source: str) -> m.LigneLog | None:
+    """`docker logs --timestamps` et l'API Kubernetes préfixent chaque ligne de sa date. Le
+    niveau se lit dans le texte : aucun des deux ne le connaît."""
+    date, _, message = ligne.partition(" ")
+    try:
+        # Neuf décimales possibles, `datetime` en lit six.
+        ts = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", date))
+    except ValueError:
+        return None
+    mot = _NIVEAU.search(message)
+    n = mot[1].upper() if mot else ""
+    niveau: Any = (
+        "WARN"
+        if n.startswith("WARN")
+        else "DEBUG"
+        if n in {"DEBUG", "TRACE"}
+        else "ERROR"
+        if n
+        else "INFO"
     )
-    return [ligne for ligne in sortie.splitlines() if ligne]
+    return m.LigneLog(ts=ts, niveau=niveau, source=source, message=message)
+
+
+async def journaux_service(
+    ctx: Contexte, service: m.ServiceProjet, projet: m.Projet, lignes: int
+) -> list[m.LigneLog]:
+    """Les dernières lignes du conteneur de ce service, et de lui seul ; vide s'il n'a jamais
+    tourné. Un hôte ou un cluster injoignable remonte en `424`, jamais en journal vide."""
+    if not await image_courante(ctx, service):
+        return []
+    if projet.cible in CIBLES_DOCKER:
+        conteneur = nom_conteneur_service_vm(service.id)
+        script = (
+            f"docker inspect {conteneur} >/dev/null 2>&1 || exit 0\n"
+            f"docker logs --timestamps --tail {lignes} {conteneur} 2>&1"
+        )
+        sortie = await executer_sur_hote(ctx, projet, script)
+    else:
+        sortie = await asyncio.to_thread(
+            k8s().journaux, namespace_projet(projet), nom_k8s_service(service), lignes
+        )
+    lues = (lire_ligne_journal(x, service.nom) for x in sortie.splitlines())
+    return [x for x in lues if x]
 
 
 async def _supprimer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
@@ -868,7 +896,43 @@ def utilisateur_base(nom_service: str) -> str:
     return f"u_{brut}" if brut.startswith("pg_") else brut
 
 
-def env_projet(projet: m.Projet, service: m.ServiceProjet) -> dict[str, str]:
+async def variables_service(ctx: Contexte, service_id: str) -> list[m.VariableEnvironnement]:
+    """Les variables propres au service, gardées chiffrées avec ses secrets."""
+    brut = (await depot_service.secrets(ctx, service_id)).get("variables")
+    return [m.VariableEnvironnement.model_validate(v) for v in json.loads(brut or "[]")]
+
+
+async def definir_variables_service(
+    ctx: Contexte, service_id: str, nouvelles: list[m.VariableEnvironnement]
+) -> None:
+    """Fusion par clé et portée : un secret ne se relit pas, une valeur omise est donc gardée."""
+    v = {(x.cle, x.scope): x for x in await variables_service(ctx, service_id)}
+    for x in nouvelles:
+        ancienne = v.get((x.cle, x.scope))
+        if x.valeur is None and ancienne:
+            x = x.model_copy(update={"valeur": ancienne.valeur})  # noqa: PLW2901
+        v[x.cle, x.scope] = x
+    brut = json.dumps([x.model_dump(mode="json") for x in v.values()])
+    await depot_service.definir_secrets(ctx, service_id, {"variables": brut})
+
+
+async def env_service(
+    ctx: Contexte, projet: m.Projet, service: m.ServiceProjet, portee: str = "runtime"
+) -> dict[str, str]:
+    """Ce que reçoit le conteneur (ou sa construction) : le projet, puis le service, qui
+    l'emporte, puis l'amorçage d'une base."""
+    env = env_projet(projet, service, portee)
+    for v in await variables_service(ctx, service.id):
+        if v.scope == portee and v.valeur is not None:
+            env[v.cle] = v.valeur
+    if portee == "runtime" and service.type == "base" and service.moteur:
+        env |= env_base(service, await depot_service.secrets(ctx, service.id))
+    return env
+
+
+def env_projet(
+    projet: m.Projet, service: m.ServiceProjet, portee: str = "runtime"
+) -> dict[str, str]:
     """Variables partagées du projet (`PUT /projets/{id}/variables`) applicables à l'exécution
     de `service` : portée `runtime`, et son environnement dans `environnements`.
 
@@ -879,9 +943,7 @@ def env_projet(projet: m.Projet, service: m.ServiceProjet) -> dict[str, str]:
     return {
         v.cle: v.valeur
         for v in projet.variables
-        if v.portee == "runtime"
-        and service.environnement in v.environnements
-        and v.valeur is not None
+        if v.portee == portee and service.environnement in v.environnements and v.valeur is not None
     }
 
 
@@ -926,10 +988,7 @@ async def _appliquer_service_k8s(
 ) -> str:
     """Déploie `image` sur le cluster PaaS et attend que le pod soit prêt ; rend l'image telle
     que le nœud l'a résolue (empreinte)."""
-    env = env_projet(projet, service)
-    if service.type == "base" and service.moteur:
-        secrets = await depot_service.secrets(ctx, service.id)
-        env = {**env, **env_base(service, secrets)}
+    env = await env_service(ctx, projet, service)
     port = service.portConteneur or (MOTEUR_PORT.get(service.moteur or "")) or PORT_DEFAUT_SERVICE
     ns, nom = namespace_projet(projet), nom_k8s_service(service)
     # `k8s_client` (comme les appels `amont_*()` de la cible `vm`, cf. plus haut) est synchrone/
@@ -977,92 +1036,233 @@ async def image_courante(ctx: Contexte, service: m.ServiceProjet) -> str | None:
     return (await depot_service.secrets(ctx, service.id)).get("image") or image_service(service)
 
 
+# ─────────────── Domaines applicatifs ───────────────
+
+
+@dataclass(frozen=True)
+class Entree:
+    """La porte publique qui sert les domaines d'un projet. Sans adresse : soit la plateforme
+    est simulée, soit rien n'est configuré et `manque` dit quoi."""
+
+    adresse: str | None = None  # ce que le DNS du client doit désigner
+    proxmox: bool = False
+    simulee: bool = False
+    manque: str | None = None
+
+
+async def entree_publique(ctx: Contexte, projet: m.Projet) -> Entree:
+    r = ctx.reglages
+    if projet.cible in CIBLES_DOCKER and await hote_pve.pilote_zone(ctx, PiloteHote):
+        adresse = await hote_pve.adresse_entree(ctx)
+        return Entree(
+            adresse,
+            proxmox=True,
+            manque=None if adresse else "Démarrez d'abord le service : il ouvre l'entrée publique.",
+        )
+    if entree_dev01.actif() and r.domaine_dns_entree_a:
+        return Entree(r.domaine_dns_entree_a)
+    if r.fournisseur == "simule":
+        return Entree(simulee=True)
+    return Entree(manque="Aucune entrée publique n'est configurée sur cette plateforme.")
+
+
+_HOTE = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+
+
+async def exiger_hote_libre(ctx: Contexte, hote: str) -> str:
+    """Le nom normalisé. L'entrée est partagée entre organisations : un nom n'y a qu'un
+    détenteur, et ceux de la plateforme ne se prennent pas."""
+    hote = hote.strip().lower().rstrip(".")
+    if len(hote) > 253 or not _HOTE.fullmatch(hote):
+        raise erreurs.validation(f"Nom d'hôte invalide : « {hote[:253]} ».", {"hote": hote[:253]})
+    plateforme = urlsplit(ctx.reglages.url_publique).hostname or ""
+    if f".{hote}".endswith(hote_pve.DOMAINE_PROVISOIRE) or hote == plateforme:
+        raise erreurs.validation("Ce nom est réservé à la plateforme.", {"hote": hote})
+    parents = [hote.split(".", i)[i] for i in range(1, hote.count("."))]
+    async with sans_org(ctx.session):
+        q = select(Ressource.org_id, Ressource.type, Ressource.nom).where(
+            Ressource.supprime_le.is_(None),
+            Ressource.type.in_(("domaine_applicatif", "web_site", "web_domaine")),
+            Ressource.nom.in_([hote, *parents]),
+        )
+        lignes = (await ctx.session.execute(q)).all()
+    for org_id, type_, nom in lignes:
+        # Un domaine acheté ici n'est utilisable, sous-domaines compris, que par son titulaire.
+        if (type_ == "web_domaine" and org_id != ctx.org_id) or (
+            type_ != "web_domaine" and nom == hote
+        ):
+            raise erreurs.nom_deja_pris(hote)
+    return hote
+
+
+def valider_chemin(chemin: str | None) -> None:
+    if chemin and not re.fullmatch(r"/[A-Za-z0-9/._~-]{0,200}", chemin):
+        raise erreurs.validation("Chemin invalide : il commence par « / ».", {"chemin": chemin})
+
+
+def _route_domaine(d: m.DomaineApplicatif) -> str:
+    return f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/domaine-{d.id}.yml"
+
+
+async def _brancher_domaine_docker(
+    ctx: Contexte, d: m.DomaineApplicatif, service: m.ServiceProjet, projet: m.Projet
+) -> str:
+    """Le Traefik de l'hôte sert le nom ; rend l'adresse à laquelle l'entrée doit l'envoyer.
+    ponytail: une VM de projet recréée perd ces fichiers ; relancer la vérification les repose."""
+    nom = nom_conteneur_service_vm(service.id)
+    regle = f"Host(`{d.hote}`)" + (f" && PathPrefix(`{d.chemin}`)" if d.chemin != "/" else "")
+    ident = f"domaine-{d.id}"
+    port = d.portConteneur or service.portConteneur or PORT_DEFAUT_SERVICE
+    route = {
+        "routers": {ident: {"rule": regle, "entryPoints": ["web"], "service": ident}},
+        "services": {ident: {"loadBalancer": {"servers": [{"url": f"http://{nom}:{port}"}]}}},
+    }
+    # Traefik lit le YAML, dont le JSON est un sous-ensemble : rien à citer à la main.
+    contenu = shlex.quote(json.dumps({"http": route}))
+    await executer_sur_hote(ctx, projet, f"printf %s {contenu} > {_route_domaine(d)}")
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        return await hote_pve.ip_hote(ctx, projet)
+    zone = await web_heb.zone_vps_secrets(ctx)
+    ip = ctx.reglages.vps_zone_lb_fip
+    if not ip:
+        raise erreurs.amont_indisponible(
+            "entrée web", "Adresse du répartiteur web absente (SYNELIA_VPS_ZONE_LB_FIP)."
+        )
+    if not (await depot_domaine.secrets(ctx, d.id)).get("lb_policy_id"):
+        regle_lb = await asyncio.to_thread(
+            amont_network().ajouter_regle_hote,
+            listener_id=zone.get("lb_listener_id"),
+            loadbalancer_id=zone.get("lb_id"),
+            pool_id=(await depot_projet.secrets(ctx, projet.id)).get("vm_lb_pool_id"),
+            hote=d.hote,
+        )
+        await depot_domaine.definir_secrets(ctx, d.id, {"lb_policy_id": regle_lb["policy_id"]})
+    return ip
+
+
+async def domaine_route(ctx: Contexte, d: m.DomaineApplicatif) -> bool:
+    """Quelque chose a-t-il été posé pour ce nom ? Les fiches d'avant ce repère ont été
+    routées quand leur vérification a abouti."""
+    if (await depot_domaine.secrets(ctx, d.id)).get("route"):
+        return True
+    return bool(d.verification and d.verification.etat == "ok")
+
+
+async def retirer_domaine(ctx: Contexte, d: m.DomaineApplicatif) -> None:
+    """Défait ce que le routage a posé. Un nom jamais routé ne touche à rien."""
+    if not await domaine_route(ctx, d):
+        return
+    service = await depot_service.trouver(ctx, d.serviceId)
+    projet = await depot_projet.trouver(ctx, service.projetId) if service else None
+    if projet and projet.cible in CIBLES_DOCKER:
+        if await hote_pve.pilote_zone(ctx, PiloteHote):
+            await hote_pve.retirer_route(ctx, d.id)
+        policy_id = (await depot_domaine.secrets(ctx, d.id)).get("lb_policy_id")
+        if policy_id:
+            zone = await web_heb.zone_vps_secrets(ctx)
+            await asyncio.to_thread(
+                amont_network().supprimer_regle_hote, policy_id, loadbalancer_id=zone.get("lb_id")
+            )
+        # Hôte injoignable : plus rien n'y mène, le fichier restant est sans effet.
+        with suppress(erreurs.AppError):
+            await executer_sur_hote(ctx, projet, f"rm -f {_route_domaine(d)}")
+    await asyncio.to_thread(entree_dev01.retirer, d.hote)
+    await depot_domaine.definir_secrets(ctx, d.id, {"route": "", "lb_policy_id": ""})
+
+
 async def _retirer_entrees(ctx: Contexte, filtre: Any) -> None:
-    """Retire du edge dev01 le vhost des domaines visés (no-op hors dev01) et supprime la
-    fiche `DomaineApplicatif` elle-même — sans ce deuxième volet, supprimer un service ou un
-    projet désactive bien le routage réel mais laisse le domaine comme fantôme permanent en
-    base (`GET /domaines-applicatifs` continue de l'afficher « vérifié », certificat « actif »,
-    pointant vers un `serviceId` qui n'existe plus) : trouvé en auditant l'univers PaaS, un
-    domaine du 2026-09-30 avait survécu à la suppression de son service de cette façon."""
+    """Retire les domaines visés de l'entrée publique et supprime leur fiche : sinon un service
+    supprimé laisserait un domaine « vérifié » qui ne mène nulle part."""
     for d in await depot_domaine.tous(ctx):
         if filtre(d):
-            await asyncio.to_thread(entree_dev01.retirer, d.hote)
+            await retirer_domaine(ctx, d)
             await depot_domaine.supprimer(ctx, d.id, logique=True)
+
+
+async def _exposer(ctx: Contexte, d: m.DomaineApplicatif) -> str:
+    """L'adresse interne à laquelle l'entrée envoie ce domaine. Idempotent."""
+    service = await depot_service.obtenir(ctx, d.serviceId)
+    projet = await depot_projet.obtenir(ctx, service.projetId)
+    if not await image_courante(ctx, service):
+        raise erreurs.conflit(
+            "Le service n'a encore aucune version en ligne : démarrez-le, puis relancez.",
+            code="service_non_deploye",
+        )
+    await depot_domaine.definir_secrets(ctx, d.id, {"route": "1"})
+    if projet.cible in CIBLES_DOCKER:
+        return await _brancher_domaine_docker(ctx, d, service, projet)
+    return await asyncio.to_thread(
+        k8s().exposer_service,
+        namespace_projet(projet),
+        nom_k8s_service(service),
+        d.portConteneur or service.portConteneur or PORT_DEFAUT_SERVICE,
+    )
+
+
+async def _certifier(ctx: Contexte, d: m.DomaineApplicatif, entree: Entree) -> None:
+    """« Actif » se constate sur ce que l'entrée sert, sauf en simulation, qui n'en a pas."""
+    try:
+        if entree.simulee:
+            emetteur, expire = "Let's Encrypt", maintenant() + timedelta(days=90)
+        else:
+            if not entree.proxmox:  # le Traefik de la zone Proxmox demande le sien
+                ip = await _exposer(ctx, d)
+                await asyncio.to_thread(entree_dev01.emettre_certificat, d.hote, ip)
+            emetteur, expire = await asyncio.to_thread(entree_dev01.lire_certificat, d.hote)
+    except Exception:
+        echec = m.Certificat1(etat="echec").model_dump(mode="json")
+        await depot_domaine.modifier(ctx, d.id, {"certificat": echec})
+        raise
+    actif = m.Certificat1(etat="actif", emetteur=emetteur, expire=expire)
+    await depot_domaine.modifier(ctx, d.id, {"certificat": actif.model_dump(mode="json")})
 
 
 @executeur("domaine_routage.appliquer")
 class ExecuteurDomaineRoutage(Executeur):
-    """Met un domaine applicatif en ligne pour de vrai : DNS → IP flottante du service
-    (LoadBalancer Kubernetes) → vhost Apache dev01 → certificat Let's Encrypt."""
+    """Met un domaine en ligne : DNS, route jusqu'au service, entrée publique, certificat. Chaque
+    étape se rejoue sans dommage : la reprise du travail repart de celle qui a échoué."""
 
-    def __init__(self) -> None:
-        self._ip: str | None = None
-
-    async def _contexte(
-        self, ctx: Contexte, travail: Travail
-    ) -> tuple[m.DomaineApplicatif, m.ServiceProjet, m.Projet]:
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         d = await depot_domaine.obtenir(ctx, travail.cible_id or "")
         service = await depot_service.obtenir(ctx, d.serviceId)
         projet = await depot_projet.obtenir(ctx, service.projetId)
-        return d, service, projet
-
-    async def _ip_service(
-        self, d: m.DomaineApplicatif, service: m.ServiceProjet, projet: m.Projet
-    ) -> str:
-        if self._ip is None:
-            self._ip = await asyncio.to_thread(
-                k8s().exposer_service,
-                namespace_projet(projet),
-                nom_k8s_service(service),
-                d.portConteneur or service.portConteneur or PORT_DEFAUT_SERVICE,
-            )
-        return self._ip
-
-    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
-        d, service, projet = await self._contexte(ctx, travail)
-        try:
-            if index == 0:
-                await asyncio.to_thread(entree_dev01.verifier_dns, d.hote)
-            elif index == 1:
-                return await self._ip_service(d, service, projet)
-            elif index == 2:
-                await asyncio.to_thread(
-                    entree_dev01.publier, d.hote, await self._ip_service(d, service, projet)
-                )
-            elif index == 3 and d.https:
-                await asyncio.to_thread(
-                    entree_dev01.emettre_certificat,
-                    d.hote,
-                    await self._ip_service(d, service, projet),
-                )
-        except Exception as exc:
-            if index == 0 and d.verification:
-                echec = d.verification.model_copy(
-                    update={
-                        "etat": "echec",
-                        "verifieLe": maintenant(),
-                        "detail": getattr(exc, "message", None) or str(exc),
-                    }
-                )
-                await depot_domaine.modifier(
-                    ctx, d.id, {"verification": echec.model_dump(mode="json")}
-                )
-            raise
+        entree = await entree_publique(ctx, projet)
+        if index == 0:
+            await self._verifier(ctx, d, entree)
+        elif index == 1:
+            return await _exposer(ctx, d)
+        elif index == 2:
+            ip = await _exposer(ctx, d)
+            if entree.proxmox:
+                await hote_pve.publier_route(ctx, d.id, d.hote, ip)
+            else:
+                await asyncio.to_thread(entree_dev01.publier, d.hote, ip)
+        elif index == 3 and d.https:
+            await _certifier(ctx, d, entree)
         return None
 
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        d, _, _ = await self._contexte(ctx, travail)
-        assert d.verification  # posée à la création du domaine
-        verification = d.verification.model_copy(
-            update={"etat": "ok", "verifieLe": maintenant(), "detail": None}
+    async def _verifier(self, ctx: Contexte, d: m.DomaineApplicatif, entree: Entree) -> None:
+        etat, detail, echec = "ok", None, None
+        try:
+            if not entree.adresse:
+                raise erreurs.conflit(entree.manque or "Entrée absente.", code="entree_absente")
+            await asyncio.to_thread(entree_dev01.verifier_dns, d.hote, entree.adresse)
+        except erreurs.AppError as exc:
+            etat, detail, echec = "echec", exc.message, exc
+        verification = m.Verification(
+            etat=etat,
+            enregistrement=m.Enregistrement(type="A", nom=d.hote, valeur=entree.adresse or ""),
+            verifieLe=maintenant(),
+            detail=detail,
         )
-        changements: dict[str, Any] = {"verification": verification.model_dump(mode="json")}
-        if d.https:
-            changements["certificat"] = m.Certificat1(
-                etat="actif", emetteur="Let's Encrypt", expire=maintenant() + timedelta(days=90)
-            ).model_dump(mode="json")
-        await depot_domaine.modifier(ctx, d.id, changements)
-        await depot_domaine.definir_statut(ctx, d.id, "verifie")
+        await depot_domaine.modifier(
+            ctx, d.id, {"verification": verification.model_dump(mode="json")}
+        )
+        if echec:
+            raise echec
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        await depot_domaine.definir_statut(ctx, travail.cible_id or "", "verifie")
 
 
 @executeur("projet_service.create")
@@ -1096,26 +1296,28 @@ class ExecuteurServiceCreate(Executeur):
         await depot_service.definir_statut(ctx, service.id, "running" if image else "stopped")
 
 
+async def arreter_service(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
+    image = await image_courante(ctx, service)
+    if image and projet.cible in CIBLES_DOCKER:
+        await _arreter_service_vm(ctx, service, projet)
+    elif image:
+        # Ramène les réplicas à 0 plutôt que de supprimer le Deployment : un redémarrage
+        # réapplique le même objet à 1 réplica (même motif que `ExecuteurComposantArret`).
+        await asyncio.to_thread(
+            k8s().appliquer_deployment,
+            namespace_projet(projet),
+            nom_k8s_service(service),
+            image,
+            replicas=0,
+        )
+    await depot_service.definir_statut(ctx, service.id, "stopped")
+
+
 @executeur("projet_service.stopped")
 class ExecuteurServiceStopped(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
-        projet = await depot_projet.obtenir(ctx, service.projetId)
-        image = await image_courante(ctx, service)
-        if image and projet.cible in CIBLES_DOCKER:
-            await _arreter_service_vm(ctx, service, projet)
-        elif image:
-            # Ramène les réplicas à 0 plutôt que de supprimer le Deployment : un
-            # redémarrage réapplique juste le même objet à 1 réplica, pas de
-            # recréation de zéro (même motif que `ExecuteurComposantArret`).
-            await asyncio.to_thread(
-                k8s().appliquer_deployment,
-                namespace_projet(projet),
-                nom_k8s_service(service),
-                image,
-                replicas=0,
-            )
-        await depot_service.definir_statut(ctx, service.id, "stopped")
+        await arreter_service(ctx, service, await depot_projet.obtenir(ctx, service.projetId))
 
 
 @executeur("projet_service.delete")
@@ -1150,26 +1352,10 @@ class ExecuteurProjetDelete(Executeur):
 
 @executeur("domaine_certificat.emission")
 class ExecuteurCertificat(Executeur):
-    """Rejoue l'émission d'un domaine déjà routé. « Actif » se constate sur ce que l'entrée
-    sert, sauf sur une plateforme simulée, qui n'a pas d'entrée."""
+    """Rejoue l'émission d'un domaine déjà routé."""
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         d = await depot_domaine.obtenir(ctx, travail.cible_id or "")
         service = await depot_service.obtenir(ctx, d.serviceId)
         projet = await depot_projet.obtenir(ctx, service.projetId)
-        try:
-            entree_zone = await hote_pve.pilote_zone(ctx, PiloteLb)
-            proxmox = entree_zone is not None and entree_zone.type == "proxmox"
-            if ctx.reglages.fournisseur == "simule" and not proxmox and not entree_dev01.actif():
-                emetteur, expire = "Let's Encrypt", maintenant() + timedelta(days=90)
-            else:
-                if projet.cible not in CIBLES_DOCKER:
-                    ip = await ExecuteurDomaineRoutage()._ip_service(d, service, projet)
-                    await asyncio.to_thread(entree_dev01.emettre_certificat, d.hote, ip)
-                emetteur, expire = await asyncio.to_thread(entree_dev01.lire_certificat, d.hote)
-        except Exception:
-            echec = m.Certificat1(etat="echec").model_dump(mode="json")
-            await depot_domaine.modifier(ctx, d.id, {"certificat": echec})
-            raise
-        actif = m.Certificat1(etat="actif", emetteur=emetteur, expire=expire)
-        await depot_domaine.modifier(ctx, d.id, {"certificat": actif.model_dump(mode="json")})
+        await _certifier(ctx, d, await entree_publique(ctx, projet))

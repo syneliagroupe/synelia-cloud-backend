@@ -210,10 +210,6 @@ async def creer_boite_mail(
     messagerieId: str, corps: m.BoiteMailCreation, ctx: Contexte = Depends(exige("seat.assign"))
 ) -> Any:  # noqa: N803
     mess = await depot.obtenir(ctx, messagerieId)
-    if not mess.actif:
-        raise erreurs.conflit("La messagerie n'est pas active.", code="messagerie_inactive")
-    if not corps.adresse.endswith(f"@{mess.domaine}"):
-        raise erreurs.validation(f"L'adresse doit se terminer par @{mess.domaine}.")
     if any(b.adresse == corps.adresse for b in mess.boites):
         raise erreurs.nom_deja_pris(corps.adresse)
     if len(mess.boites) >= mess.boitesIncluses:
@@ -232,13 +228,6 @@ async def creer_boite_mail(
     )
     await asyncio.to_thread(
         service.amont().creer_boite, mess.domaine, corps.adresse, corps.motDePasse
-    )
-    # `CreateAccountRequest` part sans attributs : quota et nom affiché se posent ensuite.
-    await asyncio.to_thread(
-        service.amont().maj_boite,
-        mess.domaine,
-        corps.adresse,
-        **service.attributs_boite({"nom": boite.nom, "quotaGo": boite.quotaGo}),
     )
     boites = [*mess.boites, boite]
     await depot.modifier(ctx, messagerieId, {"boites": [b.model_dump(mode="json") for b in boites]})
@@ -274,11 +263,6 @@ async def modifier_boite_mail(
         await asyncio.to_thread(
             service.amont().definir_mot_de_passe, mess.domaine, adresse, mot_de_passe
         )
-    # Le statut et le quota sont appliqués chez Zimbra avant d'être enregistrés : une boîte
-    # « suspendue » qui reçoit encore son titulaire serait pire que pas de suspension.
-    attributs = service.attributs_boite(changement)
-    if attributs:
-        await asyncio.to_thread(service.amont().maj_boite, mess.domaine, adresse, **attributs)
     nouvelle = boite.model_copy(update=changement)
     boites = [nouvelle if b.adresse == adresse else b for b in mess.boites]
     await depot.modifier(ctx, messagerieId, {"boites": [b.model_dump(mode="json") for b in boites]})
@@ -332,8 +316,6 @@ async def ouvrir_webmail(
     ctx: Contexte = Depends(exige("service.open")),
 ) -> Any:  # noqa: N803
     mess = await depot.obtenir(ctx, messagerieId)
-    if corps.adresse and all(b.adresse != corps.adresse for b in mess.boites):
-        raise erreurs.introuvable("Boîte mail", corps.adresse)
     url = await asyncio.to_thread(service.amont().ouvrir_webmail, corps.adresse)
     await journaliser(
         ctx,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, status
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
@@ -38,23 +38,6 @@ def _nouveau(domaine: str, palier: str, sieges: int | None) -> m.Drive:
         corbeille=m.Corbeille(retentionJours=30, tailleGo=50.0),
         prixSiege=p["prixSiege"],
     )
-
-
-def _sieges_souscrits(drive: m.Drive, souscrits: int) -> dict[str, int]:
-    """Un siège occupé ne se désouscrit pas : il se retire d'abord. Le plafond du palier ne
-    joue qu'à la hausse, pour qu'un drive déjà au-dessus puisse toujours redescendre."""
-    if souscrits < max(1, drive.sieges.attribues):
-        raise erreurs.conflit(
-            f"{drive.sieges.attribues} siège(s) attribué(s) : retirez-en avant de réduire.",
-            code="sieges_attribues",
-        )
-    maximum = service.palier(drive.palier)["sieges"]
-    if souscrits > drive.sieges.souscrits and souscrits > maximum:
-        raise erreurs.quota_depasse(
-            f"Le palier {drive.palier} s'arrête à {maximum} sièges.",
-            detail=f"maximum={maximum}",
-        )
-    return {"attribues": drive.sieges.attribues, "souscrits": souscrits}
 
 
 @router.get("", response_model=m.WebDriveGetResponse, response_model_exclude_none=True)
@@ -154,12 +137,10 @@ async def modifier_drive(
     corps: m.WebDriveDriveIdPatchRequest,
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
-    drive = await depot.obtenir(ctx, driveId)
+    await depot.obtenir(ctx, driveId)
     modifs = {
         k: v for k, v in corps.model_dump(mode="json", exclude_unset=True).items() if v is not None
     }
-    if corps.sieges is not None:
-        modifs["sieges"] = _sieges_souscrits(drive, corps.sieges)
     await depot.modifier(ctx, driveId, modifs)
     await journaliser(
         ctx,
@@ -274,28 +255,3 @@ async def attribuer_siege_drive(
         cible=corps.userId,
     )
     return siege
-
-
-@router.delete("/{driveId}/sieges/{siegeId}", status_code=status.HTTP_204_NO_CONTENT)
-async def retirer_siege_drive(
-    driveId: str, siegeId: str, ctx: Contexte = Depends(exige("seat.assign"))
-) -> Response:  # noqa: N803
-    drive = await depot.obtenir(ctx, driveId)
-    sieges = await depot_siege.tous(ctx, parent_id=driveId)
-    siege = next((s for s in sieges if s.id == siegeId), None)
-    if siege is None:
-        raise erreurs.introuvable("Siège drive", siegeId)
-    await depot_siege.supprimer(ctx, siegeId)
-    await depot.modifier(
-        ctx,
-        driveId,
-        {"sieges": {"attribues": len(sieges) - 1, "souscrits": drive.sieges.souscrits}},
-    )
-    await journaliser(
-        ctx,
-        action="web.drive.siege.retrait",
-        cible_type="web_drive",
-        cible_id=driveId,
-        cible=siege.userId,
-    )
-    return Response(status_code=status.HTTP_204_NO_CONTENT)

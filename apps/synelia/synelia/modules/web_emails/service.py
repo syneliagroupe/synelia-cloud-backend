@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
@@ -37,22 +36,6 @@ ETAPES_SUPPRESSION = [
 
 def amont() -> zimbra.ZimbraSimule:
     return zimbra.choisir_zimbra()
-
-
-STATUT_ZIMBRA = {"active": "active", "suspendue": "locked", "archivee": "closed"}
-
-
-def attributs_boite(changement: dict[str, Any]) -> dict[str, str]:
-    """Champs du contrat traduits en attributs de compte Zimbra ; `mfa` n'a pas d'équivalent
-    sur l'édition libre et reste une consigne enregistrée."""
-    attributs: dict[str, str] = {}
-    if "statut" in changement:
-        attributs["zimbraAccountStatus"] = STATUT_ZIMBRA[changement["statut"]]
-    if "quotaGo" in changement:
-        attributs["zimbraMailQuota"] = str(int(changement["quotaGo"] * 1024**3))
-    if "nom" in changement:
-        attributs["displayName"] = changement["nom"]
-    return attributs
 
 
 def palier(cle: str) -> dict:

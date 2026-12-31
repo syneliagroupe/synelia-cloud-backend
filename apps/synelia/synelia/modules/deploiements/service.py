@@ -293,13 +293,7 @@ async def _build(
         await depot_deploy.definir_secrets(ctx, d.id, {"image": image})
         return f"Image {image}"
     image = f"{projets.depot_images(service.id)}:{d.id}"
-    args = {
-        v.cle: v.valeur
-        for v in projet.variables
-        if v.portee == "build"
-        and service.environnement in v.environnements
-        and v.valeur is not None
-    }
+    args = await projets.env_service(ctx, projet, service, "build")
     sortie = await projets.executer_sur_hote(
         ctx, projet, scripts.construire(ref, sec["ref_git"] or None, image, args)
     )
@@ -389,6 +383,36 @@ async def mettre_en_service(
     await depot_env.definir_statut(ctx, d.envId, "running")
 
 
+async def abandonner(ctx: Contexte, deploiement_id: str) -> None:
+    """Un déploiement annulé ne reste pas « en cours ». L'échec d'une étape, lui, a déjà été
+    inscrit et la version précédente déjà remise : il n'y a alors rien à défaire."""
+    d = await depot_deploy.obtenir(ctx, deploiement_id)
+    if d.statut in {"failed", "live", "rolled_back"}:
+        return
+    service, projet = await service_et_projet(ctx, await depot_env.obtenir(ctx, d.envId))
+    sec = await depot_service.secrets(ctx, service.id)
+    if sec.get("deploiement_id") == d.id:  # annulé alors que la version servait déjà
+        try:
+            precedente = await version_precedente(ctx, d)
+        except erreurs.AppError:
+            await projets.arreter_service(ctx, service, projet)
+        else:
+            image = (await depot_deploy.secrets(ctx, precedente.id))["image"]
+            await mettre_en_service(ctx, precedente, service, projet, image)
+    elif service.statut == "building":
+        await depot_service.definir_statut(ctx, service.id, "stopped")
+    await _journaliser(ctx, d.id, "deploy", "Déploiement annulé.", "WARN")
+    etapes = [
+        e.model_copy(update={"statut": "failed", "detail": "Annulé"})
+        if e.statut in {"pending", "running"}
+        else e
+        for e in d.etapes
+    ]
+    await depot_deploy.modifier(
+        ctx, d.id, {"statut": "failed", "etapes": [e.model_dump(mode="json") for e in etapes]}
+    )
+
+
 async def conclure(ctx: Contexte, deploiement_id: str) -> None:
     d = await depot_deploy.obtenir(ctx, deploiement_id)
     await depot_deploy.modifier(
@@ -413,11 +437,16 @@ async def conclure(ctx: Contexte, deploiement_id: str) -> None:
 
 @executeur("app.deploy")
 class ExecuteurAppDeploy(Executeur):
+    compensable = True
+
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         return await executer_etape(ctx, travail.cible_id or "", index)
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         await conclure(ctx, travail.cible_id or "")
+
+    async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
+        await abandonner(ctx, travail.cible_id or "")
 
 
 async def version_precedente(

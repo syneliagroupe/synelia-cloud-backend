@@ -206,11 +206,6 @@ async def _verifier_et_incrementer_quota(cred: dict[str, Any]) -> tuple[bool, st
         if r is None or r.supprime_le is not None:
             return False, "identifiant révoqué"
         donnees = dict(r.donnees or {})
-        # Le plafond est journalier : le compteur repart de zéro au premier envoi du jour (UTC).
-        # Sans cette remise à zéro, une clé restait bloquée pour toujours une fois son plafond atteint.
-        jour = maintenant().date().isoformat()
-        nouveau_jour = donnees.get("jourQuota") != jour
-        donnees["jourQuota"] = jour
         if r.type == "smtp_cle":
             if donnees.get("statut") != "active":
                 return False, "clé révoquée"
@@ -230,7 +225,7 @@ async def _verifier_et_incrementer_quota(cred: dict[str, Any]) -> tuple[bool, st
             if relais is None or not (relais.donnees or {}).get("actif"):
                 return False, "relais inactif"
             plafond = donnees.get("quotaJour") or 0
-            utilise = 0 if nouveau_jour else donnees.get("utiliseJour") or 0
+            utilise = donnees.get("utiliseJour") or 0
             if plafond and utilise >= plafond:
                 return False, "quota_depasse"
             donnees["utiliseJour"] = utilise + 1
@@ -240,7 +235,7 @@ async def _verifier_et_incrementer_quota(cred: dict[str, Any]) -> tuple[bool, st
                 return False, "relais inactif"
             quota = dict(donnees.get("quota") or {})
             plafond = quota.get("parJour") or 0
-            utilise = 0 if nouveau_jour else quota.get("utiliseJour") or 0
+            utilise = quota.get("utiliseJour") or 0
             if plafond and utilise >= plafond:
                 return False, "quota_depasse"
             quota["utiliseJour"] = utilise + 1

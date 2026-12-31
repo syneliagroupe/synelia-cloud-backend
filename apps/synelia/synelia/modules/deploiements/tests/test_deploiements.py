@@ -207,12 +207,44 @@ async def test_mauvaise_version_la_precedente_est_remise(client_org, docker):
     r = await client_org.get(f"/v1/projets/{pid}/services/{svc['id']}")
     assert r.json()["statut"] == "running" and r.json()["source"]["ref"] == "nginx:1.27"
     r = await client_org.get("/v1/travaux", params={"type": "app.deploy"})
-    assert r.json()["donnees"][0]["statut"] == "failed"
+    assert r.json()["donnees"][0]["statut"] == "rolled_back"
 
     # Première version en panne : rien à remettre, le service est en échec et le dit.
     docker.en_panne.add(f"kaput@sha256:{SHA}")
     travail, svc = await _service(client_org, pid, {"type": "image", "ref": "kaput:1"}, "autre")
     assert travail["statut"] == "failed" and svc["statut"] == "failed"
+
+
+@pytest.mark.parametrize("pendant", ["trivy", "docker inspect"])
+async def test_annulation_en_cours_de_route(client_org, docker, monkeypatch, pendant):
+    """Annulé avant la mise en service, rien ne bouge ; annulé juste après, la version
+    précédente revient. Le déploiement ne reste jamais « en cours »."""
+    from sqlalchemy import select
+    from synelia.travaux import moteur
+    from synelia_db.modeles import Travail
+
+    pid = await _projet(client_org)
+    _, svc = await _service(client_org, pid)
+    (d1,) = await _deploiements(client_org)
+    original, fait = docker.executer, []
+
+    async def _executer(ctx, projet, script):
+        if pendant in script and not fait:
+            fait.append(1)
+            q = select(Travail).where(Travail.type == "app.deploy", Travail.statut == "running")
+            await moteur.annuler(ctx, (await ctx.session.execute(q)).scalar_one())
+        return await original(ctx, projet, script)
+
+    monkeypatch.setattr(projets, "executer_sur_hote", _executer)
+    d2 = await _deployer(client_org, d1["envId"], image="httpd:2.4")
+    d2 = (await client_org.get(f"/v1/deploiements/{d2['id']}")).json()
+    assert d2["statut"] == "failed", d2
+    assert not {e["statut"] for e in d2["etapes"]} & {"pending", "running"}
+    assert docker.installees[-1] == f"nginx@sha256:{SHA}"
+    r = await client_org.get(f"/v1/projets/{pid}/services/{svc['id']}")
+    assert r.json()["statut"] == "running"
+    r = await client_org.get("/v1/travaux", params={"type": "app.deploy"})
+    assert r.json()["donnees"][0]["statut"] == "rolled_back"
 
 
 async def test_analyse_bloque_les_critiques_corrigeables(client_org, docker):
