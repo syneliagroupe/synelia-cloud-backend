@@ -10,6 +10,7 @@ from synelia_fournisseurs import PiloteEspace, SpecEspace
 from synelia_fournisseurs.espace import VPN
 from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
+from synelia_kernel.ids import nouvel_id
 from synelia_kernel.journal import journal
 from synelia_openstack import fournisseur
 from synelia_openstack.fabrique import connexion, connexion_avec
@@ -332,6 +333,14 @@ def _ctx_amorcage_plateforme(session: AsyncSession) -> Contexte:
     )
 
 
+async def _zone_sur_proxmox(ctx: Contexte, espace_id: str) -> bool:
+    """Zone placée sur Proxmox : ni projet Keystone, ni Octavia, ni clé SSH à entretenir."""
+    from synelia.cibles import backend_de_l_espace
+
+    b = await backend_de_l_espace(ctx, espace_id)
+    return b is not None and b.type == "proxmox"
+
+
 async def _assurer_lb_secrets_zone_vps(session: AsyncSession, espace_id: str) -> None:
     """Pose `lb_id` / `lb_listener_id` depuis la config quand le LB Octavia est géré à la main."""
     r = reglages()
@@ -465,8 +474,10 @@ async def semer_zone_vps_hebergement(session: AsyncSession) -> dict[str, str]:
     await semer_zone_vps(session)
     r = reglages()
     espace_id = r.vps_zone_espace_id or ESPACE_ZONE_VPS_ID
-    lb = await provisionner_lb_zone_vps(session, espace_id)
     ctx = _ctx_amorcage_plateforme(session)
+    if await _zone_sur_proxmox(ctx, espace_id):
+        return {"espace_id": espace_id}  # l'entrée Traefik naît avec le premier hébergement
+    lb = await provisionner_lb_zone_vps(session, espace_id)
     from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
     await assurer_cle_ssh_zone(ctx)
@@ -504,6 +515,8 @@ async def semer_zone_vps(session: AsyncSession) -> None:
             await session.flush()
             log.info("zone_vps.bascule_plateforme", espace_id=espace_id)
         ctx = _ctx_amorcage_plateforme(session)
+        if await _zone_sur_proxmox(ctx, espace_id):
+            return
         try:
             zone = await depot_plateforme.secrets(ctx, espace_id)
         except erreurs.AppError as exc:
@@ -580,6 +593,19 @@ async def _provisionner_zone_vps(session: AsyncSession, espace_id: str, org_id: 
             role_equipe="platform_operator",
         ),
     )
+    from synelia.cibles import depot_backend, depot_placement
+
+    placement = None
+    if r.vps_zone_backend_id:
+        if await depot_backend.trouver(ctx, r.vps_zone_backend_id) is None:
+            # Rien plutôt que sur le mauvais cloud : le backend se déclare depuis /admin, et le
+            # prochain démarrage (ou `synelia seed zone-vps`) reprend ici.
+            log.warning("zone_vps.backend_inconnu", backend_id=r.vps_zone_backend_id)
+            return
+        placement = m.Placement(
+            id=nouvel_id(), espaceId=espace_id, backendId=r.vps_zone_backend_id, percent=100
+        )
+        await depot_placement.creer(ctx, placement)
     espace = m.EspaceCloud(
         id=espace_id,
         orgId=org_id,
@@ -614,12 +640,19 @@ async def _provisionner_zone_vps(session: AsyncSession, espace_id: str, org_id: 
         log.error(
             "zone_vps.provisioning_echoue", espace_id=espace_id, statut=resultat.get("statut")
         )
+        if placement is not None:
+            # La tenance est déjà défaite : sans ligne, le prochain démarrage réessaie, au lieu
+            # de tenir pour prête une zone sans réseau.
+            await depot.supprimer(ctx, espace_id)
+            await depot_placement.supprimer(ctx, placement.id)
         return
     ligne = await session.get(Ressource, espace_id)
     if ligne is not None:
         ligne.org_id = None
         await session.flush()
     log.info("zone_vps.provisionnee", espace_id=espace_id)
+    if await _zone_sur_proxmox(ctx, espace_id):
+        return
     await _assurer_lb_secrets_zone_vps(session, espace_id)
     try:
         zone = await depot_plateforme.secrets(_ctx_amorcage_plateforme(session), espace_id)
