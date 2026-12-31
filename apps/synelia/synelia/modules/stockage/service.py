@@ -30,10 +30,13 @@ async def bloc(ctx: Contexte, espace_id: str):
     """Le pilote de volumes du socle de l'Espace (Proxmox : disques de VM), sinon Cinder."""
     from synelia_fournisseurs import PiloteVolume
 
-    from synelia.cibles import pilote_espace_si
+    from synelia.cibles import pilote_espace_si, sur_socle
 
     p = await pilote_espace_si(ctx, espace_id, PiloteVolume)
-    return p.synchrone if p is not None else amont_cinder()
+    if p is not None:
+        return p.synchrone
+    async with sur_socle(ctx, espace_id) as epingler:
+        return epingler(amont_cinder())
 
 
 async def exiger_attache_si_besoin(ctx: Contexte, espace_id: str, vm_id: str | None) -> None:
@@ -330,7 +333,7 @@ _DELAI_ATTACH_MAX_S = 180.0
 _DELAI_ATTACH_SONDE_S = 2.0
 
 
-async def _attendre_in_use(vid: str, secrets_espace: dict, pilote_bloc=None) -> str:
+async def _attendre_in_use(vid: str, secrets_espace: dict, pilote_bloc) -> str:
     """Sonde le statut Cinder jusqu'à `in-use` (ou expiration du délai). Ne lève
     jamais : en cas d'amont illisible on renvoie le dernier statut vu (ou
     `inconnu`), l'appelant le mentionne dans son message plutôt que de faire
@@ -340,7 +343,7 @@ async def _attendre_in_use(vid: str, secrets_espace: dict, pilote_bloc=None) -> 
     while delai < _DELAI_ATTACH_MAX_S:
         try:
             statut = await asyncio.to_thread(
-                (pilote_bloc or amont_cinder()).statut_volume, vid, identifiants=secrets_espace
+                pilote_bloc.statut_volume, vid, identifiants=secrets_espace
             )
         except Exception as exc:  # noqa: BLE001 — lecture best effort, on ressonde
             logger.debug("sondage Cinder %s impossible : %s", vid, exc)

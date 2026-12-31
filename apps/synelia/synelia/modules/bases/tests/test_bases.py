@@ -469,7 +469,7 @@ async def test_taille_refusee_par_la_plateforme(client_org, pve):
 
 
 async def test_openstack_attend_le_battement_de_la_console(client_org, monkeypatch):
-    """Sans agent invité : l'état se lit sur la console série, et seul le palier change."""
+    """Sans agent invité : l'état se lit sur la console série, et seuls palier et disque changent."""
 
     class Nova(ComputeSimule):
         est_reel = True
@@ -541,6 +541,12 @@ async def test_openstack_attend_le_battement_de_la_console(client_org, monkeypat
     r = await client_org.patch(url, json={**corps, "palier": "m1"})
     assert r.status_code == 200 and nova.redim == [("srv-1", "2-8-40")], r.text
     assert (await _base(client_org, "pve-db"))["palier"] == "m1"
+    # Le disque suit le gabarit : rien à faire s'il contient déjà la taille, refus au-delà.
+    corps["palier"] = "m1"
+    for taille, dit in ((30, None), (60, "40 Go de disque")):
+        r = await client_org.patch(url, json={**corps, "tailleGo": taille})
+        assert r.status_code == (422 if dit else 200) and (dit or "") in r.text, r.text
+    assert len(nova.redim) == 1 and (await _base(client_org, "pve-db"))["tailleGo"] == 30
 
 
 def _script_cloud_init(cloud_init: str) -> str:
