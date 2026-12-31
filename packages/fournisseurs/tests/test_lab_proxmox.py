@@ -1,0 +1,270 @@
+"""Les pilotes Proxmox contre un **vrai** Proxmox VE. Ignoré sans `PVE_URL`.
+
+Labo jetable et variables : `tools/lab/proxmox/` (README). Chaque test crée et supprime ses
+propres ressources ; l'Espace, lui, est partagé par le module. ~10 min en tout.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from collections.abc import Iterator
+
+import httpx
+import pytest
+from synelia_fournisseurs import vm as v
+from synelia_fournisseurs.espace import SpecEspace, SpecVpn
+from synelia_fournisseurs.kubernetes import PoolSpec, SpecCluster
+from synelia_fournisseurs.proxmox import (
+    ConfigProxmox,
+    EspaceProxmox,
+    HoteProxmox,
+    K8sProxmox,
+    LbProxmox,
+    ReseauProxmox,
+    VmProxmox,
+    VolumeProxmox,
+    VpnProxmox,
+)
+from synelia_fournisseurs.reseau import RegleFlux, SpecLb
+from synelia_kernel import erreurs
+
+pytestmark = pytest.mark.skipif(not os.getenv("PVE_URL"), reason="PVE_URL absent : pas de labo")
+
+CIDR = "10.77.0.0/24"
+PETIT = v.Gabarit("petit", "petit", 1, 1, 10)
+MOYEN = v.Gabarit("moyen", "moyen", 2, 2, 12)
+
+
+@pytest.fixture(scope="module")
+def cfg() -> Iterator[ConfigProxmox]:
+    from dataclasses import replace
+
+    e = os.environ
+    base = ConfigProxmox(
+        url=e["PVE_URL"],
+        jeton_id=e["PVE_JETON_ID"],
+        jeton_secret=e["PVE_JETON_SECRET"],
+        noeud=e["PVE_NOEUD"],
+        verifier_tls=False,
+        stockage=e.get("PVE_STOCKAGE", "local-lvm"),
+        pont=e.get("PVE_PONT", "vmbr0"),
+        pont_public=e.get("PVE_PONT_PUBLIC"),
+        stockage_sauvegarde=e.get("PVE_STOCKAGE_SAUVEGARDE"),
+        modele_linux=e.get("PVE_MODELE_LINUX"),
+        gabarits=(PETIT, MOYEN),
+    )
+    esp = EspaceProxmox(base)
+    sec = esp.creer(SpecEspace(f"lab-{int(time.time())}", "org-lab", "ABJ", CIDR, 8, 16, 1.0))
+    try:
+        yield replace(base, pool=sec["proxmox_pool"], pont=sec["reseau_id"])
+    finally:
+        esp.supprimer(sec)
+
+
+@pytest.fixture(scope="module")
+def vm(cfg: ConfigProxmox) -> Iterator[str]:
+    """Une VM de l'Espace, agent invité joignable, partagée par les tests qui la modifient peu."""
+    pil = VmProxmox(cfg)
+    x = pil.creer(v.SpecVm("web 01", cfg.modele_linux or "", PETIT, reseau_id=cfg.pont))
+    try:
+        assert pil._attendre_ip(x.id).startswith("10.77.0.")
+        yield x.id
+    finally:
+        pil.supprimer(x.id)
+
+
+def _ping(ip: str) -> bool:
+    return subprocess.run(["ping", "-c1", "-W2", ip], capture_output=True).returncode == 0  # noqa: S603, S607
+
+
+def _http(ip: str, port: int, essais: int = 5) -> bool:
+    for _ in range(essais):
+        try:
+            return httpx.get(f"http://{ip}:{port}/", timeout=3).status_code < 500
+        except httpx.HTTPError:
+            time.sleep(1)
+    return False
+
+
+def test_images_et_statut(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    assert cfg.modele_linux in {i.id for i in pil.images()}
+    assert pil.statut(vm) == v.StatutVm.en_marche
+    assert pil.statut(f"{cfg.noeud}/99999") == v.StatutVm.absente
+
+
+def test_invite_taille_et_internet(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    sortie = pil.executer(vm, "cloud-init status --wait; nproc; df -BG --output=size / | tail -1")
+    assert "status: done" in sortie and int(sortie.split()[-1].rstrip("G")) >= 9
+    assert "200" in pil.executer(
+        vm, "curl -sS -o /dev/null -w '%{http_code}' https://deb.debian.org/debian/"
+    )
+    with pytest.raises(erreurs.AppError):
+        pil.executer(vm, "echo raté >&2; exit 3")
+
+
+def test_arret_demarrage(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    pil.action(vm, "arret")
+    assert pil.statut(vm) == v.StatutVm.arretee
+    pil.action(vm, "demarrage")
+    assert pil.statut(vm) == v.StatutVm.en_marche
+    pil._attendre_ip(vm)
+    pil.action(vm, "redemarrage")
+    pil._attendre_ip(vm)
+
+
+def test_instantane_restaure(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    pil.executer(vm, "echo avant >/root/t; sync")
+    ref = pil.instantane(vm, "avant maj")
+    assert pil.instantane_utilisable(vm, ref)
+    pil.executer(vm, "echo apres >/root/t; sync")
+    pil.restaurer(vm, ref)
+    if pil.statut(vm) == v.StatutVm.arretee:
+        pil.action(vm, "demarrage")
+    assert pil.executer(vm, "cat /root/t").strip() == "avant"
+    pil.supprimer_instantane(vm, ref)
+    pil.supprimer_instantane(vm, ref)
+    assert not pil.instantane_utilisable(vm, ref)
+
+
+def test_sauvegarde_vzdump(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    pil.executer(vm, "echo archive >/root/t; sync")
+    ref = pil.sauvegarder(vm, "nuit")
+    assert ":" in ref and pil.instantane_utilisable(vm, ref)
+    pil.executer(vm, "rm /root/t; sync")
+    pil.restaurer(vm, ref)
+    assert pil.executer(vm, "cat /root/t").strip() == "archive"
+    pil.supprimer_instantane(vm, ref)
+    assert not pil.instantane_utilisable(vm, ref)
+
+
+def test_pare_feu_et_groupes(cfg: ConfigProxmox, vm: str) -> None:
+    pil, res = VmProxmox(cfg), ReseauProxmox(cfg)
+    ip = pil._attendre_ip(vm)
+    pil.executer(vm, "systemd-run --unit=web -p Restart=always python3 -m http.server 8080")
+    time.sleep(2)
+    assert not _http(ip, 8080, 1)  # refus par défaut en entrée
+    g = res.creer_groupe({"proxmox_pool": cfg.pool or ""}, "web", None)
+    try:
+        res.ajouter_regle(g, RegleFlux("r1", "in", "tcp", "8080", "0.0.0.0/0"))
+        r2 = res.ajouter_regle(g, RegleFlux("r2", "in", "icmp", None, "0.0.0.0/0"))
+        res.attacher_groupe(g, vm)
+        res.attacher_groupe(g, vm)
+        time.sleep(12)  # pve-firewall recompile toutes les 10 s
+        assert _http(ip, 8080) and _ping(ip)
+        res.supprimer_regle(g, r2)
+        res.detacher_groupe(g, vm)
+        time.sleep(12)
+        assert not _http(ip, 8080, 1)
+    finally:
+        res.detacher_groupe(g, vm)
+        res.supprimer_groupe(g)
+    assert not res.groupe_existe(g)
+
+
+def test_reseau_supplementaire(cfg: ConfigProxmox) -> None:
+    res = ReseauProxmox(cfg)
+    net = res.creer_reseau({"proxmox_pool": cfg.pool or ""}, "back", "10.78.0.0/24")
+    assert res.reseau_existe(net["reseau_id"])
+    res.supprimer_reseau(net["reseau_id"])
+    res.supprimer_reseau(net["reseau_id"])
+    assert not res.reseau_existe(net["reseau_id"])
+
+
+def test_volume(cfg: ConfigProxmox, vm: str) -> None:
+    pil, vol = VmProxmox(cfg), VolumeProxmox(cfg)
+    volid = vol.attacher(vol.creer_volume(nom="data", taille_go=2)["id"], vm)
+    assert vol.statut_volume(volid) == "in-use"
+    disques = "lsblk -bdno SIZE,TYPE | awk '$2==\"disk\"{print $1/1073741824}' | sort -n"
+    assert "2" in pil.executer(vm, disques).split()  # vu à chaud par l'invité
+    vol.etendre(volid, 3)
+    assert "3" in pil.executer(vm, disques).split()
+    vol.detacher(volid, vm)
+    assert vol.statut_volume(volid) == "available"
+    assert vol.attacher(volid, vm) == volid
+    vol.detacher(volid, vm)
+    vol.supprimer(volid)
+    assert vol._emplacement(vm, volid) is None
+
+
+def test_ip_publique(cfg: ConfigProxmox, vm: str) -> None:
+    pil, res = VmProxmox(cfg), ReseauProxmox(cfg)
+    ip = res.reserver_ip({}, "203.0.113.20/24@203.0.113.1")
+    res.associer_ip(ip["id"] or "", vm)
+    pil._attendre_ip(vm)
+    pil.executer(vm, "cloud-init status --wait >/dev/null; true")
+    assert "203.0.113.20" in pil.executer(vm, "ip -4 -o addr")
+    assert "via 203.0.113.1 " in pil.executer(vm, "ip route get 1.1.1.1")
+    assert (pil.ip_privee(vm) or "").startswith("10.77.0.")  # pas la publique
+    res.dissocier_ip(ip["id"] or "", vm)
+    pil._attendre_ip(vm)
+    assert "203.0.113.20" not in pil.executer(vm, "ip -4 -o addr")
+
+
+def test_redimensionner(cfg: ConfigProxmox, vm: str) -> None:
+    pil = VmProxmox(cfg)
+    pil.redimensionner(vm, MOYEN)
+    pil.action(vm, "redemarrage")
+    pil._attendre_ip(vm)
+    sortie = pil.executer(vm, "nproc; awk '/MemTotal/{print int($2/1024)}' /proc/meminfo")
+    coeurs, mem = map(int, sortie.split())
+    assert coeurs == 2 and mem > 1500
+
+
+def test_repartiteur_traefik(cfg: ConfigProxmox) -> None:
+    lb = LbProxmox(cfg)
+    # L'hôte du labo n'a pas de portail : Traefik démarre et ouvre son point d'entrée quand
+    # même (404 tant qu'aucun routeur n'est lu).
+    sec = lb.creer(SpecLb("web", (("http", 80),), "http://10.77.0.1:9/x", "jeton", cfg.pont, CIDR))
+    try:
+        assert _http(sec["vip"], 80, 20)
+    finally:
+        lb.supprimer(sec)
+
+
+def test_passerelle_vpn(cfg: ConfigProxmox) -> None:
+    vpn = VpnProxmox(cfg)
+    sec = vpn.creer(SpecVpn("lab", CIDR, "203.0.113.30/24@203.0.113.1", reseau_id=cfg.pont))
+    try:
+        VmProxmox(cfg)._attendre_ip(sec["vpn_serveur_id"])
+        profil = vpn.emettre_profil(sec, "alice", "203.0.113.30", "1194")
+        assert "remote 203.0.113.30 1194" in profil and "BEGIN CERTIFICATE" in profil
+    finally:
+        vpn.supprimer(sec)
+
+
+def test_hote_docker(cfg: ConfigProxmox) -> None:
+    hote = HoteProxmox(cfg)
+    h = hote.creer("paas", MOYEN, cfg.pont, {"zone": "lab"})
+    try:
+        hote.executer(h["hote_id"], "curl -fsSL https://get.docker.com | sh")
+        assert "Hello from Docker" in hote.executer(
+            h["hote_id"], "docker run --rm mirror.gcr.io/library/hello-world"
+        )
+    finally:
+        hote.supprimer(h["hote_id"])
+
+
+def test_kubernetes_k3s(cfg: ConfigProxmox) -> None:
+    k8s = K8sProxmox(cfg)
+    cl = k8s.creer(SpecCluster("prod", 1, (PoolSpec("w", 1, 1, 2, 12),), cfg.pont, CIDR))
+    try:
+        assert k8s.statut(cl["id"]) == "CREATE_COMPLETE"
+        assert "server: https://10.77.0." in (k8s.kubeconfig(cl["id"]) or "")
+        cp = cl["id"].split(";")[0]
+        fin = time.monotonic() + 120
+        while time.monotonic() < fin:
+            noeuds = k8s.executer(cp, "k3s kubectl get nodes --no-headers")
+            if noeuds.count(" Ready") == 2:
+                break
+            time.sleep(5)
+        assert noeuds.count(" Ready") == 2, noeuds
+    finally:
+        k8s.supprimer(cl["id"])
+    assert k8s.statut(cl["id"]) == "DELETE_COMPLETE"
