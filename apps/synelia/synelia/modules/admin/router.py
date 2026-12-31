@@ -903,7 +903,7 @@ async def lancer_campagne_maj(
     # campagne « terminée » qui n'a touché aucune instance.
     raise erreurs.non_porte(
         "La mise à jour groupée des services managés n'est pas encore automatisée : la campagne "
-        "reste planifiée et aucune instance n'a été modifiée."
+        "garde son état et aucune instance n'a été modifiée."
     )
 
 
@@ -1056,7 +1056,7 @@ async def lancer_campagne_migration(
         )
     raise erreurs.non_porte(
         "Le déplacement de machines d'un socle à l'autre n'est pas encore automatisé : la "
-        "campagne reste planifiée et aucune ressource n'a été déplacée."
+        "campagne garde son état et aucune ressource n'a été déplacée."
     )
 
 
