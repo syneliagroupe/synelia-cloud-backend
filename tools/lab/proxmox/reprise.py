@@ -51,8 +51,9 @@ async def essai(app: Any) -> None:
     await passer(maintenant())  # la toute première passe ne pose qu'un point de départ
     deja = await archives()
     c, esp = await ouvrir_espace(app)
-    vm = await machine(c, esp, "web-01")
-    await dans("web-01", "echo avant >/srv/w/etat && sync")
+    # Pas « web-01 » : la graine en a déjà une, et un plan de reprise désigne ses machines par nom.
+    vm = await machine(c, esp, "lab-01")
+    await dans("lab-01", "echo avant >/srv/w/etat && sync")
 
     corps = {
         "nom": "nuit",
@@ -78,29 +79,29 @@ async def essai(app: Any) -> None:
         "siteRepli": "ABJ",
         "rpoCibleMin": 1440,
         "rtoCibleMin": 60,
-        "groupes": [{"ordre": 1, "nom": "Web", "ressources": ["web-01"], "dependances": []}],
+        "groupes": [{"ordre": 1, "nom": "Web", "ressources": ["lab-01"], "dependances": []}],
         "replication": {"mode": "planifie", "retardS": 300},
     }
     lu = await exercer(c, await travail(c, await c.post("/pra", json=pra)))
     assert lu["statut"] == "operationnel" and lu["exercices"][0]["succes"] is True
     pra["nom"] = "reprise-fausse"
-    pra["groupes"][0]["ressources"] = ["web-01", "absente"]
+    pra["groupes"][0]["ressources"] = ["lab-01", "absente"]
     lu = await exercer(c, await travail(c, await c.post("/pra", json=pra)))
     assert lu["statut"] == "degrade" and lu["exercices"][0]["succes"] is False
-    assert await dans("web-01", "cat /srv/w/etat") == "avant"
+    assert await dans("lab-01", "cat /srv/w/etat") == "avant"
 
-    await dans("web-01", "echo apres >/srv/w/etat && sync")
+    await dans("lab-01", "echo apres >/srv/w/etat && sync")
     corps_r = {"pointId": p1["id"], "cible": "origine", "granularite": "complete"}
     await travail(c, await c.post("/sauvegarde/restaurations", json=corps_r))
     for _ in range(60):
         if (
             await sh(
-                "qm list 2>/dev/null | awk '$2 ~ /^web-01/ {print $1}' | xargs -I_ qm agent _ ping 2>&1"
+                "qm list 2>/dev/null | awk '$2 ~ /^lab-01/ {print $1}' | xargs -I_ qm agent _ ping 2>&1"
             )
         ) == "":
             break
         await asyncio.sleep(3)
-    etat = await dans("web-01", "cat /srv/w/etat")
+    etat = await dans("lab-01", "cat /srv/w/etat")
     dire("après restauration, le fichier contient :", etat)
     assert etat == "avant"
 
@@ -114,10 +115,10 @@ async def essai(app: Any) -> None:
 
     for p in restants:
         await travail(
-            c, await c.delete(f"/sauvegarde/points/{p['id']}", params={"confirmation": "web-01"})
+            c, await c.delete(f"/sauvegarde/points/{p['id']}", params={"confirmation": "lab-01"})
         )
     dire("archives à la fin :", await archives())
-    await travail(c, await c.delete(f"/vms/{vm['id']}", params={"confirmation": "web-01"}))
+    await travail(c, await c.delete(f"/vms/{vm['id']}", params={"confirmation": "lab-01"}))
     await fermer_espace(c, esp)
     dire("terminé :", await sh("qm list 2>/dev/null"))
 
