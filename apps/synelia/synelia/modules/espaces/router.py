@@ -91,6 +91,15 @@ async def creer_espace(
     )
 
 
+@router.get("/plage-libre", response_model=m.PlageLibre)
+async def proposer_plage_libre(
+    backendId: str | None = None,  # noqa: N803
+    site: str | None = None,
+    ctx: Contexte = Depends(exige("espace.create", lecture=True)),
+) -> Any:
+    return m.PlageLibre(cidr=await cibles.proposer_plage(ctx, backendId, site))
+
+
 async def _espace(ctx: Contexte, espace_id: str) -> m.EspaceCloud:
     e = await depot.obtenir(ctx, espace_id)
     e = e.model_copy(update={"usage": m.Quota(**await service.usage(ctx, espace_id))})
