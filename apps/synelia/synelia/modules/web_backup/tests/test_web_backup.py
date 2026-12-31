@@ -68,16 +68,14 @@ async def test_cycle_sauvegarde(client_org):
     assert r.status_code == 202, r.text
     assert r.json()["type"] == "web.backup.restore" and r.json()["statut"] == "done"
 
-    # Granularité non prise en charge (seule "complete" restaure réellement) : échec franc,
-    # pas un faux succès silencieux.
-    r = await client_org.post(
-        f"/v1/web/backup/{sid}/restauration",
-        json={"executionId": execution_id, "granularite": "fichiers"},
-    )
-    assert r.status_code == 202, r.text
-    assert r.json()["statut"] == "failed"
-    msg = r.json()["erreur"]["message"].lower()
-    assert "granularit" in msg or "complète" in msg or "complete" in msg
+    # Ce qui écraserait le serveur entier sans le dire est refusé avant tout travail.
+    for refuse in ({"granularite": "fichiers"}, {"cible": "preproduction"}):
+        corps = {"executionId": execution_id, "granularite": "complete", **refuse}
+        r = await client_org.post(f"/v1/web/backup/{sid}/restauration", json=corps)
+        assert r.status_code == 422, r.text
+    for corps in ({"retentionJours": 0}, {"heure": "26:00"}):
+        r = await client_org.patch(f"/v1/web/backup/{sid}", json=corps)
+        assert r.status_code == 422, r.text
 
 
 async def test_erreurs_backup(client_org):

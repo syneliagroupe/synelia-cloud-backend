@@ -177,6 +177,17 @@ async def test_cycle_zone_dns(client_org):
     )
     assert r.status_code == 200
     assert any(e["type"] == "MX" for e in r.json()["enregistrements"])
+    avant = r.json()["enregistrements"]
+
+    # Réappliquer : refus nommé sans rien toucher, puis remplacement des seuls conflits.
+    r = await client_org.post(f"/v1/web/dns/{zid}/modeles/courrier", json={})
+    assert r.status_code == 409 and "MX @" in r.json()["erreur"]["message"], r.text
+    r = await client_org.post(
+        f"/v1/web/dns/{zid}/modeles/courrier", json={"remplacerExistants": True}
+    )
+    assert r.status_code == 200, r.text
+    cles = lambda liste: sorted((e["type"], e["nom"]) for e in liste)  # noqa: E731
+    assert cles(r.json()["enregistrements"]) == cles(avant)
 
     r = await client_org.delete(f"/v1/web/dns/{zid}", params={"confirmation": "mauvais"})
     assert r.status_code == 422

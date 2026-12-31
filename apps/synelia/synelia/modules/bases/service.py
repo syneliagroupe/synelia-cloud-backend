@@ -31,38 +31,48 @@ def amont() -> ComputeSimule:
     return fournisseur(ComputeSimule, ComputeOpenStack)
 
 
-# Le lab ne possède aujourd'hui que deux gabarits Nova réels — taillés pour Kubernetes,
-# pas de gabarit dédié aux bases managées. On rattache les paliers les plus légers à
-# `k8s.worker` et les autres à `k8s.master`, même convention que web_hebergement.
-_GABARIT_NOM_PAR_PALIER = {
-    "s1": "k8s.worker",
-    "s2": "k8s.worker",
-    "m1": "k8s.master",
-    "m2": "k8s.master",
-    "l1": "k8s.master",
-    "xl1": "k8s.master",
-}
-# Repli en mode simulé (catalogue de démo sans `k8s.*`) : le plus proche du palier.
-_GABARIT_SIMULE_PAR_PALIER = {
-    "s1": "s1.small",
-    "s2": "g1.medium",
-    "m1": "g1.medium",
-    "m2": "g1.large",
-    "l1": "g1.large",
-    "xl1": "g1.xlarge",
+# (vCPU, RAM Go) des paliers, les mêmes sur les deux socles : ce qui est annoncé, livré, facturé.
+PALIERS = {
+    "s1": (1, 2),
+    "s2": (2, 4),
+    "m1": (2, 8),
+    "m2": (4, 16),
+    "l1": (8, 32),
+    "xl1": (16, 64),
 }
 
 
-async def gabarit_pour_palier(palier: str) -> str:
-    nom = _GABARIT_NOM_PAR_PALIER.get(palier, "k8s.worker")
-    # `amont().gabarits()` (openstacksdk, synchrone) est déchargé via `asyncio.to_thread` :
-    # même garde que `vms.service`, sans quoi un appel amont lent gèlerait la boucle asyncio
-    # — donc l'API entière, tous tenants confondus.
+async def gabarit_pour_palier(palier: str, taille_go: int) -> str:
+    """Le gabarit Nova exactement à la taille du palier, au plus petit disque qui contient la
+    base ; `422` s'il n'existe pas : jamais une autre machine que celle demandée."""
+    if not amont().est_reel:
+        return palier
+    # `gabarits()` (openstacksdk, synchrone) bloquerait la boucle asyncio, donc toute l'API.
     gabarits = await asyncio.to_thread(amont().gabarits)
-    g = next((f for f in gabarits if f["nom"] == nom), None)
-    if g:
-        return str(g["id"])
-    return _GABARIT_SIMULE_PAR_PALIER.get(palier, "g1.medium")
+    par_palier = {
+        p: [g for g in gabarits if (g["vcpu"], g["ramGo"]) == taille]
+        for p, taille in PALIERS.items()
+    }
+    if not par_palier[palier]:
+        offerts = [p for p, g in par_palier.items() if g]
+        vcpu, ram = PALIERS[palier]
+        raise erreurs.non_porte(
+            f"Ce socle n'a pas de machine de {vcpu} vCPU et {ram} Go de RAM pour le palier "
+            f"{palier}. Paliers disponibles : {', '.join(offerts) or 'aucun'}."
+        )
+    assez = [g for g in par_palier[palier] if g["diskGo"] >= taille_go]
+    if not assez:
+        maxi = max(g["diskGo"] for g in par_palier[palier])
+        raise erreurs.non_porte(
+            f"Sur ce socle, le palier {palier} est limité à {maxi} Go de disque "
+            f"({taille_go} Go demandés)."
+        )
+    return str(min(assez, key=lambda g: g["diskGo"])["id"])
+
+
+def exiger_palier(palier: str) -> None:
+    if palier not in PALIERS:
+        raise erreurs.validation("Palier inconnu.", {"palier": ", ".join(PALIERS)})
 
 
 async def image_ubuntu() -> str:
@@ -86,17 +96,6 @@ def generer_identifiants(moteur: str) -> dict[str, str]:
 
 def nouveau_mot_de_passe() -> str:
     return jeton_opaque(16)
-
-
-# (vCPU, RAM Go) des paliers sur une VM clonée ; OpenStack les tient de ses gabarits Nova.
-_PALIERS_PVE = {
-    "s1": (1, 2),
-    "s2": (2, 4),
-    "m1": (2, 8),
-    "m2": (4, 16),
-    "l1": (8, 32),
-    "xl1": (16, 64),
-}
 
 
 async def hote(ctx: Contexte, espace_id: str):
@@ -235,7 +234,7 @@ async def creer_instance(
         amont().creer_serveur,
         nom=nom,
         image_id=image or await image_ubuntu(),
-        gabarit_id=await gabarit_pour_palier(base.palier),
+        gabarit_id=await gabarit_pour_palier(base.palier, base.tailleGo),
         reseau_id=reseau_id,
         identifiants=secrets_espace,
         org_id=ctx.org_id_ou_none,
@@ -252,7 +251,7 @@ async def creer_instance(
 
 
 def _gabarit_pve(palier: str, taille_go: int) -> Gabarit:
-    vcpu, ram = _PALIERS_PVE.get(palier, (2, 8))
+    vcpu, ram = PALIERS[palier]
     return Gabarit(palier, palier, vcpu, ram, taille_go or 20)
 
 
@@ -334,6 +333,9 @@ async def creer(ctx: Contexte, corps: m.BaseManageeCreation) -> tuple[m.BaseMana
     if corps.version and not inst.version_valide(corps.version):
         message = "Attendu : un numéro de version, par exemple « 16 » ou « 8.4 »."
         raise erreurs.validation(message, {"version": message})
+    exiger_palier(corps.palier)
+    if await hote(ctx, corps.espaceId) is None:
+        await gabarit_pour_palier(corps.palier, corps.tailleGo or 20)
     identifiants = generer_identifiants(corps.moteur)
     base = m.BaseManagee(
         id=nouvel_id(),
@@ -418,8 +420,8 @@ async def _valider_modification(
             )
         if base.moteur == "mongodb" and inst.est_majeure("mongodb", base.version, c["version"]):
             raise erreurs.non_porte("MongoDB : le changement de version majeure n'est pas proposé.")
-    if "palier" in c and c["palier"] not in _PALIERS_PVE:
-        raise erreurs.validation("Palier inconnu.", {"palier": ", ".join(_PALIERS_PVE)})
+    if "palier" in c:
+        exiger_palier(c["palier"])
     if c.get("tailleGo", base.tailleGo) < base.tailleGo:
         raise erreurs.validation(
             "Un disque ne se réduit pas.", {"tailleGo": f"Au moins {base.tailleGo} Go."}
@@ -433,10 +435,7 @@ async def _valider_modification(
                 f"Sur ce socle, une base en service change de palier seulement ({', '.join(hors)} "
                 "demandé). Créez une nouvelle base et importez-y vos données."
             )
-        if await gabarit_pour_palier(base.palier) == await gabarit_pour_palier(c["palier"]):
-            raise erreurs.non_porte(
-                f"Sur ce socle, {base.palier} et {c['palier']} donnent la même machine."
-            )
+        await gabarit_pour_palier(c["palier"], base.tailleGo)
     return c
 
 
@@ -709,7 +708,7 @@ class ExecuteurBaseUpdate(Executeur):
                     await p.redimensionner(sid, _gabarit_pve(palier, taille))
                 else:
                     await asyncio.to_thread(
-                        amont().redimensionner, sid, await gabarit_pour_palier(palier)
+                        amont().redimensionner, sid, await gabarit_pour_palier(palier, taille)
                     )
                 _noter(travail, redimensionnes=[*faits, sid])
             await attendre_instance(ctx, base, sid, None, depuis=int(time.time()))

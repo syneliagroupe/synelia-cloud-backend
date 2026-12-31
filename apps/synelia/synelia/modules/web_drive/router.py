@@ -141,6 +141,11 @@ async def modifier_drive(
     }
     if corps.sieges is not None:
         modifs["sieges"] = _sieges_souscrits(drive, corps.sieges)
+    # Le dépôt fusionne en surface : un réglage partiel y effacerait ses voisins.
+    for cle in ("partage", "versionsFichiers", "corbeille"):
+        if cle in modifs:
+            recus = {k: v for k, v in modifs[cle].items() if v is not None}
+            modifs[cle] = getattr(drive, cle).model_dump(mode="json") | recus
     await depot.modifier(ctx, driveId, modifs)
     await journaliser(
         ctx,

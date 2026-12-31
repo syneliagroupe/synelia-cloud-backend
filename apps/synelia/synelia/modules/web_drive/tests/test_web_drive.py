@@ -1,5 +1,6 @@
 """Drive (Web Cloud) : activation 202, sièges 201/409/402, ouverture 201.
 
+import sys
 Un domaine n'a qu'un seul serveur (VPS) : Drive s'installe sur l'hébergement déjà en
 service pour ce domaine, il n'obtient plus sa propre VM — l'activer sans hébergement
 préalable est désormais un vrai refus (409), pas une simulation muette."""
@@ -61,6 +62,18 @@ async def test_cycle_drive(client_org):
     r = await client_org.patch(f"/v1/web/drive/{did}", json={"palier": "starter"})
     assert r.status_code == 200 and r.json()["palier"] == "starter"
 
+    # Un réglage partiel ne touche que lui.
+    avant = r.json()
+    corps = {
+        "partage": {"motDePasseObligatoire": not avant["partage"]["motDePasseObligatoire"]},
+        "versionsFichiers": {"retentionJours": 7},
+        "corbeille": {"retentionJours": 9},
+    }
+    r = await client_org.patch(f"/v1/web/drive/{did}", json=corps)
+    assert r.status_code == 200, r.text
+    for cle, recu in corps.items():
+        assert r.json()[cle] == avant[cle] | recu
+
     r = await client_org.post(f"/v1/web/drive/{did}/ouverture")
     assert r.status_code == 201, r.text
     ouv = r.json()
@@ -97,7 +110,9 @@ async def test_quota_drive(client_org, monkeypatch):
     async def membre(_ctx, _id):
         """Le quota se compte ici sur des personnes fictives."""
 
-    monkeypatch.setattr("synelia.modules.web_drive.router.exiger_membre", membre)
+    # Le paquet réexporte `router` : le module se prend dans `sys.modules`.
+    module = sys.modules["synelia.modules.web_drive.router"]
+    monkeypatch.setattr(module, "exiger_membre", membre)
     await _creer_hebergement(client_org, "quota.ci")
     r = await client_org.post(
         "/v1/web/drive", json={"domaine": "quota.ci", "palier": "starter", "sieges": 2}

@@ -7,7 +7,7 @@ async def test_liste_modeles_seedes(client_org):
     r = await client_org.get("/v1/modeles")
     assert r.status_code == 200
     corps = r.json()
-    assert corps["pagination"]["total"] == 8
+    assert corps["pagination"]["total"] == 11
     slugs = {d["slug"] for d in corps["donnees"]}
     assert {
         "wordpress",
@@ -18,13 +18,16 @@ async def test_liste_modeles_seedes(client_org):
         "n8n",
         "metabase",
         "gitlab",
-    } <= slugs
+        "nextcloud",
+        "grafana",
+        "vaultwarden",
+    } == slugs
 
 
 async def test_liste_modeles_stable(client_org):
     await client_org.get("/v1/modeles")
     r = await client_org.get("/v1/modeles")
-    assert r.json()["pagination"]["total"] == 8
+    assert r.json()["pagination"]["total"] == 11
 
 
 async def test_filtres_modeles(client_org):
