@@ -13,14 +13,11 @@ sed -i '/^URL=/d' /etc/synelia/env; echo "URL=$url" >> /etc/synelia/env
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq nginx git curl unzip jq openssl >/dev/null
-export BUN_INSTALL=/usr/local
-[ "$(bun --version 2>/dev/null)" = 1.4.0 ] || curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.0"
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh
 command -v node >/dev/null || { curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null; apt-get install -y -qq nodejs >/dev/null; }
 
 cd /srv/synelia
 [ -d api ] || git clone -q -b master https://github.com/syneliagroupe/synelia-cloud-backend api
-[ -d web ] || git clone -q -b claude/console-integration https://github.com/syneliagroupe/synelia-cloud web
 
 # Les mots de passe de la graine sont publics (dépôt) : l'API n'est joignable de
 # l'extérieur (fichier « pret ») qu'une fois ces mots de passe remplacés.
@@ -46,7 +43,7 @@ touch /run/synelia/pret
 wait $pid
 E
 
-# Suit les branches d'intégration. Un changement d'API remet les données de démo à zéro.
+# Suit `master` du backend. Un changement d'API remet les données de démo à zéro.
 cat > /usr/local/bin/synelia-maj <<'E'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -62,22 +59,23 @@ if [ "$(git rev-parse origin/master)" != "$(cat /srv/synelia/api.sha 2>/dev/null
   [ -f /run/synelia/pret ]
   git rev-parse HEAD > /srv/synelia/api.sha
 fi
-cd /srv/synelia/web
-b=claude/console-integration
-git fetch -q origin $b
-cible="$(git rev-parse FETCH_HEAD) $URL"
-if [ "$cible" != "$(cat /srv/synelia/web.sha 2>/dev/null)" ]; then
-  git reset -q --hard FETCH_HEAD
-  bun install --frozen-lockfile
-  NEXT_PUBLIC_API_URL="$URL/v1" bun run build
-  # Construit à côté puis bascule : la version en ligne sert jusqu'au dernier moment.
-  d=/srv/synelia/web-$(git rev-parse --short HEAD)-$(date +%s)
-  cp -a .next/standalone "$d"; cp -a .next/static "$d/.next/static"; cp -a public "$d/public"
-  ln -sfn "$d" /srv/synelia/web-actif
-  systemctl restart synelia-web
-  echo "$cible" > /srv/synelia/web.sha
-  ls -dt /srv/synelia/web-*-* | tail -n +3 | xargs -r rm -rf
-fi
+E
+
+# La console vient d'un dépôt privé : elle est construite ailleurs et déposée ici en
+# archive (`empaqueter-web.sh`), sans jeton d'accès sur cette machine publique.
+cat > /usr/local/bin/synelia-web-poser <<'E'
+#!/usr/bin/env bash
+# usage : synelia-web-poser <archive.tgz> <sha256>
+set -euo pipefail
+echo "$2  $1" | sha256sum -c --quiet
+d=/srv/synelia/web-$(date +%s)
+mkdir "$d"
+tar -xzf "$1" -C "$d" --no-same-owner
+ln -sfn "$d" /srv/synelia/web-actif
+systemctl restart synelia-web
+cp "$d/COMMIT" /srv/synelia/web.sha
+rm -f "$1"
+ls -dt /srv/synelia/web-[0-9]* | tail -n +3 | xargs -r rm -rf
 E
 chmod +x /usr/local/bin/synelia-*
 
