@@ -60,7 +60,8 @@ _GABARIT = Template(
     </div>
   </div>
 </body>
-</html>"""
+</html>""",
+    autoescape=True,  # noms, sujets et messages sont saisis par des utilisateurs
 )
 
 
