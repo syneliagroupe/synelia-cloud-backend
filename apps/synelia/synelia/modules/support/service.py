@@ -53,6 +53,12 @@ async def avec_notes(ctx: Contexte, tickets: list[m.Ticket]) -> list[m.Ticket]:
     ]
 
 
+async def enregistrer_ticket_plateforme(ctx: Contexte, ticket: m.Ticket) -> None:
+    """L'organisation du ticket n'est pas forcément celle de la session : la RLS le masquerait."""
+    async with rls.sans_org(ctx.session):
+        await detenteur_tickets.creer(ctx, ticket, org_id=ticket.orgId)
+
+
 async def exiger_mes_pieces(ctx: Contexte, ids: list[str] | None) -> list[Ressource]:
     """On ne joint que ce qu'on a soi-même téléversé : citer l'identifiant d'un autre fichier
     ne doit pas y donner accès."""

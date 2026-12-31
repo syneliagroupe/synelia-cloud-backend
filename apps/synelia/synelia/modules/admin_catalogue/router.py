@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import func, select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Organisation
+from synelia_db.modeles import Organisation, Ressource
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
@@ -49,6 +49,16 @@ depot_cycle = Depot(
     champ_nom="periode",
     libelle="Cycle de facturation",
 )
+
+# Objet du courriel et ce qu'il ajoute, par niveau. Aucun niveau ne suspend quoi que ce soit.
+RELANCES: dict[str, tuple[str, list[str]]] = {
+    "rappel": ("Rappel", []),
+    "mise_en_demeure": ("Mise en demeure", ["Merci de la régler sans délai."]),
+    "suspension": (
+        "Avis avant suspension",
+        ["Sans règlement, vos services peuvent être suspendus."],
+    ),
+}
 
 
 async def _souscriptions(ctx: Contexte) -> dict[str, int]:
@@ -380,34 +390,9 @@ async def lister_impayes(
     orgId: str | None = None,
     ctx: Contexte = Depends(exige_admin("invoice.view")),
 ) -> Any:  # noqa: N803
-    depot_f = Depot("facture", m.Facture, plateforme=True)
-    aujourdhui = date.today()
-    impayes = []
-    noms: dict[str, str] = {}
-    for f in await depot_f.tous(ctx):
-        if orgId and f.orgId != orgId:
-            continue
-        if f.statut not in ("emise", "impayee") or not f.echeance:
-            continue
-        retard = (aujourdhui - f.echeance).days
-        if retard < 0 or (retardMinJours is not None and retard < retardMinJours):
-            continue
-        if f.orgId not in noms:
-            o = await ctx.session.get(Organisation, f.orgId)
-            noms[f.orgId] = o.nom if o else f.orgId
-        impayes.append(
-            m.Impaye(
-                id=f.numero,
-                org=noms[f.orgId],
-                orgId=f.orgId,
-                facture=f.numero,
-                montant=f.total,
-                echeance=f.echeance,
-                retardJours=retard,
-                relances=0,
-                prochaineAction="mise_en_demeure" if retard >= 15 else "rappel",
-            )
-        )
+    from synelia.modules.organisations.service import impayes as impayes_de
+
+    impayes = [i for i in await impayes_de(ctx, orgId) if i.retardJours >= (retardMinJours or 0)]
     return filtrer_trier_paginer(impayes, page, tri_defaut="retardJours")
 
 
@@ -420,32 +405,59 @@ async def lancer_relances(
     corps: m.AdminFacturationImpayesRelancesPostRequest,
     ctx: Contexte = Depends(exige_admin("invoice.view")),
 ) -> Any:
-    depot_f = Depot("facture", m.Facture, plateforme=True)
+    from synelia.modules.admin import service as admin_service
+
+    objet, suite = RELANCES[corps.niveau]
+    factures = await Depot("facture", m.Facture, plateforme=True).tous(ctx)
     envoyees = 0
-    for facture_id in corps.factures:
-        try:
-            facture = await depot_f.obtenir(ctx, facture_id)
-        except Exception:  # noqa: BLE001, S112
-            # Facture introuvable : ne compte pas comme relance envoyée.
+    injoignables = 0
+    for ref in dict.fromkeys(corps.factures):
+        # La console désigne la facture par son numéro (`Impaye.id`). Un numéro ambigu n'est pas
+        # relancé : le rappel partirait au mauvais client.
+        trouvees = [f for f in factures if ref in (f.id, f.numero)]
+        if len(trouvees) != 1 or trouvees[0].statut not in ("emise", "impayee"):
             continue
-        # Bug réel corrigé : `facture.relances` n'a jamais existé sur le modèle `Facture`
-        # (seul `Impaye.relances`, une valeur d'affichage toujours à 0, en porte un) — cet
-        # accès levait systématiquement une `AttributeError`, interceptée par le `except`
-        # ci-dessous jusqu'ici, si bien que *toute* relance sur une facture réelle échouait
-        # silencieusement (toujours `envoyees: 0`, quelle que soit la facture). On ne compte
-        # désormais une relance comme envoyée que si la facture existe et est réellement
-        # impayée, sans écrire un champ inexistant sur le modèle.
-        if facture.statut not in ("emise", "impayee"):
+        facture = trouvees[0]
+        sujet = f"{objet} : facture {facture.numero}"
+        texte = (
+            f"Votre facture {facture.numero} de {facture.total} {facture.devise}, "
+            f"à échéance le {facture.echeance}, reste à régler."
+        )
+        membres = await admin_service.membres_a_prevenir(
+            ctx, facture.orgId, ["org_admin", "billing_manager"]
+        )
+        joints = await admin_service.envoyer_courriels(
+            membres,
+            f"{sujet} — Synelia Cloud",
+            [texte, *suite],
+            bouton_texte="Voir la facture",
+            bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{facture.id}",
+        )
+        appareils = await push.jetons(ctx.session, org_id=facture.orgId, action="invoice.view")
+        push.envoyer(appareils, sujet, texte, {"factureId": facture.id, "lien": "/app/facturation"})
+        if not joints and not appareils:
+            injoignables += bool(membres)
             continue
         envoyees += 1
-        await push.notifier(
-            ctx.session,
-            f"Rappel : facture {facture.numero}",
-            f"{facture.total} {facture.devise} à régler, échéance {facture.echeance}.",
-            {"factureId": facture.id, "lien": "/app/facturation"},
-            org_id=facture.orgId,
-            action="invoice.view",
+        ctx.session.add(
+            Ressource(
+                id=nouvel_id(),
+                org_id=facture.orgId,
+                type="relance_facture",
+                nom=facture.numero,
+                parent_id=facture.id,
+                donnees={
+                    "factureId": facture.id,
+                    "niveau": corps.niveau,
+                    "date": maintenant().date().isoformat(),
+                },
+            )
         )
+    if injoignables and not envoyees:
+        raise erreurs.amont_indisponible(
+            "smtp", "Aucune relance n'est partie : vérifiez le compte SMTP de la plateforme."
+        )
+    await ctx.session.flush()
     await journaliser(
         ctx,
         action="facturation.relances",
