@@ -85,3 +85,43 @@ def test_attendre_deployment_ne_croit_pas_l_ancienne_version(monkeypatch, pret):
         with pytest.raises(AppError, match="ImagePullBackOff") as exc_info:
             K8sWorkloadReel().attendre_deployment("ns", "x", 60)
         assert exc_info.value.statut == 424
+
+
+@pytest.mark.parametrize("reussit", [True, False])
+def test_executer_tache(monkeypatch, reussit):
+    """Le Job porte sa propre étiquette : ses pods ne doivent pas répondre à la place du service."""
+    from kubernetes import client
+
+    volumes, jobs = [], []
+    etat = SimpleNamespace(succeeded=reussit, failed=not reussit, conditions=None)
+    lots = SimpleNamespace(
+        create_namespaced_job=lambda ns, corps: jobs.append(corps),
+        read_namespaced_job=lambda *_: SimpleNamespace(status=etat),
+    )
+    k = K8sWorkloadReel()
+    monkeypatch.setattr(client, "BatchV1Api", lambda _: lots)
+    monkeypatch.setattr(k, "_api_client", lambda: None)
+    monkeypatch.setattr(k, "_assurer_volumes", lambda *a: volumes.append(a))
+    monkeypatch.setattr(k, "journaux", lambda ns, nom, n: f"journal de {nom}")
+
+    def lancer():
+        return k.executer_tache(
+            "ns",
+            "svc-a-copies",
+            "i:1",
+            ["true"],
+            {"A": "b"},
+            montage="/c",
+            disque_go=10,
+            attente_s=5,
+        )
+
+    if reussit:
+        assert lancer().startswith("journal de svc-a-copies-")
+    else:
+        with pytest.raises(AppError, match="journal de svc-a-copies-"):
+            lancer()
+    (job,) = jobs
+    assert volumes == [("ns", "svc-a-copies", ["svc-a-copies"], 10)]
+    assert job.spec.template.metadata.labels == {"app": job.metadata.name}
+    assert job.spec.backoff_limit == 0 and job.spec.template.spec.restart_policy == "Never"
