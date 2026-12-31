@@ -382,6 +382,25 @@ async def test_releves_conserves_pour_l_historique(client_org, cpu, monkeypatch)
     )
 
 
+async def test_courbes_completees_par_le_point_du_moment():
+    """Un répartiteur Proxmox : trafic historisé par le socle, requêtes lues à l'instant."""
+    from synelia_fournisseurs import SpecMesure
+
+    class Pilote:
+        portees = {"lb": frozenset({"reseau_entrant", "rps"})}
+
+        async def historique(self, spec, fenetre):
+            return {"reseau_entrant": [(0.0, 1.0), (3600.0, 2.0)]}
+
+        async def releve(self, spec):
+            return {"reseau_entrant": 9.0, "rps": 12.5}
+
+    c = mesures.Mesurable("lb", "load_balancer", "lb", SpecMesure("lb", "pve/1"), Pilote())
+    points = {s.metrique: [p.valeur for p in s.points] for s in await mesures.series(c, "24h")}
+    assert points["reseau_entrant"] == [1.0, 2.0] and points["rps"] == [12.5]
+    assert points["latence_p95"] == []
+
+
 # ── événements, journaux, métriques ──────────────────────────────────────────
 async def test_evenements_supervision(client_org):
     await _vm(client_org)
