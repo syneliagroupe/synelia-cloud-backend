@@ -99,11 +99,11 @@ async def essai(app: Any) -> None:
     x = await vm()
     for _ in range(30):
         x = (await c.get(f"/vms/{x['id']}")).json()
-        if x.get("ipPrivee"):
+        if x["ips"]:
             break
         await asyncio.sleep(3)
-    print("VM :", {k: x.get(k) for k in ("statut", "ipPrivee", "vcpu", "ramGo", "diskGo")})
-    assert x["statut"] == "running" and (x.get("ipPrivee") or "").startswith("10.79.0.")
+    print("VM :", {k: x.get(k) for k in ("statut", "ips", "vcpu", "ramGo", "diskGo")})
+    assert x["statut"] == "running" and x["ips"][0]["adresse"].startswith("10.79.0.")
     await travail(c, await c.delete(f"/vms/{x['id']}", params={"confirmation": "web-01"}))
     await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": "lab-pve"}))
     print("OK : Espace et VM créés puis supprimés par le portail.")
