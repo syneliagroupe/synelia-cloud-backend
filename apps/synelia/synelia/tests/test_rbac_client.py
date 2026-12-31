@@ -45,3 +45,38 @@ async def test_role_actif_est_org_admin(client_org):
     assert r.status_code == 200
     assert r.json()["roleActif"] == "org_admin"
     assert r.json()["utilisateur"]["email"] == "org-admin@test-client.ci"
+
+
+async def test_lecture_seule_ne_touche_pas_aux_travaux(client_org):
+    """Un membre en lecture seule suit les travaux sans pouvoir les relancer, annuler ou purger."""
+    from synelia_testing import inscrire_et_verifier
+
+    from synelia.modules.bases.tests.test_bases import _espace
+
+    vm = {"nom": "panne-creation-rbac", "imageId": "ubuntu-24.04"}
+    vm |= {"espaceId": await _espace(client_org), "vcpu": 2, "ramGo": 4, "diskGo": 40}
+    travail = (await client_org.post("/v1/vms", json=vm)).json()
+    assert travail["statut"] == "rolled_back", travail
+
+    lecteur = await inscrire_et_verifier(
+        client_org, "lecteur@test-client.ci", "Lecteur", "Lecteur!2026"
+    )
+    r = await client_org.post(
+        "/v1/membres",
+        json={"userId": lecteur["utilisateur"]["id"], "role": "read_only", "scopeType": "org"},
+    )
+    assert r.status_code == 201, r.text
+    entetes = {"Authorization": f"Bearer {lecteur['accessToken']}"}
+    chemin = f"/v1/travaux/{travail['id']}"
+
+    assert (await client_org.get(chemin, headers=entetes)).status_code == 200
+    for refuse in (
+        await client_org.post(f"{chemin}/relance", headers=entetes),
+        await client_org.post(f"{chemin}/annulation", headers=entetes),
+        await client_org.delete(chemin, params={"confirmation": travail["id"]}, headers=entetes),
+    ):
+        assert refuse.status_code == 403, refuse.text
+        assert "org_admin" in refuse.json()["rolesRequis"]
+
+    r = await client_org.post(f"{chemin}/relance")
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
