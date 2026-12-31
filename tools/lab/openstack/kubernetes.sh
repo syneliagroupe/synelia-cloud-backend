@@ -30,6 +30,7 @@ crudini --set /etc/magnum/magnum.conf cluster_template kubernetes_default_networ
 crudini --set /etc/magnum/magnum.conf nova_client api_version 2.15
 crudini --set /etc/magnum/magnum.conf certificates cert_manager_type x509keypair
 crudini --set /etc/magnum/magnum.conf trust cluster_user_trust True
+systemctl kill -s KILL devstack@magnum-cond # son arrêt propre ne se termine jamais
 systemctl restart devstack@magnum-api devstack@magnum-cond
 
 cd /root
