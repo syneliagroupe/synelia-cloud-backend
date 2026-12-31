@@ -10,7 +10,7 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
-from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.deps import Contexte, Page, exige, exige_admin, exiger_confirmation
 from synelia.modules.ia_agents import budget, cles, connaissances, flux, service
 from synelia.modules.ia_agents.cles import ENTETE_CLE_IA, depot_cles
 from synelia.modules.ia_agents.connaissances import depot_connaissance
@@ -40,7 +40,9 @@ async def lister_modeles_ia(
     status_code=status.HTTP_201_CREATED,
     response_model_exclude_none=True,
 )
-async def creer_modele_ia(corps: m.ModeleIACreation, ctx: Contexte = Depends(exige(None))) -> Any:
+async def creer_modele_ia(
+    corps: m.ModeleIACreation, ctx: Contexte = Depends(exige_admin("catalog.edit"))
+) -> Any:
     await service._semer_modeles(ctx)
     donnees = corps.model_dump(exclude={"invocable", "statut"})
     modele = m.ModeleIA(
@@ -323,7 +325,7 @@ async def reprendre_execution_flux(
         travail is None
         or travail.type != flux.TYPE_TRAVAIL
         or travail.cible_id != fluxId
-        or (travail.org_id and travail.org_id != ctx.org_id_ou_none)
+        or travail.org_id != ctx.org_id
     ):
         raise erreurs.introuvable("Travail", travailId)
     attente = (travail.contexte or {}).get("attente")

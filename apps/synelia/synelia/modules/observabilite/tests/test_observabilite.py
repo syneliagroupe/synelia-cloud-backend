@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -418,7 +419,31 @@ async def test_journaux(client_org):
     assert r.status_code == 200, r.text
     corps = r.json()
     assert isinstance(corps["lignes"], list)
-    assert "lienVictoriaLogs" in corps
+    assert corps.get("lienVictoriaLogs") is None  # la console montre toute la plateforme
+
+    r = await client_org.get("/v1/observabilite/journaux", params={"ressourceId": "vm-demo-web"})
+    assert r.status_code == 404, r.text
+    r = await client_org.get("/v1/observabilite/journaux", params={"niveau": "ERROR or *"})
+    assert r.status_code == 422, r.text
+
+
+async def test_journaux_bornes_a_l_organisation(client_org, monkeypatch):
+    envois = []
+
+    class Journaux:
+        def lien_logs(self, _):
+            return "x"
+
+        def extrait_logs(self, org_id, *_):
+            envois.append(org_id)
+            return [
+                {"ts": "2026-12-31T10:00:00Z", "niveau": "ERROR", "source": "s", "message": "m"}
+            ] * 21
+
+    monkeypatch.setattr(sys.modules["synelia.modules.observabilite.router"], "_victoria", Journaux)
+    r = await client_org.get("/v1/observabilite/journaux")
+    assert r.status_code == 200 and r.json()["tronque"] and len(r.json()["lignes"]) == 20
+    assert envois == [client_org.headers["X-Organisation-Id"]]
 
 
 async def test_metriques_sans_ressource_ni_tuile_a_zero(client_org):

@@ -13,6 +13,7 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
+from synelia.cibles import exiger_espace
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import depot as depot_espaces
@@ -112,6 +113,7 @@ async def creer_reseau(
 ) -> Any:
     await depot_reseau.exiger_nom_libre(ctx, corps.nom)
     _valider_cidr(corps.cidr)
+    await exiger_espace(ctx, corps.espaceId)
     secrets_amont = await creer_reseau_amont(ctx, corps.espaceId, corps.nom, corps.cidr)
     reseau = m.Reseau(
         id=nouvel_id(),
@@ -338,6 +340,7 @@ async def creer_groupe_securite(
     corps: m.GroupeSecuriteCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
     await depot_groupe.exiger_nom_libre(ctx, corps.nom)
+    await exiger_espace(ctx, corps.espaceId)
     pp = corps.defaultPolicy
     politique = (
         m.DefaultPolicy(ingress=pp.ingress or "deny", egress=pp.egress or "deny")
@@ -614,6 +617,7 @@ def _ecouteurs(layer: str, demandes: list[m.Listener1] | None) -> list[m.Listene
 async def creer_load_balancer(
     corps: m.LoadBalancerCreation, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:
+    await exiger_espace(ctx, corps.espaceId)
     await _exiger_socle_lb(ctx, corps, corps.exposure)
     await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)

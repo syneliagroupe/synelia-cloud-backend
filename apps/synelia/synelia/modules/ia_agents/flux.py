@@ -29,9 +29,8 @@ Ce que chaque type d'étape fait *réellement* — le détail exact vaut mieux q
   borné par `maxIterations`.
 - `humain` : pause réelle. Lève `PauseHumaine` ; le travail reste `running` avec un message
   explicite sur sa tâche. `POST .../reprendre` débloque.
-- `code` : `eval` réellement exécuté, dans un espace de noms restreint (`ponytail` : ceci n'est
-  PAS un bac à sable — pas d'isolation process/mémoire, juste des builtins retirés. Suffisant
-  pour ce labo, pas pour un multi-tenant hostile).
+- `code` : évalue une expression de transformation, limitée à une liste fermée de constructions
+  (`expression.py`).
 - `reponse` : marque la sortie finale du flux. Son `detail` (le seul champ texte libre du
   contrat pour une étape) sert de gabarit, comme le `detail` d'une étape `agent` sert déjà à
   autre chose ailleurs dans l'interface.
@@ -44,13 +43,12 @@ Ce que chaque type d'étape fait *réellement* — le détail exact vaut mieux q
 
 from __future__ import annotations
 
-import ast
-import builtins
 import operator
 import os
 import re
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
@@ -61,7 +59,7 @@ from synelia_kernel.journal import journal
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
-from synelia.modules.ia_agents import service
+from synelia.modules.ia_agents import expression, service
 from synelia.modules.ia_agents.service import depot_agents
 from synelia.securite import emettre_acces
 from synelia.travaux import Executeur, PauseHumaine, demarrer_travail, executeur, moteur
@@ -310,7 +308,8 @@ async def _executer_connaissance(ctx: Contexte, etat: _Etat, etape: m.EtapeFlux)
     )
     requete = _rendre(str(base), etat.variables)
     port = os.environ.get("PORT", "4000")
-    url = f"http://127.0.0.1:{port}/v1/ia/connaissances/{etape.connaissanceId}/rechercher"
+    base_id = quote(etape.connaissanceId, safe="")
+    url = f"http://127.0.0.1:{port}/v1/ia/connaissances/{base_id}/rechercher"
     jeton = ctx.entete("Authorization")
     if not jeton and ctx.principal and ctx.principal.utilisateur_id:
         # Hors requête HTTP (`synelia worker`, `travaux/local.py`) : la fausse requête que le
@@ -398,38 +397,9 @@ def _executer_humain(etat: _Etat, etape: m.EtapeFlux, suffixe: str) -> str:
     )
 
 
-_BUILTINS_AUTORISES = {
-    n: getattr(builtins, n)
-    for n in (
-        "str",
-        "int",
-        "float",
-        "bool",
-        "len",
-        "abs",
-        "round",
-        "min",
-        "max",
-        "sum",
-        "sorted",
-        "list",
-        "dict",
-    )
-}
-
-
 def _executer_code(etat: _Etat, etape: m.EtapeFlux) -> Any:
-    # ponytail : `eval` d'une seule expression, builtins réduits à une poignée de fonctions pures
-    # de transformation de données — pas un bac à sable réel (pas d'isolation process/mémoire/CPU).
-    # Suffisant pour une transformation simple dans ce labo ; ne PAS réutiliser tel quel face à du
-    # code non fiable en production multi-tenant.
-    code = etape.detail or ""
-    espace = {"variables": dict(etat.variables), "entree": etat.derniere_sortie}
     try:
-        arbre = ast.parse(code, mode="eval")
-        return eval(  # noqa: S307
-            compile(arbre, "<etape-code>", "eval"), {"__builtins__": _BUILTINS_AUTORISES}, espace
-        )
+        return expression.evaluer(etape.detail or "", dict(etat.variables), etat.derniere_sortie)
     except Exception as exc:  # noqa: BLE001
         raise erreurs.validation(f"Étape code « {etape.nom} » invalide : {exc}") from exc
 

@@ -873,9 +873,9 @@ _KUBECTL = "k3s kubectl"
 
 # Copie de la base du serveur avant une montée de version : etcd en HA, sinon SQLite (dont
 # l'API de sauvegarde rend une copie cohérente sans arrêter k3s). Rejouée, elle ne remplace pas
-# une copie déjà prise.
+# une copie déjà prise. k3s crée `db/etcd` même en SQLite : seul `member` prouve etcd.
 _COPIE = r"""set -e
-if [ -d /var/lib/rancher/k3s/server/db/etcd ]; then
+if [ -d /var/lib/rancher/k3s/server/db/etcd/member ]; then
   k3s etcd-snapshot save --name avant-{version} >/dev/null; exit 0
 fi
 umask 077; f=/var/lib/rancher/k3s-avant-{version}.db

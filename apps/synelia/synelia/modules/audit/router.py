@@ -124,7 +124,7 @@ async def telecharger_export_audit(
 ) -> Response:
     travail = await ctx.session.get(Travail, travailId)
     if travail is None or (
-        travail.org_id != ctx.org_id_ou_none
+        (travail.org_id is None or travail.org_id != ctx.org_id_ou_none)
         and not (ctx.principal and ctx.principal.est_admin_plateforme)
     ):
         raise erreurs.introuvable("Travail", travailId)

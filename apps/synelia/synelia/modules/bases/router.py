@@ -8,10 +8,12 @@ from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 
 from synelia.audit import journaliser
+from synelia.cibles import exiger_espace
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.bases import service
 from synelia.modules.bases.service import PORTS, depot
 from synelia.modules.observabilite.mesures import series_ressource
+from synelia.modules.reseau.service import exiger_reseau
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/bases", tags=["Bases managées"])
@@ -47,6 +49,9 @@ async def creer_base_managee(
     corps: m.BaseManageeCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot.exiger_nom_libre(ctx, corps.nom)
+    await exiger_espace(ctx, corps.espaceId)
+    if corps.reseauId:
+        await exiger_reseau(ctx, corps.espaceId, corps.reseauId)
     base, travail = await service.creer(ctx, corps)
     await journaliser(
         ctx,
