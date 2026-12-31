@@ -17,6 +17,7 @@ from synelia_kernel.ids import jeton_opaque, nouvel_id
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
+from synelia.cibles import sur_socle, sur_son_socle
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.modules.bases import installation as inst
@@ -105,6 +106,7 @@ async def hote(ctx: Contexte, espace_id: str):
     return await pilote_espace_si(ctx, espace_id, PiloteHote)
 
 
+@sur_son_socle
 async def reel(ctx: Contexte, base: m.BaseManagee) -> bool:
     """Faux quand rien ne tourne derrière la base (mode simulé, démonstration)."""
     return await hote(ctx, base.espaceId) is not None or amont().est_reel
@@ -147,6 +149,7 @@ def nom_sql(base: m.BaseManagee, secrets: dict[str, str]) -> str:
     return secrets.get("nom_sql") or base.nom
 
 
+@sur_son_socle
 async def etat_instance(ctx: Contexte, espace_id: str, sid: str) -> inst.Etat | None:
     """Ce que dit la VM : par l'agent invité, ou par son battement sur la console série."""
     p = await hote(ctx, espace_id)
@@ -156,6 +159,7 @@ async def etat_instance(ctx: Contexte, espace_id: str, sid: str) -> inst.Etat | 
     return inst.lire_etat("\n".join(lignes))
 
 
+@sur_son_socle
 async def attendre_instance(
     ctx: Contexte, base: m.BaseManagee, sid: str, op: str | None, depuis: int = 0
 ) -> None:
@@ -187,6 +191,7 @@ async def attendre_instance(
 
 
 # ── la VM ────────────────────────────────────────────────────────────────
+@sur_son_socle
 async def creer_instance(
     ctx: Contexte,
     base: m.BaseManagee,
@@ -255,6 +260,7 @@ def _gabarit_pve(palier: str, taille_go: int) -> Gabarit:
     return Gabarit(palier, palier, vcpu, ram, taille_go or 20)
 
 
+@sur_son_socle
 async def supprimer_instance(ctx: Contexte, espace_id: str, sid: str) -> None:
     p = await hote(ctx, espace_id)
     if p is not None:
@@ -329,6 +335,7 @@ async def exiger_disponible(ctx: Contexte, base: m.BaseManagee) -> None:
         )
 
 
+@sur_son_socle
 async def creer(ctx: Contexte, corps: m.BaseManageeCreation) -> tuple[m.BaseManagee, dict]:
     if corps.version and not inst.version_valide(corps.version):
         message = "Attendu : un numéro de version, par exemple « 16 » ou « 8.4 »."
@@ -384,6 +391,7 @@ async def creer(ctx: Contexte, corps: m.BaseManageeCreation) -> tuple[m.BaseMana
     return base, travail
 
 
+@sur_son_socle
 async def _valider_modification(
     ctx: Contexte, base: m.BaseManagee, corps: m.BaseManageeCreation
 ) -> dict[str, Any]:
@@ -655,12 +663,13 @@ class ExecuteurBaseRestore(_CreationDeBase):
         if await hote(ctx, source.espaceId) is not None:
             image = sid
         else:
-            image = await asyncio.to_thread(
-                amont().instantane,
-                sid,
-                f"restauration-{nouvelle.id[-12:]}",
-                identifiants=await self._identifiants(ctx, source),
-            )
+            async with sur_socle(ctx, source.espaceId):
+                image = await asyncio.to_thread(
+                    amont().instantane,
+                    sid,
+                    f"restauration-{nouvelle.id[-12:]}",
+                    identifiants=await self._identifiants(ctx, source),
+                )
             _noter(travail, image_id=image)
         return await self._lancer(ctx, travail, nouvelle, "restaurer", str(instant), image=image)
 
@@ -675,7 +684,10 @@ class ExecuteurBaseRestore(_CreationDeBase):
             identifiants = await self._identifiants(ctx, base)
             # Glance garde l'image d'un serveur qui en dépend encore (Ceph) : sans gravité.
             with suppress(Exception):
-                await asyncio.to_thread(amont().supprimer_image, image, identifiants=identifiants)
+                async with sur_socle(ctx, base.espaceId):
+                    await asyncio.to_thread(
+                        amont().supprimer_image, image, identifiants=identifiants
+                    )
             _noter(travail, image_id=None)
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -696,7 +708,8 @@ class ExecuteurBaseUpdate(Executeur):
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         base = await depot.obtenir(ctx, travail.cible_id or "")
         operation = travail.contexte["operations"][index]
-        return await getattr(self, f"_{operation}")(ctx, travail, base, travail.entree or {})
+        async with sur_socle(ctx, base.espaceId):
+            return await getattr(self, f"_{operation}")(ctx, travail, base, travail.entree or {})
 
     async def _taille(self, ctx: Contexte, travail: Travail, base: m.BaseManagee, c: dict) -> None:
         palier, taille = c.get("palier", base.palier), c.get("tailleGo", base.tailleGo)

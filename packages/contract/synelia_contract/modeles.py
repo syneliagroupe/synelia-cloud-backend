@@ -898,6 +898,9 @@ class ConnexionBackend(BaseModel):
         ),
     ] = None
     definiLe: Annotated[AwareDatetime | None, Field(description="Date de dépôt du secret.")] = None
+    region: Annotated[
+        str | None, Field(description="OpenStack : région visée. Absente, `RegionOne`.")
+    ] = None
     noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
     stockage: str | None = None
     stockageSauvegarde: Annotated[
@@ -921,7 +924,10 @@ class ConnexionBackendSaisie(BaseModel):
     url: str
     jetonId: str
     jetonSecret: Annotated[str, Field(description="Accepté en écriture, chiffré, jamais renvoyé.")]
-    noeud: str | None = None
+    region: Annotated[
+        str | None, Field(description="OpenStack : région visée. Absente, `RegionOne`.")
+    ] = None
+    noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
     stockage: str | None = None
     stockageSauvegarde: Annotated[
         str | None,

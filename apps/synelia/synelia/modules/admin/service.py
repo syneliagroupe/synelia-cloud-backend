@@ -23,10 +23,8 @@ from synelia_kernel import courriel, erreurs
 from synelia_kernel.dates import dans, depuis_iso, maintenant
 from synelia_kernel.ids import jeton_opaque
 from synelia_kernel.journal import journal
-from synelia_openstack import fournisseur
-from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
-from synelia import push
+from synelia import cibles, push
 from synelia.cibles import depot_backend, depot_placement, socle_repond
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -41,10 +39,6 @@ BACKEND_REEL_ID = "backend-abj"  # seul backend réellement adossé au lab OpenS
 # les chiffres étaient inventés — un datacenter fantôme avec des nombres précis est plus
 # trompeur qu'un site absent. Le site physique GBM (Grand-Bassam) reste un choix valide
 # ailleurs dans le produit (sélection d'Espace, DRP) : seul ce backend fictif est retiré.
-
-
-def amont() -> ComputeSimule:
-    return fournisseur(ComputeSimule, ComputeOpenStack)
 
 
 depot_fenetre = Depot(
@@ -129,24 +123,21 @@ async def amacer_backends(ctx: Contexte, *, tolerer_panne: bool = False) -> list
         await depot_backend.supprimer(ctx, "backend-gbm")
         existants = [b for b in existants if b.id != "backend-gbm"]
 
-    # `amont().capacite_plateforme` (openstacksdk, synchrone) est déchargé via
-    # `asyncio.to_thread` : même garde que `vms.service`, sans quoi un appel amont lent
-    # gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
-    try:
-        reel = await asyncio.to_thread(amont().capacite_plateforme)
-    except Exception:
-        if not tolerer_panne:
-            raise
-        reel = None
-    if reel is not None:
-        actuel = next((b for b in existants if b.id == BACKEND_REEL_ID), None)
-        cap = m.Quota(vcpu=reel["vcpu"], ramGo=reel["ramGo"], stockageTo=reel["stockageTo"])
-        if actuel is not None and (actuel.hosts != reel["hosts"] or actuel.capacite != cap):
-            await depot_backend.modifier(
-                ctx,
-                BACKEND_REEL_ID,
-                {"hosts": reel["hosts"], "capacite": cap.model_dump(mode="json")},
-            )
+    async def relever(b: m.Backend) -> dict[str, object]:
+        # Un socle injoignable garde sa dernière capacité connue : l'écran doit s'afficher pour
+        # qu'on répare sa connexion.
+        try:
+            return await asyncio.wait_for(cibles.capacite_openstack(ctx, b), timeout=10)
+        except Exception:
+            if not tolerer_panne and await cibles.openstack_du_socle(ctx, b) is None:
+                raise
+            return {}
+
+    for b in [b for b in existants if b.type == "openstack"]:
+        releve = await relever(b)
+        capacite = b.capacite.model_dump(mode="json")
+        if releve and releve != {"hosts": b.hosts, "capacite": capacite}:
+            await depot_backend.modifier(ctx, b.id, releve)
             existants = await depot_backend.tous(ctx)
     return await avec_occupation(ctx, existants)
 

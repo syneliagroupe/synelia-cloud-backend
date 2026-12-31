@@ -177,7 +177,7 @@ async def declarer_backend(
     if any(b.code == corps.code for b in await depot_backend.tous(ctx)):
         raise erreurs.nom_deja_pris(corps.code)
     b = m.Backend(
-        id=f"backend-{nouvel_id()[:8]}",
+        id=f"backend-{nouvel_id()[-12:]}",
         code=corps.code,
         type=corps.type,
         site=corps.site,
@@ -202,6 +202,10 @@ async def tester_backend(
 ) -> Any:  # noqa: N803
     b = await depot_backend.obtenir(ctx, backendId)
     resultat = await cibles.tester_backend(ctx, b)
+    if (absentes := resultat.pop("absentes", None)) is not None:
+        await depot_backend.definir_secrets(ctx, b.id, {"absentes": " ".join(absentes)})
+    if b.type == "openstack" and (releve := await cibles.capacite_openstack(ctx, b)):
+        await depot_backend.modifier(ctx, b.id, releve)
     # Un Proxmox naît sans capacité : le premier test réussi la relève. Une capacité déjà
     # saisie (grappe de plusieurs nœuds) n'est jamais écrasée.
     if b.type == "proxmox" and not b.capacite.vcpu:

@@ -120,7 +120,7 @@ TOLERES: dict[tuple[str, str], int] = {
     ("routeur-importe-sql-ou-amont", "admin_jetons/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "audit/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "auth/router.py"): 2,
-    ("routeur-importe-sql-ou-amont", "catalogue/router.py"): 2,
+    ("routeur-importe-sql-ou-amont", "catalogue/router.py"): 1,
     ("routeur-importe-sql-ou-amont", "compte/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "facturation/router.py"): 1,
     ("routeur-importe-sql-ou-amont", "ia_agents/router.py"): 1,
@@ -133,7 +133,6 @@ TOLERES: dict[tuple[str, str], int] = {
     ("routeur-importe-sql-ou-amont", "transverses/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "travaux/router.py"): 2,
     ("routeur-importe-sql-ou-amont", "web_hebergement/router_hebergements.py"): 1,
-    ("test-fournisseur-openstack", "espaces/openvpn.py"): 1,
     ("test-fournisseur-openstack", "espaces/service.py"): 5,
 }
 

@@ -16,7 +16,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.compute import GABARITS, ComputeOpenStack, ComputeSimule
 from synelia_openstack.magnum import MagnumOpenStack, MagnumSimule
 
-from synelia.cibles import pilote_espace
+from synelia.cibles import pilote_espace, sur_son_socle
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, PauseHumaine, executeur
@@ -154,6 +154,7 @@ def _compute_amont() -> ComputeSimule:
 _DELTA_DIAGNOSTICS_S = 0.6
 
 
+@sur_son_socle
 async def metriques_instantanees(ctx: Contexte, cluster: m.ClusterK8s) -> dict[str, Any] | None:
     """CPU/RAM/réseau instantanés du cluster, agrégés depuis les diagnostics Nova/libvirt réels
     (mêmes deux relevés espacés que `MetriquesOpenStack.releve`) de chacune des VM
