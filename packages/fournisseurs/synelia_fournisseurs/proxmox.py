@@ -22,6 +22,7 @@ clés SSH, l'utilisateur et le réseau passent par les champs cloud-init natifs 
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import itertools
@@ -43,6 +44,7 @@ from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
+_MORCEAU = 45_000  # octets par `file-write` : 60 000 caractères une fois en base64
 _TIMEOUT_HTTP_S = 45  # cf. `synelia_openstack.fabrique._TIMEOUT_API_S` : jamais d'attente infinie
 
 
@@ -154,9 +156,33 @@ class _Pve:
                         "proxmox",
                         f"Commande en échec ({s['exitcode']}) : {(s.get('err-data') or '')[-300:]}",
                     )
+                if s.get("out-truncated"):  # l'agent plafonne : jamais une sortie amputée
+                    raise erreurs.amont_indisponible(
+                        "proxmox", "Sortie de commande trop longue pour l'agent invité."
+                    )
                 return s.get("out-data") or ""
             time.sleep(2)
         raise erreurs.amont_indisponible("proxmox", "Commande dans l'invité non terminée à temps.")
+
+    def ecrire(self, vm_id: str, fichiers: dict[str, str]) -> None:
+        """Écrit des fichiers dans l'invité, sans que leur contenu (mots de passe) passe par une
+        ligne de commande. `file-write` borne un envoi à 60 Ko : au-delà, par morceaux."""
+        dossiers = sorted({c.rsplit("/", 1)[0] for c in fichiers})
+        self.executer(vm_id, "mkdir -p " + " ".join(shq(d) for d in dossiers))
+        for chemin, contenu in fichiers.items():
+            brut = contenu.encode()
+            morceaux = [brut[i : i + _MORCEAU] for i in range(0, len(brut), _MORCEAU)] or [b""]
+            for i, morceau in enumerate(morceaux):
+                self._api(
+                    "POST",
+                    self._qemu(vm_id) + "/agent/file-write",
+                    file=chemin if len(morceaux) == 1 else f"{chemin}.part{i:06d}",
+                    content=base64.b64encode(morceau).decode(),
+                    encode=0,  # déjà en base64 : Proxmox n'encode pas l'UTF-8 lui-même
+                )
+            if len(morceaux) > 1:
+                q = shq(chemin)
+                self.executer(vm_id, f"cat {q}.part* >{q} && rm -f {q}.part*")
 
     def lire_fichier(self, vm_id: str, chemin: str) -> str:
         return (self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}).get(
@@ -972,7 +998,8 @@ class VolumeProxmox(_Pve):
 
 class HoteProxmox(_Pve):
     """VM clonée du gabarit Linux que le portail pilote par l'agent invité : l'hôte Docker
-    d'un projet PaaS. Le pare-feu de la VM refuse tout en entrée sauf ce qu'on y ouvre."""
+    d'un projet PaaS, ou le serveur d'un hébergement web. Le pare-feu de la VM refuse tout en
+    entrée sauf ce qu'on y ouvre."""
 
     est_reel = True
     capacites: frozenset[str] = frozenset()
@@ -1008,6 +1035,15 @@ class HoteProxmox(_Pve):
             enable=1,
             comment="synelia:hote",
         )
+
+    def mesurer(self, hote_id: str) -> dict[str, float] | None:
+        s = self._api("GET", self._qemu(hote_id) + "/status/current") or {}
+        if s.get("status") != "running" or not s.get("maxmem"):
+            return None
+        return {
+            "cpu": float(s.get("cpu") or 0) * 100,
+            "ram": float(s.get("mem") or 0) / float(s["maxmem"]) * 100,
+        }
 
     def supprimer(self, hote_id: str) -> None:
         VmProxmox(self.cfg, self._http).supprimer(hote_id)

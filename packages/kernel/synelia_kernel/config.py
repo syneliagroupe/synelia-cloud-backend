@@ -83,6 +83,9 @@ class Reglages(BaseSettings):
     # n'est alors plus consultée.
     vps_zone_espace_id: str | None = None
     vps_zone_org_id: str | None = None
+    # Backend (id de `/admin/backends`) où provisionner la zone la première fois ; vide : le
+    # socle du processus. Sans effet sur une zone qui existe déjà.
+    vps_zone_backend_id: str | None = None
     # LB Octavia partagé (lab) : non créé par `ExecuteurEspaceCreate`, posé à la main une fois.
     vps_zone_lb_id: str | None = None
     vps_zone_lb_listener_id: str | None = None
