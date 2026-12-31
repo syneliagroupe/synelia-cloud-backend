@@ -6362,6 +6362,93 @@
         }
       }
     },
+    "/auth/mfa/enrolement": {
+      "post": {
+        "tags": [
+          "Authentification"
+        ],
+        "operationId": "enrolerMfaConnexion",
+        "summary": "Configurer un second facteur pendant la connexion",
+        "description": "Pour un compte à qui le second facteur est imposé sans en avoir encore : la connexion a renvoyé `enrolementMfa`. Le secret attend un premier code, envoyé à `/auth/mfa` avec le même défi, qui active le second facteur et ouvre la session. `409` quand le compte a déjà un second facteur : ce défi ne permet jamais de le remplacer.",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "defiMfa": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "defiMfa"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Secret et codes de secours renvoyés une seule fois.",
+                  "properties": {
+                    "secret": {
+                      "type": "string"
+                    },
+                    "urlOtpauth": {
+                      "type": "string"
+                    },
+                    "codesSecours": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "secret",
+                    "urlOtpauth",
+                    "codesSecours"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/auth/mot-de-passe/oubli": {
       "post": {
         "tags": [
@@ -16010,6 +16097,7 @@
         ],
         "operationId": "relancerInvitation",
         "summary": "Renvoyer une invitation",
+        "description": "Un nouveau lien part par courriel et repousse l’échéance ; le lien précédent cesse de fonctionner.",
         "x-rbac": "member.invite",
         "parameters": [
           {
@@ -18577,6 +18665,10 @@
                   },
                   "scopeId": {
                     "type": "string"
+                  },
+                  "mfaExigee": {
+                    "type": "boolean",
+                    "description": "Impose un second facteur à cette personne dans cette organisation."
                   }
                 }
               }
@@ -21104,6 +21196,148 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/organisations/{orgId}/demande-fermeture": {
+      "post": {
+        "tags": [
+          "Organisations"
+        ],
+        "operationId": "demanderFermetureOrganisation",
+        "summary": "Demander la clôture de son organisation",
+        "description": "Enregistre la demande et ouvre un ticket de support : rien n’est arrêté ni supprimé, c’est l’équipe Synelia qui traite la suite. `409` quand une demande est déjà en cours.",
+        "x-rbac": "org.close.request",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "$ref": "#/components/parameters/Confirmation"
+          },
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de l’organisation.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "org-dba"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "motif": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Organisations"
+        ],
+        "operationId": "annulerFermetureOrganisation",
+        "summary": "Annuler la demande de clôture de son organisation",
+        "x-rbac": "org.close.request",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de l’organisation.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "org-dba"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -26567,7 +26801,7 @@
         ],
         "operationId": "rotationnerCleApi",
         "summary": "Faire tourner le secret d’une clé",
-        "description": "L’ancien secret reste valable le temps du délai de grâce demandé.",
+        "description": "L’ancien secret cesse de fonctionner immédiatement. `delaiGraceHeures` est noté au journal d’audit, sans effet sur l’ancien secret.",
         "x-rbac": "sso.configure",
         "parameters": [
           {
@@ -42375,10 +42609,6 @@
           "nom": {
             "type": "string"
           },
-          "nomReel": {
-            "type": "string",
-            "description": "Nom à donner à un client S3 (aws-cli, rclone) : préfixé, donc différent de `nom`."
-          },
           "region": {
             "type": "string",
             "enum": [
@@ -42500,7 +42730,6 @@
           },
           "replication": {
             "type": "object",
-            "description": "À la modification, `null` arrête la réplication.",
             "properties": {
               "cible": {
                 "type": "string",
@@ -42509,8 +42738,7 @@
                   "GBM"
                 ]
               }
-            },
-            "nullable": true
+            }
           },
           "accessLogs": {
             "type": "boolean"
@@ -44871,6 +45099,30 @@
         "required": [
           "type",
           "specification"
+        ]
+      },
+      "DemandeFermeture": {
+        "type": "object",
+        "description": "Demande de clôture en cours. Elle n’arrête et ne supprime rien par elle-même.",
+        "properties": {
+          "demandeeLe": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "demandeePar": {
+            "type": "string",
+            "description": "Courriel de la personne qui a fait la demande."
+          },
+          "motif": {
+            "type": "string"
+          },
+          "ticketNumero": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "demandeeLe",
+          "demandeePar"
         ]
       },
       "DemandeRestauration": {
@@ -48481,6 +48733,9 @@
               "expiree",
               "revoquee"
             ]
+          },
+          "mfaExigee": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -48529,6 +48784,10 @@
           },
           "message": {
             "type": "string"
+          },
+          "mfaExigee": {
+            "type": "boolean",
+            "description": "Impose un second facteur dès la première connexion à cette organisation."
           }
         },
         "required": [
@@ -49304,6 +49563,10 @@
           },
           "scopeLabel": {
             "type": "string"
+          },
+          "mfaExigee": {
+            "type": "boolean",
+            "description": "Second facteur imposé à cette personne, en plus de la politique d’organisation."
           },
           "utilisateur": {
             "$ref": "#/components/schemas/Utilisateur"
@@ -50453,6 +50716,9 @@
           },
           "domaine": {
             "type": "string"
+          },
+          "demandeFermeture": {
+            "$ref": "#/components/schemas/DemandeFermeture"
           }
         },
         "required": [
@@ -53767,6 +54033,10 @@
           "defiMfa": {
             "type": "string",
             "description": "Identifiant du défi à renvoyer à `/auth/mfa`."
+          },
+          "enrolementMfa": {
+            "type": "boolean",
+            "description": "Vrai quand le compte n’a pas encore de second facteur : passer d’abord par `/auth/mfa/enrolement`."
           }
         },
         "required": [

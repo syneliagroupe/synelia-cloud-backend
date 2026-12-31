@@ -130,6 +130,21 @@ def politiques_securite(brutes: dict[str, Any] | None) -> dict[str, Any]:
     return p
 
 
+def mfa_membres(brutes: dict[str, Any] | None) -> list[str]:
+    """Courriels des personnes dont l'organisation exige le second facteur une par une.
+
+    Rangés à côté des politiques, par courriel : l'exigence peut ainsi être posée dès
+    l'invitation, avant que le compte n'existe."""
+    return (brutes or {}).get("mfaMembres") or []
+
+
+def mfa_imposee(brutes: dict[str, Any] | None, email: str) -> bool:
+    """L'organisation exige-t-elle le second facteur de cette personne ?"""
+    return bool(politiques_securite(brutes)["mfa"].get("obligatoire")) or (
+        email.lower() in mfa_membres(brutes)
+    )
+
+
 def role_effectif_equipe(equipe: dict[str, Any] | None) -> str | None:
     """Rôle réellement actif d'un membre de l'équipe Synelia — calculé à chaque lecture,
     jamais stocké muté : le rôle d'une élévation temporaire tant qu'elle est active et non

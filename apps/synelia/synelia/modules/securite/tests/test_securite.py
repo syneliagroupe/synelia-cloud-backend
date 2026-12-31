@@ -387,3 +387,16 @@ async def test_cle_api_ips_autorisees_autorise_dans_la_liste(client):
         "/v1/securite/cles-api", headers={"Authorization": "", "X-Api-Key": secret}
     )
     assert r.status_code == 200
+
+
+async def test_restriction_ip_sans_plage_refusee(client):
+    """Active et vide, elle couperait tout le monde, y compris qui pourrait la corriger."""
+    r = await client.put(
+        "/v1/securite/politiques",
+        json={
+            "mfa": {"obligatoire": False, "methodes": ["totp"]},
+            "session": {"dureeMaxMin": 720, "inactiviteMin": 60},
+            "restrictionIp": {"actif": True, "plages": []},
+        },
+    )
+    assert r.status_code == 422, r.text

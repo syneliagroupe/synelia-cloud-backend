@@ -12,7 +12,7 @@ from synelia_kernel.config import reglages
 from synelia_kernel.dates import dans, maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
-from synelia.securite import emettre_acces, hacher_jeton, politiques_securite
+from synelia.securite import emettre_acces, hacher_jeton, mfa_imposee, politiques_securite
 
 
 def utilisateur_contrat(u: Utilisateur) -> dict[str, Any]:
@@ -161,6 +161,6 @@ async def mfa_exigee(session, u: Utilisateur, org_id: str | None) -> bool:
         return True
     if org_id:
         o = await session.get(Organisation, org_id)
-        if o and (o.politiques or {}).get("mfa", {}).get("obligatoire"):
+        if o and mfa_imposee(o.politiques, u.email):
             return True
     return False

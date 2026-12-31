@@ -1220,7 +1220,7 @@ async def lister_membres_organisation(
         .order_by(Membership.cree_le)
     )
     lignes = (await ctx.session.execute(q)).all()
-    return [membre_contrat(ctx, mem, u) for mem, u in lignes]
+    return [await membre_contrat(ctx, mem, u) for mem, u in lignes]
 
 
 @router.get(

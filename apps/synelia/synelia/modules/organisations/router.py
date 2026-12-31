@@ -8,12 +8,14 @@ from synelia_contract import modeles as m
 from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, Utilisateur
 from synelia_kernel import erreurs
+from synelia_kernel.dates import maintenant
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.modules.auth import service as auth
 from synelia.modules.organisations import service
+from synelia.modules.support.router import creer_ticket, detenteur_tickets, repondre_ticket
 
 router = APIRouter(prefix="/organisations", tags=["Organisations"])
 router_utilisateurs = APIRouter(prefix="/utilisateurs", tags=["Compte & organisation active"])
@@ -238,6 +240,90 @@ async def reactiver_organisation(orgId: str, ctx: Contexte = Depends(exige("org.
         cible_id=o.id,
         cible=o.nom,
         org_id=o.id,
+    )
+    return await service.vers_contrat(ctx, o)
+
+
+async def _organisation_active(ctx: Contexte, org_id: str) -> Organisation:
+    """La demande et son ticket vivent dans l'organisation active : l'équipe Synelia l'ouvre d'abord."""
+    if ctx.org_id_ou_none != org_id:
+        raise erreurs.introuvable("Organisation", org_id)
+    return await service.obtenir(ctx, org_id)
+
+
+@router.post(
+    "/{orgId}/demande-fermeture",
+    response_model=m.Organisation,
+    status_code=status.HTTP_201_CREATED,
+    response_model_exclude_none=True,
+)
+async def demander_fermeture_organisation(
+    orgId: str,
+    corps: m.OrganisationsOrgIdDemandeFermeturePostRequest,
+    confirmation: str | None = None,
+    ctx: Contexte = Depends(exige("org.close.request")),
+) -> Any:  # noqa: N803
+    """Enregistre la demande et ouvre un ticket. N'arrête, ne suspend et ne supprime rien."""
+    o = await _organisation_active(ctx, orgId)
+    exiger_confirmation(o.nom, confirmation)
+    if await service.demandes_fermeture.compter(ctx):
+        raise erreurs.conflit("La clôture est déjà demandée.", code="cloture_deja_demandee")
+    motif = (corps.motif or "").strip()
+    auteur = ctx.principal.email if ctx.principal and ctx.principal.email else "inconnu"
+    ticket = await creer_ticket(
+        m.TicketCreation(
+            sujet="Demande de clôture de l'organisation",
+            gravite="majeure",
+            contenu=f"{auteur} demande la clôture de l'organisation {o.nom}."
+            + (f"\n\nMotif : {motif}" if motif else ""),
+        ),
+        ctx,
+    )
+    await service.demandes_fermeture.creer(
+        ctx,
+        m.DemandeFermeture(
+            demandeeLe=maintenant(),
+            demandeePar=auteur,
+            motif=motif or None,
+            ticketNumero=ticket["numero"],
+        ),
+        parent_id=ticket["id"],
+    )
+    await journaliser(
+        ctx,
+        action="organisation.cloture_demandee",
+        cible_type="organisation",
+        cible_id=o.id,
+        cible=o.nom,
+        details={"motif": motif, "ticket": ticket["numero"]},
+    )
+    return await service.vers_contrat(ctx, o)
+
+
+@router.delete(
+    "/{orgId}/demande-fermeture", response_model=m.Organisation, response_model_exclude_none=True
+)
+async def annuler_demande_fermeture(
+    orgId: str, ctx: Contexte = Depends(exige("org.close.request"))
+) -> Any:  # noqa: N803
+    o = await _organisation_active(ctx, orgId)
+    demandes = await service.demandes_fermeture.lignes(ctx)
+    if not demandes:
+        raise erreurs.conflit("Aucune clôture n'est demandée.", code="cloture_non_demandee")
+    for d in demandes:
+        await service.demandes_fermeture.supprimer(ctx, d.id)
+        if d.parent_id and await detenteur_tickets.trouver(ctx, d.parent_id):
+            await repondre_ticket(
+                d.parent_id,
+                m.MessageTicket(contenu="La demande de clôture est annulée.", cloture=True),
+                ctx,
+            )
+    await journaliser(
+        ctx,
+        action="organisation.cloture_annulee",
+        cible_type="organisation",
+        cible_id=o.id,
+        cible=o.nom,
     )
     return await service.vers_contrat(ctx, o)
 

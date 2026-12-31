@@ -17,7 +17,7 @@ from synelia_kernel.ids import jeton_opaque, nouvel_id, prefixe_lisible
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
-from synelia.securite import hacher_jeton, politiques_securite
+from synelia.securite import hacher_jeton, mfa_membres, politiques_securite
 
 router = APIRouter(prefix="/securite", tags=["Sécurité & accès"])
 
@@ -28,7 +28,7 @@ REAUTH_FENETRE_MIN = 15
 
 
 def politiques_contrat(o: Organisation) -> dict[str, Any]:
-    return politiques_securite(o.politiques)
+    return {k: v for k, v in politiques_securite(o.politiques).items() if k != "mfaMembres"}
 
 
 def cle_contrat(c: CleApi) -> dict[str, Any]:
@@ -243,7 +243,15 @@ async def modifier_politiques_securite(
     o = await _org(ctx)
     actuelles = politiques_contrat(o)
     nouvelles = corps.model_dump(mode="json", exclude_none=True)
-    o.politiques = nouvelles
+    restriction = nouvelles.get("restrictionIp") or {}
+    if restriction.get("actif") and not restriction.get("plages"):
+        # Plus personne ne pourrait se connecter, pas même pour corriger la politique.
+        raise erreurs.validation(
+            "Ajoutez au moins une plage d'adresses avant d'activer la restriction.",
+            {"restrictionIp.plages": "requis"},
+        )
+    # L'exigence par personne (`PATCH /membres/{id}`) n'est pas dans ce corps : on la garde.
+    o.politiques = {**nouvelles, "mfaMembres": mfa_membres(o.politiques)}
     sessions_invalidees = 0
     if actuelles.get("session", {}).get("dureeMaxMin") != nouvelles.get("session", {}).get(
         "dureeMaxMin"
@@ -470,7 +478,7 @@ async def tester_sso(ctx: Contexte = Depends(exige("sso.configure"))) -> Any:
     resultat = {"succes": False, "etapes": etapes, "correlationId": ctx.correlation_id}
     o.sso = {
         **(o.sso or {}),
-        "dernierTest": {"horodatage": maintenant().isoformat(), "succes": False},
+        "dernierTest": {"date": maintenant().isoformat(), "succes": False},
     }
     await ctx.session.flush()
     await journaliser(

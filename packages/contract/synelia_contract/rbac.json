@@ -523,6 +523,23 @@
       }
     },
     {
+      "id": "org.close.request",
+      "libelle": "Demander la clôture de l’organisation",
+      "groupe": "Organisation",
+      "perms": {
+        "super_admin": "full",
+        "platform_operator": "none",
+        "org_admin": "full",
+        "espace_admin": "none",
+        "project_owner": "none",
+        "operator": "none",
+        "service_admin": "none",
+        "billing_manager": "none",
+        "compliance": "none",
+        "read_only": "none"
+      }
+    },
+    {
       "id": "invoice.view",
       "libelle": "Voir les factures",
       "groupe": "Finance",

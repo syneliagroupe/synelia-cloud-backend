@@ -26,6 +26,10 @@ TYPES_COMPTES = {
 }
 
 
+# Une demande de clôture au plus par organisation, rattachée au ticket qui la suit.
+demandes_fermeture = Depot("demande_fermeture", m.DemandeFermeture)
+
+
 def visible(ctx: Contexte, org_id: str) -> bool:
     p = ctx.principal
     return bool(p) and (p.est_admin_plateforme or org_id == ctx.org_id_ou_none)
@@ -52,6 +56,7 @@ async def vers_contrat(ctx: Contexte, o: Organisation) -> dict[str, Any]:
     from synelia.modules.facturation.service import revenu_mensuel
 
     ca, vcpu = await revenu_mensuel(ctx, o.id)
+    demandes = await demandes_fermeture.tous(ctx, org_id=o.id)
     return {
         "caMensuel": ca,
         "consommationVcpu": vcpu,
@@ -67,6 +72,7 @@ async def vers_contrat(ctx: Contexte, o: Organisation) -> dict[str, Any]:
         "utilisateurs": await nb_utilisateurs(ctx, o.id),
         "tenantPlan": o.tenant_plan,
         "domaine": o.domaine,
+        "demandeFermeture": demandes[0] if demandes else None,
     }
 
 

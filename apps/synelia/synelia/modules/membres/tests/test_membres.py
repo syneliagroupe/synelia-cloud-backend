@@ -3,6 +3,7 @@
 Le client est l'admin plateforme (super_admin) : on crée une organisation puis on y
 travaille via `X-Organisation-Id` pour sceller les opérations sur les membres de celle-ci."""
 
+from synelia_kernel import courriel
 from synelia_testing import inscrire_et_verifier
 
 ORG_NOM = "Membre Org"
@@ -229,3 +230,44 @@ async def test_cycle_invitation(client):
 
     r = await client.delete(f"/v1/invitations/{iid}", headers=_headers(oid))
     assert r.status_code == 204
+
+
+async def test_second_facteur_exige_pour_un_membre(client):
+    oid, email = await _creer_org(client)
+    h = _headers(oid)
+    mem = (await client.get("/v1/membres", headers=h)).json()["donnees"][0]
+    assert mem["mfaExigee"] is False
+
+    r = await client.patch(f"/v1/membres/{mem['id']}", json={"mfaExigee": True}, headers=h)
+    assert r.status_code == 200 and r.json()["mfaExigee"] is True, r.text
+
+    # Enregistrer la politique de l'organisation ne doit pas l'effacer, ni l'exposer.
+    pol = (await client.get("/v1/securite/politiques", headers=h)).json()
+    assert "mfaMembres" not in pol
+    assert (await client.put("/v1/securite/politiques", json=pol, headers=h)).status_code == 200
+    mem = (await client.get(f"/v1/membres/{mem['id']}", headers=h)).json()
+    assert mem["mfaExigee"] is True
+
+    r = await client.patch(f"/v1/membres/{mem['id']}", json={"mfaExigee": False}, headers=h)
+    assert r.json()["mfaExigee"] is False
+
+
+async def test_invitation_porte_l_exigence_et_la_relance_change_le_lien(client, monkeypatch):
+    liens: list[str] = []
+
+    async def envoyer(*_a, bouton_url: str, **_k):
+        liens.append(bouton_url)
+
+    monkeypatch.setattr(courriel, "envoyer", envoyer)
+    oid, _ = await _creer_org(client)
+    r = await client.post(
+        "/v1/invitations",
+        json={"email": "Nov@invite.ci", "role": "operator", "mfaExigee": True},
+        headers=_headers(oid),
+    )
+    assert r.status_code == 201 and r.json()["mfaExigee"] is True, r.text
+    r = await client.post(f"/v1/invitations/{r.json()['id']}/relance", headers=_headers(oid))
+    assert r.status_code == 200 and r.json()["mfaExigee"] is True, r.text
+    ancien, nouveau = (lien.rsplit("/", 1)[-1] for lien in liens)
+    assert (await client.get(f"/v1/auth/invitations/{ancien}")).status_code == 404
+    assert (await client.get(f"/v1/auth/invitations/{nouveau}")).status_code == 200

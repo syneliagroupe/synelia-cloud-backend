@@ -360,12 +360,6 @@ class Bucket(BaseModel):
         ),
     ]
     nom: str
-    nomReel: Annotated[
-        str | None,
-        Field(
-            description="Nom à donner à un client S3 (aws-cli, rclone) : préfixé, donc différent de `nom`."
-        ),
-    ] = None
     region: Literal["ABJ", "GBM"]
     classe: Literal["chaud", "froid"]
     tailleGo: float
@@ -383,10 +377,6 @@ class ObjectLock1(BaseModel):
 
 
 class Replication1(BaseModel):
-    """
-    À la modification, `null` arrête la réplication.
-    """
-
     cible: Literal["ABJ", "GBM"] | None = None
 
 
@@ -397,9 +387,7 @@ class BucketCreation(BaseModel):
     classe: Literal["chaud", "froid"]
     versioning: bool | None = None
     objectLock: ObjectLock1 | None = None
-    replication: Annotated[
-        Replication1 | None, Field(description="À la modification, `null` arrête la réplication.")
-    ] = None
+    replication: Replication1 | None = None
     accessLogs: bool | None = None
     policy: Literal["prive", "lecture_publique", "json"] | None = None
     policyJson: Annotated[
@@ -1060,6 +1048,17 @@ class DemandeEstimation(BaseModel):
         dict[str, Any],
         Field(description="Corps de création de la ressource visée, tel qu’il sera envoyé."),
     ]
+
+
+class DemandeFermeture(BaseModel):
+    """
+    Demande de clôture en cours. Elle n’arrête et ne supprime rien par elle-même.
+    """
+
+    demandeeLe: AwareDatetime
+    demandeePar: Annotated[str, Field(description="Courriel de la personne qui a fait la demande.")]
+    motif: str | None = None
+    ticketNumero: str | None = None
 
 
 class DemandeRestauration(BaseModel):
@@ -2054,6 +2053,7 @@ class Invitation(BaseModel):
     invitePar: str | None = None
     expire: AwareDatetime
     statut: Literal["en_attente", "acceptee", "expiree", "revoquee"]
+    mfaExigee: bool | None = None
 
 
 class InvitationCreation(BaseModel):
@@ -2073,6 +2073,12 @@ class InvitationCreation(BaseModel):
     scopeType: Literal["org", "espace", "application", "service"]
     scopeId: str | None = None
     message: str | None = None
+    mfaExigee: Annotated[
+        bool | None,
+        Field(
+            description="Impose un second facteur dès la première connexion à cette organisation."
+        ),
+    ] = None
 
 
 class IpPublique(BaseModel):
@@ -2650,6 +2656,7 @@ class Organisation(BaseModel):
     consommationVcpu: int | None = None
     tenantPlan: str | None = None
     domaine: str | None = None
+    demandeFermeture: DemandeFermeture | None = None
 
 
 class Administrateur(BaseModel):
@@ -4832,6 +4839,20 @@ class AuthMfaPostRequest(BaseModel):
     memoriserAppareil: bool | None = None
 
 
+class AuthMfaEnrolementPostRequest(BaseModel):
+    defiMfa: str
+
+
+class AuthMfaEnrolementPostResponse(BaseModel):
+    """
+    Secret et codes de secours renvoyés une seule fois.
+    """
+
+    secret: str
+    urlOtpauth: str
+    codesSecours: list[str]
+
+
 class AuthMotDePasseOubliPostRequest(BaseModel):
     email: EmailStr
 
@@ -5254,6 +5275,10 @@ class MembresMembreIdPatchRequest(BaseModel):
     ) = None
     scopeType: Literal["org", "espace", "application", "service"] | None = None
     scopeId: str | None = None
+    mfaExigee: Annotated[
+        bool | None,
+        Field(description="Impose un second facteur à cette personne dans cette organisation."),
+    ] = None
 
 
 class ModelesGetResponse(BaseModel):
@@ -5403,6 +5428,10 @@ class OnboardingPatchRequest(BaseModel):
 class OrganisationsGetResponse(BaseModel):
     donnees: list[Organisation]
     pagination: Pagination
+
+
+class OrganisationsOrgIdDemandeFermeturePostRequest(BaseModel):
+    motif: str | None = None
 
 
 class OrganisationsOrgIdEmpruntIdentitePostRequest(BaseModel):
@@ -6571,6 +6600,12 @@ class Membre(BaseModel):
     scopeType: Literal["org", "espace", "application", "service"]
     scopeId: str | None = None
     scopeLabel: str | None = None
+    mfaExigee: Annotated[
+        bool | None,
+        Field(
+            description="Second facteur imposé à cette personne, en plus de la politique d’organisation."
+        ),
+    ] = None
     utilisateur: Utilisateur | None = None
 
 
@@ -6645,6 +6680,12 @@ class Session(BaseModel):
     ] = None
     defiMfa: Annotated[
         str | None, Field(description="Identifiant du défi à renvoyer à `/auth/mfa`.")
+    ] = None
+    enrolementMfa: Annotated[
+        bool | None,
+        Field(
+            description="Vrai quand le compte n’a pas encore de second facteur : passer d’abord par `/auth/mfa/enrolement`."
+        ),
     ] = None
 
 
