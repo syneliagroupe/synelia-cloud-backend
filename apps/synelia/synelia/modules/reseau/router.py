@@ -15,7 +15,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
-from synelia.modules.reseau import service, traefik
+from synelia.modules.reseau import service, traefik, tunnels
 from synelia.modules.reseau.service import (
     ajouter_regle_amont,
     associer_ip_amont,
@@ -750,6 +750,9 @@ async def lister_tunnels(
     statut: str | None = None,
     ctx: Contexte = Depends(exige(_rbac_lecture, lecture=True)),
 ) -> Any:  # noqa: N803
+    await tunnels.rafraichir(
+        ctx, await depot_vpn.tous(ctx, filtre=lambda t: not espaceId or t.espaceId == espaceId)
+    )
     return await depot_vpn.lister(
         ctx,
         page,
@@ -769,30 +772,56 @@ async def lister_tunnels(
 async def creer_tunnel(
     corps: m.TunnelVpnCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    espace = await depot_espaces.obtenir(ctx, corps.espaceId)
     await depot_vpn.exiger_nom_libre(ctx, corps.nom)
+    secrets: dict[str, str] = {}
+    if corps.type == "ipsec":
+        secrets = await tunnels.valider_ipsec(
+            ctx,
+            espace,
+            corps.passerelleDistante,
+            corps.reseauxAnnonces,
+            corps.secretPartage,
+            corps.propositions,
+        )
+        await tunnels.exiger_passerelle(ctx, espace.id)
+    else:
+        await tunnels.exiger_sans_passerelle(ctx, espace.id)
     tunnel = m.TunnelVpn(
         id=nouvel_id(),
         espaceId=corps.espaceId,
         nom=corps.nom,
         type=corps.type,
-        passerelleDistante=corps.passerelleDistante,
-        reseauxAnnonces=corps.reseauxAnnonces,
-        statut="up",
-        derniereNegociation=maintenant(),
+        passerelleDistante=corps.passerelleDistante if corps.type == "ipsec" else None,
+        reseauxAnnonces=corps.reseauxAnnonces if corps.type == "ipsec" else [espace.cidr],
+        statut="negociation",
         profils=[],
     )
-    await depot_vpn.creer(ctx, tunnel)
+    await depot_vpn.creer(ctx, tunnel, secrets=secrets)
     await journaliser(
         ctx, action="vpn.creation", cible_type="vpn_tunnel", cible_id=tunnel.id, cible=tunnel.nom
     )
-    return tunnel
+    # Installer la passerelle prend une à plusieurs minutes : suivi dans les tâches, le tunnel
+    # reste « en négociation » jusque-là.
+    await demarrer_travail(
+        ctx,
+        "network.vpn.create",
+        tunnel.nom,
+        cible_type="vpn_tunnel",
+        cible_id=tunnel.id,
+        etapes=[{"nom": "Configurer la passerelle VPN", "dureeS": 60}],
+    )
+    return await depot_vpn.obtenir(ctx, tunnel.id)
 
 
 @router_vpn.get("/{tunnelId}", response_model=m.TunnelVpn, response_model_exclude_none=True)
 async def obtenir_tunnel(
     tunnelId: str, ctx: Contexte = Depends(exige(_rbac_lecture, lecture=True))
 ) -> Any:  # noqa: N803
-    return await depot_vpn.obtenir(ctx, tunnelId)
+    t = await depot_vpn.obtenir(ctx, tunnelId)
+    return (await tunnels.rafraichir(ctx, [t])).get(tunnelId, t)
 
 
 @router_vpn.patch("/{tunnelId}", response_model=m.TunnelVpn, response_model_exclude_none=True)
@@ -802,13 +831,25 @@ async def modifier_tunnel(
     t = await depot_vpn.obtenir(ctx, tunnelId)
     if corps.nom and corps.nom != t.nom:
         await depot_vpn.exiger_nom_libre(ctx, corps.nom)
-    await depot_vpn.modifier(ctx, tunnelId, corps)
+    if corps.espaceId != t.espaceId or corps.type != t.type:
+        raise erreurs.validation(
+            "Un tunnel ne change ni d'Espace ni de type : supprimez-le et recréez-le."
+        )
+    maj: dict[str, Any] = {"nom": corps.nom}
+    if t.type == "ipsec":
+        maj |= await tunnels.modifier_ipsec(ctx, t, corps)
+    elif corps.reseauxAnnonces and corps.reseauxAnnonces != t.reseauxAnnonces:
+        raise erreurs.validation(
+            "L'accès nomade annonce le réseau de l'Espace, et lui seul.",
+            {"reseauxAnnonces": "Non modifiable."},
+        )
+    await depot_vpn.modifier(ctx, tunnelId, maj)
     await journaliser(
         ctx,
         action="vpn.modification",
         cible_type="vpn_tunnel",
         cible_id=tunnelId,
-        details=corps.model_dump(mode="json", exclude_none=True),
+        details=corps.model_dump(mode="json", exclude_none=True, exclude={"secretPartage"}),
     )
     return await depot_vpn.obtenir(ctx, tunnelId)
 
@@ -819,10 +860,11 @@ async def supprimer_tunnel(
 ) -> Response:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
     exiger_confirmation(t.nom, confirmation)
+    # La passerelle d'abord : si elle refuse, le tunnel reste visible et se supprime à nouveau.
+    await tunnels.supprimer(ctx, t)
     await journaliser(
         ctx, action="vpn.suppression", cible_type="vpn_tunnel", cible_id=tunnelId, cible=t.nom
     )
-    await depot_vpn.supprimer(ctx, tunnelId)
     return Response(status_code=204)
 
 
@@ -838,6 +880,10 @@ async def creer_profil_vpn(
     ctx: Contexte = Depends(exige("network.manage")),
 ) -> Any:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
+    if t.type != "ssl":
+        raise erreurs.validation(
+            "Un tunnel site à site n'a pas de profils : ils se créent sur l'accès nomade."
+        )
     if not _NOM_PROFIL.fullmatch(corps.nom):
         # Le nom devient celui du certificat et d'un fichier sur la passerelle.
         raise erreurs.validation(
@@ -918,13 +964,7 @@ async def renegocier_tunnel_vpn(
     tunnelId: str, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
-    if t.type == "ssl":
-        from synelia.modules.espaces import openvpn
-
-        # Le serveur redémarre : chaque poste renégocie, avec la liste des profils à jour.
-        revoques = [p.nom for p in (t.profils or []) if p.revoque]
-        await openvpn.revoquer_profils_openvpn(ctx, tunnelId, revoques)
-    await depot_vpn.modifier(ctx, tunnelId, {"derniereNegociation": maintenant(), "statut": "up"})
+    await tunnels.renegocier(ctx, t)
     await journaliser(
         ctx, action="vpn.renegociation", cible_type="vpn_tunnel", cible_id=tunnelId, cible=t.nom
     )

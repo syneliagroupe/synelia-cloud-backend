@@ -165,6 +165,7 @@ async def _creer_tunnel(client, nom="vpn-site"):
             "type": "ipsec",
             "passerelleDistante": "203.0.113.10",
             "reseauxAnnonces": ["10.50.0.0/16"],
+            "secretPartage": "cle-partagee-de-test",
         },
     )
 
@@ -509,18 +510,24 @@ async def test_cycle_vpn(client):
     )
     assert r.status_code == 200 and r.json()["nom"] == "vpn-site-2"
 
-    r = await client.post(
-        f"/v1/vpn/{tid}/profils", json={"nom": "alice", "utilisateur": "alice@corp"}
-    )
-    assert r.status_code == 201 and r.json()["configuration"]
-
-    r = await client.delete(f"/v1/vpn/{tid}/profils/alice")
-    assert r.status_code == 204
-
     r = await client.post(f"/v1/vpn/{tid}/renegociation")
     assert r.status_code == 200 and r.json()["derniereNegociation"]
 
     r = await client.delete(f"/v1/vpn/{tid}", params={"confirmation": "vpn-site-2"})
+    assert r.status_code == 204
+
+    # L'accès nomade : un par Espace, et c'est lui qui porte les profils.
+    corps = {"espaceId": ESPACE, "nom": "nomade", "type": "ssl"}
+    r = await client.post("/v1/vpn", json=corps)
+    assert r.status_code == 201 and r.json()["statut"] == "up", r.text
+    tid = r.json()["id"]
+    assert (await client.post("/v1/vpn", json={**corps, "nom": "nomade-2"})).status_code == 409
+    r = await client.post(
+        f"/v1/vpn/{tid}/profils", json={"nom": "alice", "utilisateur": "alice@corp"}
+    )
+    assert r.status_code == 201 and r.json()["configuration"]
+    assert (await client.delete(f"/v1/vpn/{tid}/profils/alice")).status_code == 204
+    r = await client.delete(f"/v1/vpn/{tid}", params={"confirmation": "nomade"})
     assert r.status_code == 204
 
 

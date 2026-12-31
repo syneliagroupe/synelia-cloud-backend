@@ -842,7 +842,7 @@ class VpnProxmox(_Pve):
                 type="in",
                 action="ACCEPT",
                 proto="udp",
-                dport="1194",
+                dport="500,1194,4500",  # IPsec (toujours en UDP) et OpenVPN
                 enable=1,
                 comment="synelia:vpn",
             )
