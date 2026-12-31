@@ -1934,6 +1934,24 @@ def dossier_admin_prestashop(site_id: str) -> str:
     return f"admin-{_slug_site(site_id)}"
 
 
+async def compte_admin_site(ctx: Contexte, site: m.SiteWeb) -> dict[str, str] | None:
+    """Le compte administrateur né de l'installation (voir `construire_site_stack`). `None` quand
+    l'application fait créer ce compte à la première visite."""
+    utilisateur, chemin = {
+        "prestashop": (f"admin@{site.hote}", f"{dossier_admin_prestashop(site.id)}/"),
+        "dolibarr": ("admin", ""),
+        "moodle": ("admin", "login/index.php"),
+    }.get(application_pour_site(site.type, site.hote), (None, ""))
+    mdp = (await depot_sites.secrets(ctx, site.id)).get("mot_de_passe")
+    if not utilisateur or not mdp:
+        return None
+    return {
+        "utilisateur": utilisateur,
+        "motDePasse": mdp,
+        "url": f"https://{site.hote}/{chemin}",
+    }
+
+
 def _bookstack_app_key(secret: str) -> str:
     import base64
     import hashlib
@@ -2745,7 +2763,12 @@ class ExecuteurSiteInstaller(Executeur):
         if index == 0:
             hebergement = await depot.obtenir(ctx, site.hebergementId)
             application = application_pour_site(site.type, site.hote)
-            mdp = jeton_opaque(16)
+            # Gardé avant de poser : une reprise qui en tirerait un autre laisserait la base et le
+            # compte administrateur avec un mot de passe que personne ne connaît.
+            mdp = (await depot_sites.secrets(ctx, site.id)).get("mot_de_passe") or jeton_opaque(16)
+            await depot_sites.definir_secrets(
+                ctx, site.id, {"application": application, "mot_de_passe": mdp}
+            )
             compose, routage, fichiers = construire_site_stack(
                 application, site.hote, site.phpVersion, mdp, site.id
             )
@@ -2760,9 +2783,6 @@ class ExecuteurSiteInstaller(Executeur):
                 await vps.executer(
                     f"chown -R 1000:1000 {_RACINE_SITES}/{site.id}/www 2>/dev/null || true"
                 )
-            await depot_sites.definir_secrets(
-                ctx, site.id, {"application": application, "mot_de_passe": mdp}
-            )
             c = dict(travail.contexte)
             c["application"] = application
             travail.contexte = c
