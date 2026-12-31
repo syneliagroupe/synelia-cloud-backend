@@ -396,7 +396,10 @@ async def test_restauration_sur_une_nouvelle_instance(client_org, pve):
     r = await client_org.post(url, json={"instant": "2999-01-01T00:00:00Z", "nomCible": "x-1"})
     assert r.status_code == 422
     r = await client_org.post(url, json={"instant": "2020-01-01T00:00:00Z", "nomCible": "x-2"})
-    assert r.json()["statut"] == "rolled_back" and "01/01/2026 10:00:00" in r.json()["erreur"]["message"]
+    assert (
+        r.json()["statut"] == "rolled_back"
+        and "01/01/2026 10:00:00" in r.json()["erreur"]["message"]
+    )
     assert len(pve.crees) == 2
 
 
