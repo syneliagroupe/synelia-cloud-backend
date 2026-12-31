@@ -62,6 +62,9 @@ x-env-backend: &env-backend
   # optionnelle, l'utilisateur décide de l'adresse — pas de valeur inventée ici. Sans elle,
   # seul le journal structuré (`audit.ancrage`, logs Docker du worker) sert d'ancrage.
   SYNELIA_AUDIT_ANCRAGE_EMAIL: ${SYNELIA_AUDIT_ANCRAGE_EMAIL:-}
+  # Cycle mensuel et relances lancés par le worker : de vraies factures et de vrais courriels.
+  # Vérifier d'abord avec `docker compose exec worker synelia planification`.
+  SYNELIA_FACTURATION_AUTO: ${SYNELIA_FACTURATION_AUTO:-false}
   # Paystack (sandbox) — voir modules/facturation/paystack.py. Vide tant que non configuré :
   # l'API répond alors `clePublique: ""` plutôt que de planter au démarrage.
   PAYSTACK_PUBLIC_KEY: ${PAYSTACK_PUBLIC_KEY:-}
@@ -80,6 +83,8 @@ x-env-backend: &env-backend
   SYNELIA_VICTORIAMETRICS_URL: ${SYNELIA_VICTORIAMETRICS_URL:?}
   SYNELIA_GRAFANA_URL: ${SYNELIA_GRAFANA_URL:?}
   SYNELIA_OTEL_ENDPOINT: ${SYNELIA_OTEL_ENDPOINT:?}
+  # Services managés ouverts à la commande (liste JSON de slugs) ; vide : tous refusés.
+  SYNELIA_SERVICES_OUVERTS: ${SYNELIA_SERVICES_OUVERTS:-[]}
   # Entrée Web Cloud (OVH DNS auto + UI portail) — apex A + wildcard CNAME vers dev01.
   SYNELIA_DOMAINE_DNS_ENTREE_A: ${SYNELIA_DOMAINE_DNS_ENTREE_A:-198.244.179.212}
   SYNELIA_DOMAINE_DNS_ENTREE_WILDCARD_CNAME: ${SYNELIA_DOMAINE_DNS_ENTREE_WILDCARD_CNAME:-dev01.ovh.smile.ci}

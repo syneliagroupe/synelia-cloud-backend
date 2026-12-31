@@ -3,6 +3,7 @@
 # `./portail.sh api` lance l'API sur :4000 au lieu de l'essai (admin@synelia.cloud / Synelia!2026).
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 set -a; . /root/synelia-lab.env; set +a
 cd "$(dirname "$0")/../../.."
 base=$(mktemp -d)

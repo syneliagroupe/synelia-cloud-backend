@@ -1,8 +1,10 @@
 """Un Espace placé sur un backend Proxmox est piloté par Proxmox ; les autres suivent le défaut."""
 
+import asyncio
 from types import SimpleNamespace
 
 from synelia_contract import modeles as m
+from synelia_db import rls
 from synelia_db.session import fabrique
 from synelia_kernel.config import reglages
 
@@ -114,6 +116,24 @@ async def test_socle_declare_affecte_et_plages(client_org):
     s = socles[b["id"]]
     assert s["ipPubliquesLibres"] == 13 and "vm.instantane" not in s["capacites"]
 
+    # Le site d'un Espace est celui de son socle : un écart est refusé et n'enregistre rien.
+    for choix in ({"backendId": b["id"]}, {}):
+        r = await c.post(
+            "/v1/espaces",
+            qui="org",
+            json={
+                "code": "mauvais-site",
+                "offerId": "x",
+                "site": "GBM",
+                "cidr": "10.41.0.0/24",
+                "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},
+                **choix,
+            },
+        )
+        assert r.status_code == 422 and "site" in r.json()["champs"], r.text
+    espaces = (await c.get("/v1/espaces", qui="org")).json()["donnees"]
+    assert all(x["code"] != "mauvais-site" for x in espaces)
+
     # Un Espace créé sur ce socle porte son type et son isolation.
     r = await c.post(
         "/v1/espaces",
@@ -136,12 +156,14 @@ async def test_socle_declare_affecte_et_plages(client_org):
     async with fabrique()() as sess:
         await depot_backend.definir_secrets(_ctx(sess), b["id"], {"pont_public": "vmbr1"})
         await sess.commit()
+    demandes = [  # simultanées : jamais deux fois la même
+        c.post("/v1/ips", qui="org", json={"espaceId": e["id"], "site": "ABJ"}) for _ in range(2)
+    ]
     adresses = []
-    for _ in range(2):
-        r = await c.post("/v1/ips", qui="org", json={"espaceId": e["id"], "site": "ABJ"})
+    for r in await asyncio.gather(*demandes):
         assert r.status_code == 201, r.text
         adresses.append(r.json()["adresse"])
-    assert adresses == ["196.201.10.2", "196.201.10.3"]
+    assert sorted(adresses) == ["196.201.10.2", "196.201.10.3"]
     plages = (await c.get(f"/v1/admin/backends/{b['id']}/plages-ip")).json()
     assert plages[0]["attribuees"] == 2
     r = await c.delete(
@@ -207,3 +229,40 @@ async def test_simuler_socles_imite_proxmox(client):
             "taille_libre"
             not in pilote(await cible_espace(ctx, "espace-non-place"), PiloteVm).capacites
         )
+
+
+async def test_reservation_ip_attend_la_precedente(client):
+    """La seconde réservation attend que la première soit validée, et voit son adresse même si
+    elle appartient à une autre organisation."""
+    from synelia.cibles import adresse_libre, depot_plage_ip
+    from synelia.depot import Depot
+
+    bid = (await client.get("/v1/admin/backends")).json()["donnees"][0]["id"]
+    pl = {"id": "x", "espaceId": "espace-vide", "backendId": bid, "percent": 100}
+    assert (await client.put("/v1/admin/placements", json={"placements": [pl]})).status_code == 200
+    async with fabrique()() as s:
+        plage = m.PlageIp.model_validate(
+            {
+                "id": "pl",
+                "backendId": bid,
+                "cidr": "198.51.100.0/29",
+                "total": 5,
+                "attribuees": 0,
+            }
+        )
+        await depot_plage_ip.creer(_ctx(s), plage, parent_id=bid)
+        await s.commit()
+
+    async def reserver(org: str) -> str:
+        rls.org_id_transaction.set(org)  # sur Postgres : la RLS ne montre que cette organisation
+        async with fabrique()() as s:
+            ctx = _ctx(s)
+            adresse = (await adresse_libre(ctx, "espace-vide") or "").partition("/")[0]
+            await asyncio.sleep(0.2)  # laisse à l'autre le temps de lire avant l'inscription
+            ip = m.IpPublique(id=f"ip-{org}", espaceId="espace-vide", adresse=adresse)
+            await Depot("ip_publique", m.IpPublique).creer(ctx, ip, org_id=org)
+            await s.commit()
+            return adresse
+
+    tirees = await asyncio.gather(reserver("org-a"), reserver("org-b"))
+    assert sorted(tirees) == ["198.51.100.2", "198.51.100.3"]

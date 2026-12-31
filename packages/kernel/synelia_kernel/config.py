@@ -94,6 +94,10 @@ class Reglages(BaseSettings):
     # Coût infra indicatif (FCFA / vCPU-mois) pour la marge par socle.
     cout_infra_vcpu_mois: int = 12000
 
+    # Cycle mensuel et relances lancés par l'horloge du worker (`synelia.planification`) : écrit
+    # aux clients, donc activé explicitement. `synelia planification` montre d'abord l'aperçu.
+    facturation_auto: bool = False
+
     # Passerelle OpenVPN créée avec chaque Espace (`espaces.openvpn`, étape `espace.create`).
     openvpn_actif: bool = True
     openvpn_image_id: str | None = None
@@ -119,6 +123,10 @@ class Reglages(BaseSettings):
     seed_admin_mot_de_passe: str | None = "Synelia!2026"
     seed_organisation: str = "Synelia (démo)"
     seed_demo: bool = True
+    # Services managés (`/services`) ouverts à la commande, par slug du catalogue. Vide : tous
+    # fermés, parce que souscrire n'installe rien. N'ouvrir un slug que si son installation est
+    # réellement assurée. Sans objet dans la démo simulée, où tout est ouvert.
+    services_ouverts: list[str] = Field(default_factory=list)
     # Démo multi-socle (`synelia.graine`) posée au démarrage d'une base neuve.
     graine_demo: bool = False
 

@@ -187,13 +187,13 @@ class _Pve:
                 if s.get("exitcode"):
                     raise erreurs.amont_indisponible(
                         "proxmox",
-                        f"Commande en échec ({s['exitcode']}) : {(s.get('err-data') or '')[-300:]}",
+                        f"Commande en échec ({s['exitcode']}) : {_utf8(s.get('err-data'))[-300:]}",
                     )
                 if s.get("out-truncated"):  # l'agent plafonne : jamais une sortie amputée
                     raise erreurs.amont_indisponible(
                         "proxmox", "Sortie de commande trop longue pour l'agent invité."
                     )
-                return s.get("out-data") or ""
+                return _utf8(s.get("out-data"))
             time.sleep(2)
         raise erreurs.amont_indisponible("proxmox", "Commande dans l'invité non terminée à temps.")
 
@@ -222,9 +222,8 @@ class _Pve:
         self.executer(vm_id, " && ".join(finir))
 
     def lire_fichier(self, vm_id: str, chemin: str) -> str:
-        return (self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}).get(
-            "content", ""
-        )
+        r = self._api("GET", self._qemu(vm_id) + "/agent/file-read", file=chemin) or {}
+        return _utf8(r.get("content"))
 
     def _modele_linux(self) -> str:
         if self.cfg.modele_linux:
@@ -709,6 +708,15 @@ class ReseauProxmox(_Pve):
 def _nom_vnet(code: str) -> str:
     """Un VNet Proxmox : 8 caractères au plus, une lettre d'abord. Dérivé du code : stable."""
     return "e" + hashlib.sha1(code.encode(), usedforsecurity=False).hexdigest()[:7]
+
+
+def _utf8(texte: str | None) -> str:
+    """L'agent invité rend des octets, que Proxmox recopie un par caractère dans son JSON :
+    « é » arrive « Ã© »."""
+    try:
+        return (texte or "").encode("latin-1").decode()
+    except UnicodeError:
+        return texte or ""
 
 
 def _json(r: httpx.Response) -> bool:

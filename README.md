@@ -41,7 +41,7 @@ Neon, `SYNELIA_GRAINE_DEMO=1`, et une tâche planifiée qui remet tout à zéro 
 
 ## Architecture (résumé)
 
-- `apps/synelia` — l'application, trois rôles : `synelia api | worker | scheduler`. Un module par domaine du
+- `apps/synelia` — l'application, deux rôles : `synelia api | worker` (le worker porte aussi l'horloge des tâches planifiées, `synelia.planification` ; `synelia planification` en donne l'aperçu). Un module par domaine du
   contrat dans `synelia/modules/` (routeur découvert automatiquement), dépendances `deps/` (contexte, RBAC,
   pagination, confirmation), moteur des travaux `travaux/` (local en ligne ou Temporal).
 - `packages/contract` — `openapi.json` copié du frontend, `modeles.py` **généré** (datamodel-codegen),
@@ -67,7 +67,8 @@ Tout l'univers Infrastructure provisionne de vraies ressources OpenStack (`SYNEL
 VM/Espaces/Kubernetes/LB/Réseau/Volumes/Bases/Buckets, Web Cloud (DNS Designate, SSL, hébergements réels avec
 Docker+Traefik, messagerie Zimbra, relais SMTP réel) et le PaaS (`projets` cible `k8s` sur Magnum, cible `vm`
 sur une VM dédiée). La facturation produit de vraies factures et les notifie par email. Restent simulés par
-décision : `services_manages` (phase 7 non construite), le registrar de domaines (pas de partenaire TLD), et
+décision : `services_manages` (phase 7 non construite ; commande refusée hors démo simulée, sauf slugs de
+`SYNELIA_SERVICES_OUVERTS`), le registrar de domaines (pas de partenaire TLD), et
 le pipeline `/applications`+`/deploiements`. Sauvegardes/PRA échouent honnêtement (Karbor absent du lab).
 Détails et historique : [`docs/runbooks/lab-openstack.md`](docs/runbooks/lab-openstack.md).
 

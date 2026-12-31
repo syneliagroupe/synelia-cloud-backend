@@ -13,8 +13,9 @@ et facultativement `stockage`, `pont`, `pool`, `verifier_tls`, `pont_public`,
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from synelia_contract import modeles as m
+from synelia_db import rls
 from synelia_db.modeles import Ressource
 from synelia_fournisseurs import Cible, cible_par_defaut, pilote
 from synelia_fournisseurs.proxmox import ConfigProxmox
@@ -189,16 +190,20 @@ async def socles_autorises(ctx: Contexte, org_id: str | None) -> list[m.Backend]
     ]
 
 
-async def socle_par_defaut(ctx: Contexte, org_id: str | None) -> m.Backend | None:
+async def socle_par_defaut(
+    ctx: Contexte, org_id: str | None, site: str | None = None
+) -> m.Backend | None:
     socles = await socles_autorises(ctx, org_id)
+    socles = [b for b in socles if b.site == site] or socles
     return next((b for b in socles if b.id == BACKEND_PAR_DEFAUT), socles[0] if socles else None)
 
 
 async def placer_espace(
-    ctx: Contexte, espace_id: str, org_id: str, backend_id: str | None
+    ctx: Contexte, espace_id: str, org_id: str, backend_id: str | None, site: str
 ) -> m.Backend | None:
-    """Place un nouvel Espace : le socle demandé s'il est ouvert à l'organisation, sinon le
-    socle par défaut. Un Espace sans socle déclaré reste sur le défaut du processus."""
+    """Place un nouvel Espace : le socle demandé s'il est ouvert à l'organisation, sinon son
+    socle par défaut sur ce site. Un Espace sans socle déclaré reste sur le défaut du processus.
+    Le site de l'Espace est celui de son socle : un écart est refusé, jamais enregistré."""
     if backend_id:
         b = await depot_backend.trouver(ctx, backend_id)
         if b is None or b not in await socles_autorises(ctx, org_id):
@@ -207,7 +212,13 @@ async def placer_espace(
                 champs={"backendId": "Choisissez un socle de GET /catalogue/socles."},
             )
     else:
-        b = await socle_par_defaut(ctx, org_id)
+        b = await socle_par_defaut(ctx, org_id, site)
+    reel = b or await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
+    if reel is not None and reel.site != site:
+        raise erreurs.validation(
+            f"Ce socle est sur le site {reel.site}, pas {site}.",
+            champs={"site": f"Attendu : {reel.site}"},
+        )
     if b is not None:
         await depot_placement.creer(
             ctx, m.Placement(id=nouvel_id(), espaceId=espace_id, backendId=b.id, percent=100)
@@ -267,23 +278,75 @@ async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
     raise erreurs.non_porte(f"Aucun pilote pour le type {b.type}.")
 
 
+async def _adresses_prises(ctx: Contexte) -> set[str]:
+    """Toutes les IP publiques inscrites, **toutes organisations confondues** : sans lever la
+    RLS, une organisation ne verrait que les siennes et reprendrait l'adresse d'une autre."""
+    async with rls.sans_org(ctx.session):
+        lignes = (
+            await ctx.session.execute(
+                select(Ressource.donnees).where(
+                    Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
+                )
+            )
+        ).scalars()
+        return {a for d in lignes if (a := (d or {}).get("adresse"))}
+
+
+async def socle_repond(ctx: Contexte, b: m.Backend) -> bool | None:
+    """Le socle répond-il ? `None` quand il n'y a rien à joindre : socle imité, type sans
+    pilote, ou Proxmox déclaré sans connexion. Borné à 5 s : la page de statut est publique."""
+    import asyncio
+
+    if b.type == "openstack":
+        if not pilote(cible_par_defaut(), PiloteVm).est_reel:
+            return None
+    elif (
+        b.type != "proxmox"
+        or ctx.reglages.simuler_socles
+        or not (await _secrets_backend(ctx, b)).get("url")
+    ):
+        return None
+    try:
+        await asyncio.wait_for(tester_backend(ctx, b), timeout=5)
+    except Exception:  # noqa: BLE001 — quelle que soit la cause, le socle ne sert pas
+        return False
+    return True
+
+
+async def capacite_proxmox(ctx: Contexte, b: m.Backend) -> dict[str, object]:
+    """Capacité du nœud d'accueil et de son stockage. Vide si le jeton n'a pas le droit de la
+    lire : la connexion reste bonne, la capacité se saisit alors à la main."""
+    import asyncio
+
+    from synelia_fournisseurs.proxmox import VmProxmox
+
+    conf = config_proxmox(await depot_backend.secrets(ctx, b.id))
+    api = VmProxmox(conf)._api
+    try:
+        n = await asyncio.to_thread(api, "GET", f"/nodes/{conf.noeud}/status")
+        st = await asyncio.to_thread(
+            api, "GET", f"/nodes/{conf.noeud}/storage/{conf.stockage}/status"
+        )
+        quota = m.Quota(
+            vcpu=int(n["cpuinfo"]["cpus"]),
+            ramGo=round(n["memory"]["total"] / 2**30),
+            stockageTo=round(st["total"] / 2**40, 3),
+        )
+    except (erreurs.AppError, KeyError, TypeError):
+        return {}
+    return {"hosts": 1, "capacite": quota.model_dump(mode="json")}
+
+
 async def plage_avec_usage(ctx: Contexte, p: m.PlageIp) -> m.PlageIp:
     """`attribuees` se compte sur les IP publiques réellement réservées, toutes organisations
     confondues, dont l'adresse tombe dans la plage — quel que soit qui l'a allouée (Neutron)."""
     import ipaddress
 
     reseau = ipaddress.ip_network(p.cidr)
-    lignes = (
-        await ctx.session.execute(
-            select(Ressource.donnees).where(
-                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
-            )
-        )
-    ).scalars()
     n = 0
-    for d in lignes:
+    for adresse in await _adresses_prises(ctx):
         try:
-            n += ipaddress.ip_address((d or {}).get("adresse", "")) in reseau
+            n += ipaddress.ip_address(adresse) in reseau
         except ValueError:
             continue
     return p.model_copy(update={"attribuees": n})
@@ -294,8 +357,9 @@ async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
     pilotes qui n'allouent pas eux-mêmes : `adresse/préfixe@passerelle`. Par convention, la
     première adresse utilisable d'une plage est sa passerelle et n'est jamais attribuée.
 
-    ponytail: deux réservations simultanées peuvent tirer la même adresse ; un verrou ou une
-    contrainte d'unicité sur l'adresse quand le volume le justifiera."""
+    Verrouille la ligne du backend jusqu'au prochain commit : deux réservations simultanées se
+    suivent. L'appelant inscrit donc l'adresse (`ip_publique`) puis **valide aussitôt**, avant
+    toute opération longue — `reseau.service.reserver_ip` fait les trois."""
     import ipaddress
 
     b = await backend_de_l_espace(ctx, espace_id) or await depot_backend.trouver(
@@ -303,15 +367,11 @@ async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
     )
     if b is None:
         return None
-    prises = set()
-    for d in (
-        await ctx.session.execute(
-            select(Ressource.donnees).where(
-                Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
-            )
-        )
-    ).scalars():
-        prises.add((d or {}).get("adresse"))
+    # Une écriture sans effet, plutôt que `FOR UPDATE` : elle verrouille aussi sur SQLite.
+    await ctx.session.execute(
+        update(Ressource).where(Ressource.id == b.id).values(modifie_le=Ressource.modifie_le)
+    )
+    prises = await _adresses_prises(ctx)
     for p in sorted(await depot_plage_ip.tous(ctx, parent_id=b.id), key=lambda p: p.cidr):
         reseau = ipaddress.ip_network(p.cidr)
         hotes = reseau.hosts()
