@@ -481,12 +481,38 @@ class ComputeOpenStack(ComputeSimule):
                 self.supprimer_serveur(s.id)
 
     def redimensionner(self, serveur_id: str, gabarit_id: str) -> None:
+        """Nova accepte la demande avant de chercher un hôte ; faute de place, la machine revient à
+        son état de départ sans autre signe."""
+        import time
+
+        from synelia_kernel import erreurs
+
+        from synelia_openstack.erreurs import traduire
+
         c = self._c()
-        c.compute.resize_server(serveur_id, gabarit_id)
-        c.compute.wait_for_server(
-            c.compute.get_server(serveur_id), status="VERIFY_RESIZE", wait=600
+
+        def quitter(statut: str, delai_s: int) -> str:
+            fin = time.monotonic() + delai_s
+            while (vu := str(c.compute.get_server(serveur_id).status)) == statut:
+                if time.monotonic() > fin:
+                    break
+                time.sleep(2)
+            return vu
+
+        try:
+            c.compute.resize_server(serveur_id, gabarit_id)
+            vu = quitter("RESIZE", 1800)
+            if vu == "VERIFY_RESIZE":
+                c.compute.confirm_server_resize(serveur_id)
+                quitter("VERIFY_RESIZE", 120)
+                return
+        except Exception as exc:
+            raise traduire(exc, "Machine virtuelle") from None
+        raise erreurs.amont_indisponible(
+            "nova",
+            "Le redimensionnement n'a pas abouti : aucun hôte n'a la place pour cette taille. "
+            f"La machine garde la sienne (état {vu}).",
         )
-        c.compute.confirm_server_resize(serveur_id)
 
     def migrer(self, serveur_id: str) -> str:
         """Migration à chaud ; rend l'hôte d'arrivée, choisi par l'ordonnanceur de Nova. Nova

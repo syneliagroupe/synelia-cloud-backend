@@ -209,3 +209,27 @@ def test_instantane_attend_un_glance_lent_et_ne_laisse_pas_d_image(
         with pytest.raises(erreurs.AppError, match="n'a pas abouti"):
             compute.instantane("srv", "nuit")
         assert supprimees == ["img"]
+
+
+@pytest.mark.parametrize("suite", [["RESIZE", "VERIFY_RESIZE", "ACTIVE"], ["RESIZE", "ACTIVE"]])
+def test_redimensionnement_sans_hote_ne_passe_pas_pour_fait(
+    monkeypatch: pytest.MonkeyPatch, suite: list[str]
+) -> None:
+    """Sans place, Nova rend la machine `ACTIVE` : on attendait `VERIFY_RESIZE` dix minutes."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    statuts, confirmes = iter(suite), []
+    c = SimpleNamespace(
+        compute=SimpleNamespace(
+            resize_server=lambda *_: None,
+            get_server=lambda _: SimpleNamespace(status=next(statuts)),
+            confirm_server_resize=confirmes.append,
+        )
+    )
+    compute = ComputeOpenStack()
+    compute._c = lambda: c
+    if "VERIFY_RESIZE" in suite:
+        compute.redimensionner("srv", "g")
+        assert confirmes == ["srv"]
+    else:
+        with pytest.raises(erreurs.AppError, match="aucun hôte"):
+            compute.redimensionner("srv", "g")
