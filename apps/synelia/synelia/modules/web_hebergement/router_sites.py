@@ -11,6 +11,8 @@ from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.web_hebergement.service import construire_site, depot, depot_sites
 from synelia.travaux import demarrer_travail
 
+_SANS_PREPRODUCTION = "La plateforme ne sait pas encore cloner une application en préproduction."
+
 router = APIRouter(prefix="/web/sites", tags=["Web Cloud — applications web"])
 
 
@@ -44,14 +46,14 @@ async def installer_site_web(
     corps: m.WebSitesPostRequest, ctx: Contexte = Depends(exige("service.admin"))
 ) -> Any:
     hebergement = await depot.obtenir(ctx, corps.hebergementId)
+    if corps.site.preproduction:
+        raise erreurs.validation(_SANS_PREPRODUCTION, champs={"preproduction": "Non disponible."})
     pris = await depot_sites.tous(
         ctx, filtre=lambda s: s.hote == corps.site.hote and s.statut != "suspendu"
     )
     if pris:
         raise erreurs.conflit(f"« {corps.site.hote} » porte déjà une application.")
-    site = construire_site(
-        ctx, corps.hebergementId, corps.site, preprod=bool(corps.site.preproduction)
-    )
+    site = construire_site(ctx, corps.hebergementId, corps.site)
     await depot_sites.creer(ctx, site)
     await journaliser(
         ctx,
@@ -89,16 +91,21 @@ async def modifier_site_web(
     corps: m.WebSitesSiteIdPatchRequest,
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
-    await depot_sites.obtenir(ctx, siteId)
-    await depot_sites.modifier(ctx, siteId, corps)
-    await journaliser(
-        ctx,
-        action="site.modification",
-        cible_type="web_site",
-        cible_id=siteId,
-        details=corps.model_dump(mode="json", exclude_none=True),
-    )
-    return await depot_sites.obtenir(ctx, siteId)
+    """Aucun de ces réglages n'est appliqué au conteneur : la pile est écrite à l'installation
+    et rien ne la réécrit ensuite. Une valeur différente est donc refusée, pas enregistrée."""
+    site = await depot_sites.obtenir(ctx, siteId)
+    actuel = site.model_dump(mode="json")
+    demandes = corps.model_dump(mode="json", exclude_none=True)
+    demandes |= {f"securite.{k}": v for k, v in demandes.pop("securite", {}).items()}
+    actuel |= {f"securite.{k}": v for k, v in actuel.pop("securite").items()}
+    refuses = [champ for champ, valeur in demandes.items() if actuel.get(champ) != valeur]
+    if refuses:
+        raise erreurs.validation(
+            "La configuration d’un site se choisit à l’installation : la plateforme ne sait pas "
+            "encore la changer ensuite.",
+            champs=dict.fromkeys(refuses, "Non modifiable après l’installation."),
+        )
+    return site
 
 
 @router.delete(
@@ -138,21 +145,9 @@ async def supprimer_site_web(
 async def analyser_securite_site_web(
     siteId: str, ctx: Contexte = Depends(exige("service.admin"))
 ) -> Any:  # noqa: N803
-    s = await depot_sites.obtenir(ctx, siteId)
-    await journaliser(
-        ctx, action="site.analyse_securite", cible_type="web_site", cible_id=siteId, cible=s.hote
-    )
-    return await demarrer_travail(
-        ctx,
-        "site.analyse_securite",
-        s.hote,
-        cible_type="web_site",
-        cible_id=siteId,
-        etapes=[
-            {"nom": "Analyser les vulnérabilités", "dureeS": 20},
-            {"nom": "Scanner les malwares", "dureeS": 15},
-            {"nom": "Générer le rapport", "dureeS": 5},
-        ],
+    await depot_sites.obtenir(ctx, siteId)
+    raise erreurs.validation(
+        "Aucun outil d’analyse de sécurité n’est installé sur les hébergements web."
     )
 
 
@@ -167,26 +162,10 @@ async def mettre_a_jour_site_web(
     corps: m.WebSitesSiteIdMiseAJourPostRequest,
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
-    s = await depot_sites.obtenir(ctx, siteId)
-    await journaliser(
-        ctx,
-        action="site.mise_a_jour",
-        cible_type="web_site",
-        cible_id=siteId,
-        cible=s.hote,
-        details=corps.model_dump(mode="json", exclude_none=True),
-    )
-    return await demarrer_travail(
-        ctx,
-        "site.mise_a_jour",
-        s.hote,
-        cible_type="web_site",
-        cible_id=siteId,
-        etapes=[
-            {"nom": "Effectuer une sauvegarde", "dureeS": 10},
-            {"nom": "Mettre à jour le cœur et les extensions", "dureeS": 30},
-            {"nom": "Vérifier la compatibilité", "dureeS": 8},
-        ],
+    await depot_sites.obtenir(ctx, siteId)
+    raise erreurs.validation(
+        "La plateforme ne met pas encore à jour les applications installées : faites-le depuis "
+        "l’administration de l’application."
     )
 
 
@@ -201,27 +180,8 @@ async def creer_preproduction_site_web(
     corps: m.WebSitesSiteIdPreproductionPostRequest,
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
-    s = await depot_sites.obtenir(ctx, siteId)
-    await journaliser(
-        ctx,
-        action="site.preproduction",
-        cible_type="web_site",
-        cible_id=siteId,
-        cible=s.hote,
-        details=corps.model_dump(mode="json", exclude_none=True),
-    )
-    return await demarrer_travail(
-        ctx,
-        "site.preproduction",
-        s.hote,
-        cible_type="web_site",
-        cible_id=siteId,
-        etapes=[
-            {"nom": "Cloner l'application", "dureeS": 20},
-            {"nom": "Copier la base", "dureeS": 10},
-            {"nom": "Configurer l'accès de préproduction", "dureeS": 6},
-        ],
-    )
+    await depot_sites.obtenir(ctx, siteId)
+    raise erreurs.validation(_SANS_PREPRODUCTION)
 
 
 @router.post(
@@ -236,33 +196,8 @@ async def publier_preproduction_site_web(
     confirmation: str | None = None,
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
-    s = await depot_sites.obtenir(ctx, siteId)
-    if s.preproduction is None:
-        raise erreurs.conflit(
-            "Aucune préproduction active pour ce site : créez-en une d'abord.",
-            code="aucune_preproduction",
-        )
-    exiger_confirmation(s.hote, confirmation)
-    await journaliser(
-        ctx,
-        action="site.mise_en_production",
-        cible_type="web_site",
-        cible_id=siteId,
-        cible=s.hote,
-        details=corps.model_dump(mode="json", exclude_none=True),
-    )
-    return await demarrer_travail(
-        ctx,
-        "site.mise_en_production",
-        s.hote,
-        cible_type="web_site",
-        cible_id=siteId,
-        etapes=[
-            {"nom": "Basculer le trafic", "dureeS": 8},
-            {"nom": "Synchroniser les données", "dureeS": 15},
-            {"nom": "Désactiver la préproduction", "dureeS": 4},
-        ],
-    )
+    await depot_sites.obtenir(ctx, siteId)
+    raise erreurs.validation(_SANS_PREPRODUCTION)
 
 
 @router.get(

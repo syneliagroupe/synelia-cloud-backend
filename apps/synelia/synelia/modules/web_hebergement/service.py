@@ -1826,9 +1826,7 @@ def construire_serveur_bases_moteur(
     )
 
 
-def construire_site(
-    ctx: Contexte, hebergement_id: str, creation: m.SiteWebCreation, preprod: bool = False
-) -> m.SiteWeb:
+def construire_site(ctx: Contexte, hebergement_id: str, creation: m.SiteWebCreation) -> m.SiteWeb:
     return m.SiteWeb(
         id=nouvel_id(),
         hebergementId=hebergement_id,
@@ -1844,11 +1842,10 @@ def construire_site(
         ),
         espaceMo=0.0,
         visitesMois=0,
-        preproduction=m.Preproduction(actif=True, hote=f"preprod.{creation.hote}")
-        if preprod
-        else None,
+        preproduction=None,
         majEnAttente=0,
-        securite=m.Securite(waf=False, bruteForce=True, scanMalware=True),
+        # Aucune de ces protections n'est installée sur les VM d'hébergement.
+        securite=m.Securite(waf=False, bruteForce=False, scanMalware=False),
         statut="installation",
     )
 
@@ -2764,53 +2761,6 @@ class ExecuteurSiteSupprimer(Executeur):
 
         await asyncio.to_thread(entree_dev01.retirer, site.hote)
         await depot_sites.supprimer(ctx, site.id, logique=True)
-
-
-@executeur("site.analyse_securite")
-class ExecuteurSiteAnalyse(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(
-            ctx,
-            s.id,
-            s.model_copy(
-                update={"securite": m.Securite(waf=True, bruteForce=True, scanMalware=True)}
-            ),
-        )
-
-
-@executeur("site.preproduction")
-class ExecuteurSitePreproduction(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(
-            ctx,
-            s.id,
-            s.model_copy(
-                update={
-                    "preproduction": m.Preproduction(
-                        actif=True, hote=f"preprod.{s.hote}", derniereSync=maintenant()
-                    ),
-                    "statut": "en_ligne",
-                }
-            ),
-        )
-
-
-@executeur("site.mise_en_production")
-class ExecuteurSiteMiseEnProduction(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(
-            ctx, s.id, s.model_copy(update={"preproduction": None, "statut": "en_ligne"})
-        )
-
-
-@executeur("site.mise_a_jour")
-class ExecuteurSiteMiseAJour(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(ctx, s.id, s.model_copy(update={"majEnAttente": 0}))
 
 
 @executeur("base.export")
