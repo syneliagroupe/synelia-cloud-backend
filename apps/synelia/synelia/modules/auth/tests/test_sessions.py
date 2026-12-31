@@ -10,6 +10,7 @@ from synelia.securite import hacher_jeton
 from synelia_db import session as db
 from synelia_db.modeles import (
     Audit,
+    Invitation,
     Membership,
     Organisation,
     SessionAuth,
@@ -235,6 +236,30 @@ async def test_organisation_a_second_facteur_impose(client):
     assert r.status_code == 409 and r.json()["erreur"]["code"] == "mfa_obligatoire"
 
 
+async def test_second_facteur_impose_se_cree_a_la_connexion(client):
+    s = await _membre(client, "acreer")
+    await _politique(s["organisationActive"], mfa={"obligatoire": True})
+    r = await _connexion(client, "acreer")
+    assert r["mfaRequis"] is True and "accessToken" not in r
+    enrolement = r["enrolementMfa"]
+    assert len(enrolement["codesSecours"]) == 8 and enrolement["secret"] in enrolement["urlOtpauth"]
+
+    async def valider(defi, code):
+        return await client.post("/v1/auth/mfa", json={"defiMfa": defi, "code": code})
+
+    # Un code de secours ne prouve pas que l'application est réglée.
+    refus = await valider(r["defiMfa"], enrolement["codesSecours"][0])
+    assert refus.status_code == 422
+    ouverte = await valider(r["defiMfa"], pyotp.TOTP(enrolement["secret"]).now())
+    assert ouverte.status_code == 200 and ouverte.json()["utilisateur"]["mfaEnabled"] is True
+    assert await _moi(client, ouverte.json()) == 200
+
+    # Créé une fois pour toutes : la connexion suivante demande un code, sans rien redonner.
+    r = await _connexion(client, "acreer")
+    assert r["mfaRequis"] is True and "enrolementMfa" not in r
+    assert (await valider(r["defiMfa"], enrolement["codesSecours"][0])).status_code == 200
+
+
 async def test_changer_de_mot_de_passe_ferme_les_autres_sessions(client):
     ici = await _membre(client, "motpasse")
     ailleurs = await _connexion(client, "motpasse")
@@ -280,8 +305,12 @@ async def test_invitation_compte_existant(client, liens):
     r = await client.post(url, json={"motDePasse": MDP})
     assert r.status_code == 200, r.text
     assert r.json()["mfaRequis"] is True and "accessToken" not in r.json()
-    # Une seconde invitation pour un membre déjà là s'accepte sans doublon.
-    url = await _inviter(client, "connue@sessions.ci", liens, org, role="org_admin")
+    # Devenu membre entre-temps par une autre voie : l'invitation s'accepte sans doublon.
+    await _bd(
+        update(Invitation)
+        .where(Invitation.email == "connue@sessions.ci")
+        .values(statut="en_attente", role="org_admin")
+    )
     assert (await client.post(url, json={"motDePasse": MDP})).status_code == 200
     roles = await _bd(
         select(Membership.role).where(

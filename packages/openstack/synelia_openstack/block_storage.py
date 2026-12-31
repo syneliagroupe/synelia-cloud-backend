@@ -29,6 +29,9 @@ class BlockStorageSimule:
     ) -> None:
         return None
 
+    def attendre_libre(self, volume_id: str, identifiants: dict[str, Any] | None = None) -> None:
+        return None
+
     def statut_volume(self, volume_id: str, identifiants: dict[str, Any] | None = None) -> str:
         # Le simulé ne retient aucun état (`attacher` est un no-op) : après un
         # attachement, le volume est considéré comme utilisable immédiatement —
@@ -111,6 +114,11 @@ class BlockStorageOpenStack(BlockStorageSimule):
             vm_id, volume_id, ignore_missing=True
         )
 
+    def attendre_libre(self, volume_id: str, identifiants: dict[str, Any] | None = None) -> None:
+        """Nova accepte un détachement avant de l'avoir fait."""
+        c = self._connexion(identifiants).block_storage
+        c.wait_for_status(c.get_volume(volume_id), "available", wait=120)
+
     def statut_volume(self, volume_id: str, identifiants: dict[str, Any] | None = None) -> str:
         return str(self._connexion(identifiants).block_storage.get_volume(volume_id).status)
 
@@ -135,7 +143,7 @@ class BlockStorageOpenStack(BlockStorageSimule):
 
             if isinstance(exc, _e.AppError):
                 raise
-            if type(exc).__name__ == "ResourceNotFound":
+            if "NotFound" in type(exc).__name__:  # `ResourceNotFound` n'est plus qu'un alias
                 return  # déjà absent avant même la vérification : succès
             raise traduire(exc, "Volume") from None
 
@@ -165,7 +173,7 @@ class BlockStorageOpenStack(BlockStorageSimule):
 
             if isinstance(exc, _e.AppError):
                 raise
-            if type(exc).__name__ == "ResourceNotFound":
+            if "NotFound" in type(exc).__name__:  # `ResourceNotFound` n'est plus qu'un alias
                 return  # déjà absent avant même la vérification : succès
             raise traduire(exc, "Instantané de volume") from None
 
@@ -179,4 +187,5 @@ class BlockStorageOpenStack(BlockStorageSimule):
         return {"id": v.id, "statut": v.status, "taille_go": v.size}
 
     def statut_snapshot(self, snapshot_id: str, identifiants: dict[str, Any] | None = None) -> str:
-        return str(self._connexion(identifiants).block_storage.get_snapshot(snapshot_id).status)
+        snap = self._connexion(identifiants).block_storage.find_snapshot(snapshot_id)
+        return str(snap.status) if snap else "absente"
