@@ -450,6 +450,13 @@ async def test_cycle_load_balancer(client):
     )
     assert r.status_code == 200 and r.json()["exposure"] == "interne"
 
+    # Modifier sans renommer : le nom du LB lui-même n'est pas « déjà pris ».
+    r = await client.patch(
+        f"/v1/load-balancers/{lbid}",
+        json={"espaceId": ESPACE, "nom": "lb-api-2", "layer": "l7", "exposure": "public"},
+    )
+    assert r.status_code == 200 and r.json()["exposure"] == "public", r.text
+
     r = await client.put(
         f"/v1/load-balancers/{lbid}/pool",
         json={"cibles": [{"targetId": VM, "poids": 1}]},

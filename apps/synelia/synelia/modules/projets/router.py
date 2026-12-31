@@ -601,7 +601,7 @@ async def obtenir_journaux_service_projet(
 ) -> Any:  # noqa: N803
     projet = await _projet(ctx, projetId)
     svc = await s.depot_service.obtenir(ctx, serviceId)
-    if projet.cible != "vm":
+    if projet.cible not in s.CIBLES_DOCKER:
         # Cible `k8s` : aucune source de journaux réelle câblée à ce jour (pas d'appel
         # `read_namespaced_pod_log` sur `k8s_workload`) — honnête plutôt qu'inventé.
         return m.ExtraitLogs(lignes=[], tronque=False)

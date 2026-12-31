@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import timedelta
 from typing import Any
@@ -181,6 +182,14 @@ def construire_cloud_init_vm_projet(cle_publique: str | None) -> str:
     )
 
 
+def _yaml(valeur: str) -> str:
+    """Un scalaire Compose sûr. L'image et les variables viennent du client : non citées, un
+    saut de ligne y ajouterait des clés (`privileged`, `volumes`) ou fermerait le heredoc du
+    script lancé en root, y compris sur l'hôte Docker partagé entre organisations. `$` est
+    doublé, sinon Compose l'interpole avec l'environnement de l'hôte."""
+    return json.dumps(valeur, ensure_ascii=False).replace("$", "$$")
+
+
 def construire_service_stack_vm(
     service: m.ServiceProjet,
     image: str,
@@ -194,10 +203,10 @@ def construire_service_stack_vm(
     volume : ni ce chemin ni le chemin k8s (`appliquer_deployment`, sans PVC) ne persistent le
     stockage d'un conteneur applicatif à ce stade, les deux cibles restent cohérentes."""
     nom = nom_conteneur_service_vm(service.id)
-    lignes_env = "\n".join(f"      - {k}={v}" for k, v in env.items())
+    lignes_env = "\n".join(f"      - {_yaml(f'{k}={v}')}" for k, v in env.items())
     compose = f"""services:
   {nom}:
-    image: {image}
+    image: {_yaml(image)}
     restart: unless-stopped
 {"    environment:\n" + lignes_env if env else ""}
     networks:
