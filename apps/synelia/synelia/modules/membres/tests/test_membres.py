@@ -130,79 +130,68 @@ async def test_role_change_effet_immediat_sans_relogin(client):
     assert r.json()["erreur"]["code"] == "interdit"
 
 
-async def test_ajout_membre_scopes_distincts_non_bloque(client):
-    """Deux attributions de rôle au même utilisateur, sur deux portées `espace` distinctes,
-    doivent toutes les deux réussir — seul un doublon exact (même `scopeType` + `scopeId`,
-    tel que contraint par `uq_membership` en base) doit être refusé. Régression : la
-    vérification de doublon ne comparait que `scopeType`, bloquant à tort toute deuxième
-    attribution sur un espace différent dès qu'une première existait."""
+async def test_roles_et_portees_non_appliques_refuses(client):
+    """Les droits valent pour toute l'organisation : une portée plus étroite, ou un rôle
+    d'exploitant, est refusée à l'ajout, au changement de rôle comme à l'invitation."""
     oid, _ = await _creer_org(client)
-    session = await inscrire_et_verifier(
-        client, "multi-scope@membre.ci", "Multi Scope", "Scope!2026"
-    )
-    user_id = session["utilisateur"]["id"]
+    session = await inscrire_et_verifier(client, "scope@membre.ci", "Scope", "Scope!2026")
+    uid = session["utilisateur"]["id"]
+    ajout = {"userId": uid, "role": "read_only", "scopeType": "org"}
+    invitation = {"email": "autre@membre.ci", "role": "operator", "scopeType": "org"}
+    r = await client.post("/v1/membres", json=ajout, headers=_headers(oid))
+    assert r.status_code == 201, r.text
+    mid = r.json()["id"]
+    r = await client.post("/v1/membres", json=ajout, headers=_headers(oid))
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "membre_existant"
 
+    for patch in ({"scopeType": "espace", "scopeId": "esp-a"}, {"role": "super_admin"}):
+        for r in (
+            await client.post("/v1/membres", json=ajout | patch, headers=_headers(oid)),
+            await client.patch(f"/v1/membres/{mid}", json=patch, headers=_headers(oid)),
+            await client.post("/v1/invitations", json=invitation | patch, headers=_headers(oid)),
+        ):
+            assert r.status_code == 422, r.text
+
+
+async def test_retrait_ferme_les_sessions(client):
+    oid, _ = await _creer_org(client)
+    session = await inscrire_et_verifier(client, "parti@membre.ci", "Parti", "Parti!2026")
+    uid = session["utilisateur"]["id"]
     r = await client.post(
         "/v1/membres",
-        json={"userId": user_id, "role": "read_only", "scopeType": "espace", "scopeId": "esp-a"},
+        json={"userId": uid, "role": "operator", "scopeType": "org"},
         headers=_headers(oid),
     )
-    assert r.status_code == 201, r.text
-
-    # Même utilisateur, même scopeType, mais un `scopeId` différent : doit passer.
+    mid = r.json()["id"]
     r = await client.post(
-        "/v1/membres",
-        json={"userId": user_id, "role": "read_only", "scopeType": "espace", "scopeId": "esp-b"},
-        headers=_headers(oid),
+        "/v1/auth/connexion", json={"email": "parti@membre.ci", "motDePasse": "Parti!2026"}
     )
-    assert r.status_code == 201, r.text
+    jeton = {"Authorization": f"Bearer {r.json()['accessToken']}"}
+    assert (await client.get("/v1/moi", headers=jeton)).status_code == 200
 
-    # Même utilisateur, même scopeType, même scopeId : doublon exact, refusé.
+    r = await client.delete(
+        f"/v1/membres/{mid}", params={"confirmation": "parti@membre.ci"}, headers=_headers(oid)
+    )
+    assert r.status_code == 204, r.text
+    assert (await client.get("/v1/moi", headers=jeton)).status_code == 401
+
+
+async def test_cycle_invitation(client, monkeypatch):
+    liens: list[str] = []
+
+    async def _envoyer(*_a, bouton_url=None, **_k):
+        liens.append(bouton_url.rsplit("/", 1)[-1])
+
+    monkeypatch.setattr("synelia_kernel.courriel.envoyer", _envoyer)
+    oid, admin = await _creer_org(client)
+    liens.clear()
+
     r = await client.post(
-        "/v1/membres",
-        json={"userId": user_id, "role": "read_only", "scopeType": "espace", "scopeId": "esp-a"},
+        "/v1/invitations",
+        json={"email": admin.upper(), "role": "operator", "scopeType": "org"},
         headers=_headers(oid),
     )
     assert r.status_code == 409 and r.json()["erreur"]["code"] == "membre_existant"
-
-
-async def test_patch_membre_vers_scope_deja_occupe_refuse_proprement(client):
-    """`PATCH /membres/{id}` qui déplacerait un membre vers une portée (scopeType, scopeId)
-    déjà occupée par une autre de ses adhésions doit renvoyer un 409 propre — sans cette garde,
-    la contrainte d'unicité `uq_membership` lève une `IntegrityError` non rattrapée (500 brut)
-    au lieu d'une erreur applicative."""
-    oid, _ = await _creer_org(client)
-    session = await inscrire_et_verifier(
-        client, "patch-scope@membre.ci", "Patch Scope", "Scope!2026"
-    )
-    user_id = session["utilisateur"]["id"]
-
-    r = await client.post(
-        "/v1/membres",
-        json={"userId": user_id, "role": "read_only", "scopeType": "espace", "scopeId": "esp-a"},
-        headers=_headers(oid),
-    )
-    assert r.status_code == 201, r.text
-
-    r = await client.post(
-        "/v1/membres",
-        json={"userId": user_id, "role": "read_only", "scopeType": "espace", "scopeId": "esp-b"},
-        headers=_headers(oid),
-    )
-    assert r.status_code == 201, r.text
-    mem_b_id = r.json()["id"]
-
-    # Tenter de déplacer l'adhésion esp-b vers esp-a, déjà occupée par l'autre adhésion.
-    r = await client.patch(
-        f"/v1/membres/{mem_b_id}",
-        json={"scopeId": "esp-a"},
-        headers=_headers(oid),
-    )
-    assert r.status_code == 409 and r.json()["erreur"]["code"] == "membre_existant"
-
-
-async def test_cycle_invitation(client):
-    oid, _ = await _creer_org(client)
 
     r = await client.post(
         "/v1/invitations",
@@ -226,6 +215,10 @@ async def test_cycle_invitation(client):
 
     r = await client.post(f"/v1/invitations/{iid}/relance", headers=_headers(oid))
     assert r.status_code == 200 and r.json()["statut"] == "en_attente"
+    # La relance envoie un lien neuf, et l'ancien ne sert plus.
+    ancien, neuf = liens
+    assert (await client.get(f"/v1/auth/invitations/{ancien}")).status_code == 404
+    assert (await client.get(f"/v1/auth/invitations/{neuf}")).status_code == 200
 
     r = await client.delete(f"/v1/invitations/{iid}", headers=_headers(oid))
     assert r.status_code == 204

@@ -273,42 +273,34 @@ async def test_sites_web(client_org):
     r = await client_org.get(f"{DES}/web/sites/{sid}")
     assert r.status_code == 200
 
-    r = await client_org.patch(f"{DES}/web/sites/{sid}", json={"phpVersion": "8.3"})
-    assert r.status_code == 200 and r.json()["phpVersion"] == "8.3"
+    # Rien de tout cela n'est appliqué au conteneur : refus net, et la fiche ne bouge pas.
+    avant = (await client_org.get(f"{DES}/web/sites/{sid}")).json()
+    assert not any(avant["securite"].values())
+    memes = await client_org.patch(
+        f"{DES}/web/sites/{sid}", json={"phpVersion": avant["phpVersion"]}
+    )
+    assert memes.status_code == 200, memes.text
+    for corps in ({"phpVersion": "8.4"}, {"securite": {"waf": True}}, {"statut": "maintenance"}):
+        r = await client_org.patch(f"{DES}/web/sites/{sid}", json=corps)
+        assert r.status_code == 422, r.text
+    for action, corps in (
+        ("preproduction", {}),
+        ("mise-en-production", {"inclureBase": True}),
+        ("mise-a-jour", {"coeur": True}),
+        ("analyse-securite", None),
+    ):
+        r = await client_org.post(f"{DES}/web/sites/{sid}/{action}", json=corps)
+        assert r.status_code == 422, f"{action} : {r.text}"
+    assert (await client_org.get(f"{DES}/web/sites/{sid}")).json() == avant
 
     r = await client_org.post(
-        f"{DES}/web/sites/{sid}/mise-en-production",
-        params={"confirmation": "blog.synelia.cloud"},
-        json={"inclureBase": True},
+        f"{DES}/web/sites",
+        json={
+            "hebergementId": hid,
+            "site": {"hote": "neuf.synelia.cloud", "type": "wordpress", "preproduction": True},
+        },
     )
-    assert r.status_code == 409
-
-    r = await client_org.post(f"{DES}/web/sites/{sid}/preproduction", json={})
-    assert r.status_code == 202, r.text
-    assert r.json()["statut"] == "done"
-
-    site = (await client_org.get(f"{DES}/web/sites/{sid}")).json()
-    assert (
-        site["preproduction"] is not None
-        and site["preproduction"]["hote"] == "preprod.blog.synelia.cloud"
-    )
-
-    r = await client_org.post(
-        f"{DES}/web/sites/{sid}/mise-en-production",
-        params={"confirmation": "blog.synelia.cloud"},
-        json={"inclureBase": True},
-    )
-    assert r.status_code == 202, r.text
-    assert r.json()["statut"] == "done"
-
-    site = (await client_org.get(f"{DES}/web/sites/{sid}")).json()
-    assert site.get("preproduction") is None
-
-    r = await client_org.post(f"{DES}/web/sites/{sid}/analyse-securite")
-    assert r.status_code == 202
-
-    r = await client_org.post(f"{DES}/web/sites/{sid}/mise-a-jour", json={"coeur": True})
-    assert r.status_code == 202
+    assert r.status_code == 422, r.text
 
     r = await client_org.get(f"{DES}/web/sites/{sid}/mises-a-jour")
     assert r.status_code == 200 and r.json() == []

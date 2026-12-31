@@ -38,7 +38,6 @@ from synelia.deps.contexte import Contexte
 RACINE = "/srv/synelia"
 DOMAINE_PROVISOIRE = ".cloud.dev01.ovh.smile.ci"
 PORT_SFTP_VM = 2222  # conteneur `atmoz/sftp` des serveurs d'hébergement
-GABARIT_DEDIE = Gabarit("paas", "paas", 1, 2, 20)
 GABARIT_PARTAGE = Gabarit("paas-partage", "paas-partage", 4, 8, 80)
 PORT_SFTP_MIN, PORT_SFTP_MAX = 49000, 51999  # même plage que `web_hebergement.sftp_dev01`
 # Les points d'entrée de Traefik sont statiques : en ajouter un redémarre l'entrée de tous les
@@ -211,6 +210,7 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     """(pilote, hote_id, ip privée) de l'hôte Docker du projet, créé et configuré au besoin.
     L'hôte est inscrit avant sa configuration : un échec laisse de quoi le supprimer."""
     from synelia.cibles import purger_essai_precedent
+    from synelia.modules.projets.service import besoin_projet
 
     p = await pilote_zone(ctx, PiloteHote)
     if p is None:
@@ -219,13 +219,22 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     if not sec.get("pve_hote_id"):
         await purger_essai_precedent(ctx, _zone_id(ctx))
         partage = projet.cible == "vm_partagee"
+        gabarit = (
+            GABARIT_PARTAGE
+            if partage
+            else Gabarit("paas", "paas", *await besoin_projet(ctx, projet))
+        )
         h = await p.creer(
             "paas-partage" if partage else f"vm-projet-{slug_court(projet.id)}",
-            GABARIT_PARTAGE if partage else GABARIT_DEDIE,
+            gabarit,
             (await _zone(ctx)).get("reseau_id") or None,
             {"zone": "paas"} if partage else {"org": ctx.org_id, "projet": projet.id},
         )
-        sec = {"pve_hote_id": h["hote_id"], "pve_ip_privee": h["ip_privee"]}
+        sec = {
+            "pve_hote_id": h["hote_id"],
+            "pve_ip_privee": h["ip_privee"],
+            "hote_ram_go": str(gabarit.ram_go),
+        }
         await _ecrire_hote(ctx, projet, sec)
         await ctx.session.commit()  # la configuration est longue : l'hôte doit lui survivre
     if not sec.get("pve_pret"):

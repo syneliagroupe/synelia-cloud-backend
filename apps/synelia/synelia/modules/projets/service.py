@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shlex
 import time
@@ -32,6 +33,8 @@ from synelia.cibles import purger_essai_precedent
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.modules.projets import entree_dev01, hote_pve
+from synelia.modules.projets.installation import PORTS as MOTEUR_PORT
+from synelia.modules.projets.installation import VERSIONS, Recette
 from synelia.modules.web_hebergement import service as web_heb
 from synelia.travaux import Executeur, executeur
 
@@ -115,6 +118,50 @@ def amont_identite() -> IdentiteSimule:
 
 def amont_ssh() -> SshSimule:
     return fournisseur(SshSimule, SshReel)
+
+
+RAM_MINI_GO = 2  # VM dédiée d'un projet, et toutes celles d'avant `hote_ram_go`
+
+
+async def besoin_projet(ctx: Contexte, projet: m.Projet) -> tuple[int, int, int]:
+    """(vCPU, Go de mémoire, Go de disque) de la VM dédiée : ce que ses services demandent, plus
+    la part du système et des images."""
+    r = [x.ressources for x in await depot_service.tous(ctx, parent_id=projet.id)]
+    return (
+        max(1, math.ceil(sum(x.cpu for x in r))),
+        max(RAM_MINI_GO, math.ceil(sum(x.ramMo for x in r) / 1024 + 0.5)),
+        max(20, 15 + sum(x.diskGo for x in r)),
+    )
+
+
+async def exiger_place(ctx: Contexte, projet: m.Projet, ajout: m.Ressources) -> None:
+    """Une VM dédiée naît à la taille de ses premiers services et ne grandit pas ensuite."""
+    if projet.cible != "vm":
+        return
+    sec = await depot_projet.secrets(ctx, projet.id)
+    if not (sec.get("vm_serveur_id") or sec.get("pve_hote_id")):
+        return
+    ram = int(sec.get("hote_ram_go") or RAM_MINI_GO)
+    pris = sum(x.ressources.ramMo for x in await depot_service.tous(ctx, parent_id=projet.id))
+    if pris + ajout.ramMo + 512 > ram * 1024:
+        raise erreurs.conflit(
+            f"La VM de ce projet a {ram} Go de mémoire, dont {pris / 1024:.1f} Go déjà réservés : "
+            "installez ce modèle dans un nouveau projet, sa VM sera créée à la bonne taille.",
+            code="vm_trop_petite",
+        )
+
+
+def gabarit_vm_projet(cpu: int, ram_go: int) -> str:
+    """Le plus petit gabarit Nova qui convient ; à la taille minimale, celui de toujours."""
+    if (cpu, ram_go) <= (1, RAM_MINI_GO):
+        return web_heb.gabarit_pour_palier(GABARIT_PALIER_VM_PROJET)
+    possibles = [g for g in amont_compute().gabarits() if g["vcpu"] >= cpu and g["ramGo"] >= ram_go]
+    if not possibles:
+        raise erreurs.conflit(
+            f"Aucun gabarit de cette plateforme n'offre {cpu} vCPU et {ram_go} Go de mémoire.",
+            code="gabarit_absent",
+        )
+    return str(min(possibles, key=lambda g: (g["ramGo"], g["vcpu"], -g["diskGo"]))["id"])
 
 
 def nom_vm_projet(projet: m.Projet) -> str:
@@ -224,16 +271,20 @@ def construire_service_stack_vm(
     port: int,
     hote: str | None,
     reseau: str = "synelia",
+    recette: Recette | None = None,
 ) -> tuple[str, str | None]:
     """`docker-compose.yml` (+ route Traefik si `hote`) pour un service de plus sur une VM de
-    projet déjà en service — même patron que `web_hebergement.construire_site_stack`. Pas de
-    volume : ni ce chemin ni le chemin k8s (`appliquer_deployment`, sans PVC) ne persistent le
-    stockage d'un conteneur applicatif à ce stade, les deux cibles restent cohérentes.
+    projet déjà en service — même patron que `web_hebergement.construire_site_stack`. Les
+    volumes viennent de la `recette` d'un modèle ou d'une base ; un autre conteneur n'en a pas.
 
     La mémoire est plafonnée ; le CPU est une part relative : un plafond supérieur aux cœurs de
     l'hôte ferait refuser le conteneur par Docker."""
     nom = nom_conteneur_service_vm(service.id)
+    recette = recette or Recette()
     lignes_env = "\n".join(f"      - {_yaml(f'{k}={v}')}" for k, v in env.items())
+    entree = f"    entrypoint: [{', '.join(map(_yaml, recette.lancement))}]\n"
+    montages = "".join(f"      - v{i}:{c}\n" for i, c in enumerate(recette.volumes))
+    volumes = "".join(f"  v{i}:\n    name: {nom}-v{i}\n" for i in range(len(recette.volumes)))
     compose = f"""services:
   {nom}:
     container_name: {nom}
@@ -241,6 +292,7 @@ def construire_service_stack_vm(
     restart: unless-stopped
     mem_limit: {service.ressources.ramMo}m
     cpu_shares: {min(max(2, int(service.ressources.cpu * 1024)), 262144)}
+{entree if recette.lancement else ""}{"    volumes:\n" + montages if montages else ""}\
 {"    environment:\n" + lignes_env if env else ""}
     networks:
       - {reseau}
@@ -249,16 +301,25 @@ networks:
   {reseau}:
     external: true
     name: {reseau}
-"""
+{"volumes:\n" + volumes if volumes else ""}"""
     if not hote:
         return compose, None
+    # Le TLS se termine à l'entrée publique : sans l'en-tête, une application se croit en HTTP et
+    # donne des liens que le navigateur bloque.
     routage = f"""http:
   routers:
     {nom}:
       rule: "Host(`{hote}`)"
       entryPoints:
         - web
+      middlewares:
+        - {nom}-https
       service: {nom}
+  middlewares:
+    {nom}-https:
+      headers:
+        customRequestHeaders:
+          X-Forwarded-Proto: https
   services:
     {nom}:
       loadBalancer:
@@ -389,7 +450,8 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # systématique sur les appels amont). Mêmes gardes ici.
     # Résolus hors de la boucle eux aussi : ce sont deux appels Nova (`images`, `gabarits`).
     image_id = await asyncio.to_thread(web_heb.image_ubuntu)
-    gabarit_id = await asyncio.to_thread(web_heb.gabarit_pour_palier, GABARIT_PALIER_VM_PROJET)
+    cpu, ram_go, _ = await besoin_projet(ctx, projet)
+    gabarit_id = await asyncio.to_thread(gabarit_vm_projet, cpu, ram_go)
     srv = await asyncio.to_thread(
         amont_compute().creer_serveur,
         nom=nom_vm_projet(projet),
@@ -407,7 +469,9 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # ci-dessus doit rester repérable par `_supprimer_vm_projet` plutôt que de fuiter comme
     # orpheline Nova invisible du projet (constaté en direct : Octavia immutable a fait
     # échouer `creer_pool` après une VM déjà créée, secrets jamais posés, VM jamais nettoyée).
-    await depot_projet.definir_secrets(ctx, projet.id, {"vm_serveur_id": srv["id"]})
+    await depot_projet.definir_secrets(
+        ctx, projet.id, {"vm_serveur_id": srv["id"], "hote_ram_go": str(ram_go)}
+    )
     await ctx.session.commit()  # au-delà d'un échec : un arrêt du processus aussi
     ip_privee = (
         srv.get("ip_privee") or f"10.{hash(projet.id) % 250}.0.{hash('vm-projet') % 250 + 2}"
@@ -557,7 +621,8 @@ async def _installer_service_vm(
     port = service.portConteneur or PORT_DEFAUT_SERVICE
     expose = expose_http_vm(service)
     hote = domaine_service_vm(service.id) if expose else None
-    compose, routage = construire_service_stack_vm(service, image, env, port, hote)
+    recette = await recette_service(ctx, service)
+    compose, routage = construire_service_stack_vm(service, image, env, port, hote, recette=recette)
     racine = dossier_service_vm(service.id)
     await asyncio.to_thread(
         ssh.ecrire_fichier, ip, cle_privee, f"{racine}/docker-compose.yml", compose
@@ -603,6 +668,7 @@ async def _installer_service_pve(
         service.portConteneur or PORT_DEFAUT_SERVICE,
         hote,
         hote_pve.reseau_projet(projet),
+        await recette_service(ctx, service),
     )
     route = f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/service-{service.id}.yml"
     await hote_pve.installer_service(
@@ -764,7 +830,7 @@ def hote_interne(service: m.ServiceProjet, projet: m.Projet) -> str:
         # `synelia`, DNS interne de Compose par nom de conteneur) — jamais depuis
         # l'extérieur, exactement la même portée qu'un `ClusterIP` Kubernetes en cible k8s.
         return nom_conteneur_service_vm(service.id)
-    return f"{service.nom}.{projet.nom}.svc.cluster.local"
+    return f"{nom_k8s_service(service)}.{namespace_projet(projet)}.svc.cluster.local"
 
 
 def namespace_projet(projet: m.Projet) -> str:
@@ -784,7 +850,8 @@ def nom_k8s_service(service: m.ServiceProjet) -> str:
 
 
 PORT_DEFAUT_SERVICE = 8080
-TYPES_HTTP = ("application", "statique")  # doivent écouter sur leur port pour être en service
+TYPES_HTTP = ("application", "statique")
+TYPES_QUI_ECOUTENT = (*TYPES_HTTP, "base")  # en service quand leur port répond
 
 _REF_IMAGE = re.compile(
     r"[a-z0-9][a-zA-Z0-9._-]*(:\d+)?(/[a-zA-Z0-9._-]+)*(:[\w.-]+)?(@sha256:[0-9a-f]{64})?"
@@ -820,14 +887,14 @@ def valider_source(
         raise erreurs.validation("Branche ou commit invalide.", {champ: branche[:200]})
 
 
-def script_verification(conteneur: str, port: int | None) -> str:
+def script_verification(conteneur: str, port: int | None, attente_s: int = 60) -> str:
     """`docker compose up` rend la main dès le démarrage : on regarde dix secondes que le
-    conteneur ne redémarre pas en boucle, puis (service HTTP) une minute qu'il écoute."""
+    conteneur ne redémarre pas en boucle, puis qu'il écoute sur `port` avant `attente_s`."""
     ecoute = (
         f"""ip=$(docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {conteneur} | cut -d' ' -f1)
 i=0
 until timeout 3 bash -c "</dev/tcp/$ip/{port}" 2>/dev/null; do
-  i=$((i+1)); [ $i -lt 30 ] || echec "Rien n'écoute sur le port {port}."
+  i=$((i+1)); [ $i -lt {attente_s // 2} ] || echec "Rien n'écoute sur le port {port}."
   vivant; sleep 2
 done
 """
@@ -856,18 +923,6 @@ MOTEUR_IMAGE: dict[str, str] = {
     "clickhouse": "clickhouse/clickhouse-server",
 }
 
-# Port d'écoute d'usage de chaque moteur — même mapping que le front (`PORT_MOTEUR` de
-# `nouveau-service`/`projets/[projet]/vue.tsx`), pour que le port réellement exposé par
-# le conteneur corresponde à ce que la fiche du service annonce.
-MOTEUR_PORT: dict[str, int] = {
-    "postgresql": 5432,
-    "mysql": 3306,
-    "mariadb": 3306,
-    "mongodb": 27017,
-    "redis": 6379,
-    "clickhouse": 9000,
-}
-
 
 def image_service(service: m.ServiceProjet) -> str | None:
     """L'image réelle à déployer pour ce service, ou `None` s'il n'y a rien à exécuter.
@@ -884,7 +939,7 @@ def image_service(service: m.ServiceProjet) -> str | None:
     if service.type == "base" and service.moteur:
         image = MOTEUR_IMAGE.get(service.moteur)
         if image:
-            return f"{image}:{service.version or 'latest'}"
+            return f"{image}:{service.version or VERSIONS[service.moteur]}"
     return None
 
 
@@ -897,6 +952,10 @@ def utilisateur_base(nom_service: str) -> str:
     cette restriction, mais le même préfixage neutre reste inoffensif pour eux."""
     brut = f"{nom_service}_user"
     return f"u_{brut}" if brut.startswith("pg_") else brut
+
+
+async def recette_service(ctx: Contexte, service: m.ServiceProjet) -> Recette:
+    return Recette.lire((await depot_service.secrets(ctx, service.id)).get("recette"))
 
 
 async def variables_service(ctx: Contexte, service_id: str) -> list[m.VariableEnvironnement]:
@@ -915,8 +974,13 @@ async def definir_variables_service(
         if x.valeur is None and ancienne:
             x = x.model_copy(update={"valeur": ancienne.valeur})  # noqa: PLW2901
         v[x.cle, x.scope] = x
-    brut = json.dumps([x.model_dump(mode="json") for x in v.values()])
-    await depot_service.definir_secrets(ctx, service_id, {"variables": brut})
+    await depot_service.definir_secrets(
+        ctx, service_id, {"variables": serialiser_variables(list(v.values()))}
+    )
+
+
+def serialiser_variables(variables: list[m.VariableEnvironnement]) -> str:
+    return json.dumps([x.model_dump(mode="json") for x in variables])
 
 
 async def env_service(
@@ -977,6 +1041,8 @@ def env_base(service: m.ServiceProjet, secrets: dict[str, str]) -> dict[str, str
             "MONGO_INITDB_ROOT_PASSWORD": mdp,
             "MONGO_INITDB_DATABASE": base,
         }
+    if service.moteur == "clickhouse":
+        return {"CLICKHOUSE_USER": utilisateur, "CLICKHOUSE_PASSWORD": mdp, "CLICKHOUSE_DB": base}
     return {}
 
 
@@ -994,6 +1060,7 @@ async def _appliquer_service_k8s(
     env = await env_service(ctx, projet, service)
     port = service.portConteneur or (MOTEUR_PORT.get(service.moteur or "")) or PORT_DEFAUT_SERVICE
     ns, nom = namespace_projet(projet), nom_k8s_service(service)
+    recette = await recette_service(ctx, service)
     # `k8s_client` (comme les appels `amont_*()` de la cible `vm`, cf. plus haut) est synchrone/
     # bloquant : même garde `asyncio.to_thread` pour ne pas geler la boucle asyncio.
     await creer_namespace(projet)
@@ -1007,14 +1074,21 @@ async def _appliquer_service_k8s(
         ports=[port],
         cpu=service.ressources.cpu,
         ram_mo=service.ressources.ramMo,
-        sonde_port=port if service.type in TYPES_HTTP else None,
+        # Une base d'avant les volumes n'a pas de sonde : la lui ajouter recréerait son pod, donc
+        # effacerait ses données.
+        sonde_port=port if service.type in TYPES_HTTP or recette.volumes else None,
         # Une étiquette mobile déjà en cache sur le nœud ne redéploierait rien. Jamais pour une
-        # base : changer son gabarit recrée un pod sans volume.
+        # base, pour la même raison.
         toujours_tirer=service.type != "base" and "@" not in image,
+        volumes=list(recette.volumes),
+        disque_go=service.ressources.diskGo,
+        lancement=list(recette.lancement),
+        gid=recette.gid,
     )
     if service.type == "cron":  # une commande planifiée se termine, c'est normal
         return image
-    return await asyncio.to_thread(k8s().attendre_deployment, ns, nom) or image
+    attente_s = max(300.0, recette.attente_s)
+    return await asyncio.to_thread(k8s().attendre_deployment, ns, nom, attente_s) or image
 
 
 async def appliquer_image(
@@ -1026,9 +1100,15 @@ async def appliquer_image(
         return await _appliquer_service_k8s(ctx, service, projet, image)
     await _installer_service_vm(ctx, service, projet, image)
     if service.type != "cron":  # une commande planifiée se termine, c'est normal
-        port = service.portConteneur or PORT_DEFAUT_SERVICE if service.type in TYPES_HTTP else None
+        port = service.portConteneur or MOTEUR_PORT.get(service.moteur or "") or PORT_DEFAUT_SERVICE
         await executer_sur_hote(
-            ctx, projet, script_verification(nom_conteneur_service_vm(service.id), port)
+            ctx,
+            projet,
+            script_verification(
+                nom_conteneur_service_vm(service.id),
+                port if service.type in TYPES_QUI_ECOUTENT else None,
+                (await recette_service(ctx, service)).attente_s,
+            ),
         )
     return image
 
@@ -1116,10 +1196,15 @@ async def _brancher_domaine_docker(
     regle = f"Host(`{d.hote}`)" + (f" && PathPrefix(`{d.chemin}`)" if d.chemin != "/" else "")
     ident = f"domaine-{d.id}"
     port = d.portConteneur or service.portConteneur or PORT_DEFAUT_SERVICE
-    route = {
-        "routers": {ident: {"rule": regle, "entryPoints": ["web"], "service": ident}},
+    routeur: dict[str, Any] = {"rule": regle, "entryPoints": ["web"], "service": ident}
+    route: dict[str, Any] = {
+        "routers": {ident: routeur},
         "services": {ident: {"loadBalancer": {"servers": [{"url": f"http://{nom}:{port}"}]}}},
     }
+    if d.https:  # le TLS se termine à l'entrée : l'application doit savoir qu'on est en HTTPS
+        routeur["middlewares"] = [ident]
+        en_tete = {"customRequestHeaders": {"X-Forwarded-Proto": "https"}}
+        route["middlewares"] = {ident: {"headers": en_tete}}
     # Traefik lit le YAML, dont le JSON est un sous-ensemble : rien à citer à la main.
     contenu = shlex.quote(json.dumps({"http": route}))
     await executer_sur_hote(ctx, projet, f"printf %s {contenu} > {_route_domaine(d)}")
@@ -1280,6 +1365,7 @@ class ExecuteurServiceCreate(Executeur):
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
         projet = await depot_projet.obtenir(ctx, service.projetId)
         try:
+            await self._assurer_base(ctx, service, projet)
             if service.type != "base" and service.source:
                 image = (await depot_service.secrets(ctx, service.id)).get("image")
                 if not image:
@@ -1297,6 +1383,23 @@ class ExecuteurServiceCreate(Executeur):
             await depot_service.definir_statut(ctx, service.id, "failed")
             raise
         await depot_service.definir_statut(ctx, service.id, "running" if image else "stopped")
+
+    async def _assurer_base(
+        self, ctx: Contexte, service: m.ServiceProjet, projet: m.Projet
+    ) -> None:
+        """La base créée avec un modèle démarre avant lui. Supprimée ou arrêtée exprès, elle le
+        reste : l'application dira elle-même ce qui lui manque."""
+        ident = (await depot_service.secrets(ctx, service.id)).get("base_compagne")
+        base = await depot_service.trouver(ctx, ident) if ident else None
+        if base is None or base.statut in {"running", "stopped"}:
+            return
+        try:
+            await appliquer_image(ctx, base, projet, image_service(base) or "")
+        except Exception:
+            await depot_service.definir_statut(ctx, base.id, "failed")
+            raise
+        await depot_service.definir_statut(ctx, base.id, "running")
+        await ctx.session.commit()
 
 
 async def arreter_service(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
