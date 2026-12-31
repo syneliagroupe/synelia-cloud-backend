@@ -138,7 +138,10 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
         raise erreurs.interdit(
             "Trop de codes refusés : réessayez dans quelques minutes.", code="mfa_bloque"
         )
-    secret = dechiffrer(u.mfa_secret_chiffre) if u.mfa_secret_chiffre else None
+    # Second facteur imposé et pas encore créé : le premier code valide l'active.
+    attente = None if u.mfa_active else (u.preferences or {}).get("mfa_en_attente")
+    chiffre = attente["secret_chiffre"] if attente else u.mfa_secret_chiffre
+    secret = dechiffrer(chiffre) if chiffre else None
     totp_valide = secret is not None and verifier_totp(secret, corps.code)
     code_secours_utilise = None
     if not totp_valide:
@@ -166,6 +169,8 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
     if code_secours_utilise is not None:
         restants = [h for h in u.preferences["codes_secours_hash"] if h != code_secours_utilise]
         u.preferences = {**u.preferences, "codes_secours_hash": restants}
+    if attente and totp_valide:
+        await service.activer_mfa(ctx, u)
     if "mfa_echecs" in (u.preferences or {}):
         u.preferences = {k: v for k, v in u.preferences.items() if k != "mfa_echecs"}
     s.mfa_validee = True
