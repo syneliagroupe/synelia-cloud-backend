@@ -7,6 +7,7 @@ seulement (`tests/` des modules, `sur_lab_reel()`).
 
 from __future__ import annotations
 
+import base64
 import itertools
 import re
 from urllib.parse import parse_qs, unquote
@@ -39,6 +40,8 @@ class FauxPve:
         self.archives: list[dict] = []
         self.restaurations: list[str] = []
         self.executions: list[tuple[int, str]] = []  # (vmid, script) passés à l'agent QEMU
+        self.fichiers: dict[str, bytes] = {}  # écrits par `agent/file-write`
+        self.tronquee = 0
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         multi = parse_qs(req.content.decode())
@@ -156,7 +159,7 @@ class FauxPve:
             vm.setdefault("config", {}).update(corps)
             return tache() if reste == ["resize"] else ok()
         if reste == ["status", "current"]:
-            return ok({"status": vm["status"]})
+            return ok({"status": vm["status"], "cpu": 0.25, "mem": 1, "maxmem": 4})
         if reste[:1] == ["status"]:
             vm["status"] = "running" if reste[1] in ("start", "reboot") else "stopped"
             return tache()
@@ -165,7 +168,19 @@ class FauxPve:
             self.executions.append((vmid, multi["command"][2]))
             return ok({"pid": len(self.executions)})
         if reste == ["agent", "exec-status"]:
-            return ok({"exited": 1, "exitcode": 0, "out-data": "client\nremote x 1194\n"})
+            sortie = "client\nremote x 1194\n"
+            return ok(
+                {
+                    "exited": 1,
+                    "exitcode": 0,
+                    "out-data": sortie,
+                    **({"out-truncated": 1} if self.tronquee else {}),
+                }
+            )
+        if reste == ["agent", "file-write"]:
+            assert corps["encode"] == "0" and len(corps.get("content", "")) <= 60 * 1024
+            self.fichiers[corps["file"]] = base64.b64decode(corps.get("content", ""))
+            return ok()
         if reste == ["agent", "file-read"]:
             return ok({"content": "server: https://127.0.0.1:6443\n"})
         if reste == ["agent", "network-get-interfaces"]:
@@ -487,6 +502,22 @@ def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
     assert hote.executer(h["hote_id"], "docker ps").startswith("client")  # sortie du faux
     hote.ouvrir(h["hote_id"], "10.0.0.9", 80)
     assert vm["regles"][-1]["source"] == "10.0.0.9" and vm["regles"][-1]["dport"] == "80"
+
+    gros = "é" * 50_000  # 100 Ko : au-delà d'un seul `file-write`
+    hote.ecrire(h["hote_id"], {"/srv/a/x.yml": "clé: 1\n", "/srv/b/gros": gros, "/srv/a/vide": ""})
+    assert faux.fichiers["/srv/a/x.yml"].decode() == "clé: 1\n"
+    assert faux.fichiers["/srv/a/vide"] == b""
+    morceaux = sorted(f for f in faux.fichiers if f.startswith("/srv/b/gros.part"))
+    assert len(morceaux) == 3 and b"".join(faux.fichiers[f] for f in morceaux).decode() == gros
+    scripts = [s for _, s in faux.executions]
+    assert any(s.startswith("mkdir -p /srv/a /srv/b") for s in scripts)
+    assert scripts[-1].startswith("cat /srv/b/gros.part* >/srv/b/gros")
+
+    assert hote.mesurer(h["hote_id"]) == {"cpu": 25.0, "ram": 25.0}
+    faux.tronquee = 1
+    with pytest.raises(erreurs.AppError):  # jamais un export amputé pris pour entier
+        hote.executer(h["hote_id"], "cat gros")
+    faux.tronquee = 0
     hote.supprimer(h["hote_id"])
     assert int(h["hote_id"].split("/")[1]) not in faux.vms
 
