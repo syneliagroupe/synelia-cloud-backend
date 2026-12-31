@@ -595,18 +595,13 @@ class NetworkOpenStack(NetworkSimule):
 
     def attacher_groupe_serveur(self, groupe_id: str, serveur_id: str) -> None:
         c = self._c()
-        port = next(iter(c.network.ports(device_id=serveur_id)), None)
-        if port is None:
-            return
-        ids = set(port.security_group_ids or [])
-        ids.add(groupe_id)
-        c.network.update_port(port.id, security_group_ids=list(ids))
+        # Toutes les cartes : une règle qui n'en couvre qu'une laisserait passer par les autres.
+        for port in list(c.network.ports(device_id=serveur_id)):
+            ids = {*(port.security_group_ids or []), groupe_id}
+            c.network.update_port(port.id, security_group_ids=list(ids))
 
     def detacher_groupe_serveur(self, groupe_id: str, serveur_id: str) -> None:
         c = self._c()
-        port = next(iter(c.network.ports(device_id=serveur_id)), None)
-        if port is None:
-            return
-        ids = set(port.security_group_ids or [])
-        ids.discard(groupe_id)
-        c.network.update_port(port.id, security_group_ids=list(ids))
+        for port in list(c.network.ports(device_id=serveur_id)):
+            ids = set(port.security_group_ids or []) - {groupe_id}
+            c.network.update_port(port.id, security_group_ids=list(ids))

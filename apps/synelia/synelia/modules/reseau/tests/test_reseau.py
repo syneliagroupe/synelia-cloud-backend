@@ -241,10 +241,16 @@ async def test_cycle_ip(client):
     r = await client.get("/v1/ips")
     assert r.status_code == 200 and any(x["id"] == ipid for x in r.json()["donnees"])
 
-    r = await client.patch(
-        f"/v1/ips/{ipid}", json={"espaceId": ESPACE, "site": "ABJ", "ptr": "www.example.com"}
-    )
-    assert r.status_code == 200 and r.json()["ptr"] == "www.example.com"
+    # Ce qu'aucun socle ne pose est refusé, jamais inscrit sur la fiche.
+    corps = {"espaceId": ESPACE, "site": "ABJ"}
+    for ecart in ({"ptr": "www.example.com"}, {"antiDdos": True}, {"espaceId": "autre"}):
+        r = await client.patch(f"/v1/ips/{ipid}", json={**corps, **ecart})
+        assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", ecart
+    r = await client.patch(f"/v1/ips/{ipid}", json={**corps, "site": "GBM"})
+    assert r.status_code == 422 and "site" in r.json()["champs"]
+    assert (await client.patch(f"/v1/ips/{ipid}", json=corps)).json() == ip
+    r = await client.post("/v1/ips", json={**corps, "ptr": "www.example.com"})
+    assert r.status_code == 422
 
     r = await client.delete(f"/v1/ips/{ipid}", params={"confirmation": ip["adresse"]})
     assert r.status_code == 204
