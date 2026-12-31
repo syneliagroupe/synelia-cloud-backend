@@ -8,7 +8,12 @@ from synelia_kernel import erreurs
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
-from synelia.modules.web_hebergement.service import construire_site, depot, depot_sites
+from synelia.modules.web_hebergement.service import (
+    compte_admin_site,
+    construire_site,
+    depot,
+    depot_sites,
+)
 from synelia.travaux import demarrer_travail
 
 _SANS_PREPRODUCTION = "La plateforme ne sait pas encore cloner une application en préproduction."
@@ -83,6 +88,34 @@ async def installer_site_web(
 @router.get("/{siteId}", response_model=m.SiteWeb, response_model_exclude_none=True)
 async def obtenir_site_web(siteId: str, ctx: Contexte = Depends(exige(None))) -> Any:  # noqa: N803
     return await depot_sites.obtenir(ctx, siteId)
+
+
+@router.get(
+    "/{siteId}/identifiants-admin",
+    response_model=m.WebSitesSiteIdIdentifiantsAdminGetResponse,
+    response_model_exclude_none=True,
+)
+async def obtenir_identifiants_admin_site_web(
+    siteId: str, ctx: Contexte = Depends(exige("service.admin"))
+) -> Any:  # noqa: N803
+    site = await depot_sites.obtenir(ctx, siteId)
+    if site.statut == "installation":
+        raise erreurs.conflit(
+            "L'application n'est pas encore installée : son compte administrateur n'existe pas.",
+            code="site_non_installe",
+        )
+    ids = await compte_admin_site(ctx, site)
+    if ids is None:
+        raise erreurs.introuvable("Identifiants administrateur", siteId)
+    await journaliser(
+        ctx,
+        action="site.identifiants_admin.consultation",
+        cible_type="web_site",
+        cible_id=site.id,
+        cible=site.hote,
+        org_id=ctx.org_id,
+    )
+    return ids
 
 
 @router.patch("/{siteId}", response_model=m.SiteWeb, response_model_exclude_none=True)

@@ -1711,6 +1711,12 @@ class Facture(BaseModel):
     sousTotal: Annotated[int, Field(description="Montant en FCFA.")]
     tvaPct: float
     total: Annotated[int, Field(description="Montant en FCFA.")]
+    avanceDeduite: Annotated[
+        int | None,
+        Field(
+            description="Part du total TTC déjà couverte par le prépayé à l’émission. Net à payer : `total` moins ce montant."
+        ),
+    ] = None
     devise: Literal["XOF", "EUR", "USD"]
     statut: Literal["brouillon", "emise", "payee", "impayee", "annulee"]
     moyen: Literal["carte", "virement", "orange_money", "mtn_momo", "wave", "prepaye"] | None = None
@@ -6302,6 +6308,12 @@ class WebSitesSiteIdPatchRequest(BaseModel):
     racine: str | None = None
     securite: Securite1 | None = None
     statut: Literal["en_ligne", "maintenance"] | None = None
+
+
+class WebSitesSiteIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
 
 
 class WebSitesSiteIdMiseAJourPostRequest(BaseModel):

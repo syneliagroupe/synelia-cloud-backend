@@ -1,5 +1,6 @@
 """Web Cloud — hébergement, applications web et bases."""
 
+import pytest
 from synelia_testing import allouer_domaine_demo, connexion_lab, corriger_amont, sur_lab_reel
 
 DES = "/v1"
@@ -357,6 +358,40 @@ async def test_sites_web(client_org):
         f"{DES}/web/sites/{sid}", params={"confirmation": "blog.synelia.cloud"}
     )
     assert r.status_code == 202
+
+
+@pytest.mark.parametrize(
+    ("hote", "type_", "utilisateur", "chemin"),
+    [
+        ("boutique.synelia.cloud", "prestashop", "admin@boutique.synelia.cloud", "/admin-"),
+        ("dolibarr.synelia.cloud", "php", "admin", "/"),
+        ("moodle.synelia.cloud", "php", "admin", "/login/index.php"),
+        ("blog.synelia.cloud", "wordpress", None, None),
+    ],
+)
+async def test_identifiants_admin_site(client_org, caplog, hote, type_, utilisateur, chemin):
+    hid = (await _creer_hebergement(client_org))["id"]
+    r = await client_org.post(
+        f"{DES}/web/sites", json={"hebergementId": hid, "site": {"hote": hote, "type": type_}}
+    )
+    assert r.status_code == 202, r.text
+    sites = (await client_org.get(f"{DES}/web/sites")).json()["donnees"]
+    sid = next(s["id"] for s in sites if s["hote"] == hote)
+    r = await client_org.get(f"{DES}/web/sites/{sid}/identifiants-admin")
+    if not utilisateur:  # WordPress fait créer le compte à la première visite.
+        assert r.status_code == 404
+        return
+    assert r.status_code == 200, r.text
+    ids = r.json()
+    assert ids["utilisateur"] == utilisateur and len(ids["motDePasse"]) >= 16
+    assert ids["url"].startswith(f"https://{hote}{chemin}")
+    # Le secret ne sort que par cette route.
+    for url in ("/web/sites", f"/web/sites/{sid}", "/travaux", "/audit"):
+        r = await client_org.get(f"{DES}{url}")
+        assert r.status_code == 200, url
+        assert ids["motDePasse"] not in r.text, url
+    assert "site.identifiants_admin.consultation" in r.text
+    assert ids["motDePasse"] not in caplog.text
 
 
 def _serveur(client_json: dict, hid: str) -> dict:
