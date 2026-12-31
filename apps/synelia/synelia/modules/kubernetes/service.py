@@ -58,14 +58,14 @@ _DELTA_DIAGNOSTICS_S = 0.6
 
 async def metriques_instantanees(ctx: Contexte, cluster: m.ClusterK8s) -> dict[str, Any] | None:
     """CPU/RAM/réseau instantanés du cluster, agrégés depuis les diagnostics Nova/libvirt réels
-    (mêmes deux relevés espacés que `vms.service.diagnostics_instantanes`) de chacune des VM
+    (mêmes deux relevés espacés que `MetriquesOpenStack.releve`) de chacune des VM
     masters/workers réellement derrière ce cluster (`MagnumOpenStack.cluster_nodes`, retrouvées
     par la stack Heat du cluster Magnum — pas des nœuds Kubernetes fabriqués).
 
     `None` en simulation, si le cluster n'a pas (encore) de `magnum_cluster_id`, ou si Magnum ne
     connaît encore aucune VM pour ce cluster (juste soumis, stack Heat pas encore posée) :
     l'appelant retombe alors sur un état vide plutôt qu'une valeur inventée — même politique que
-    `vms.service.diagnostics_instantanes`. Un dict avec `noeuds` toujours rempli et `agrege` à
+    `observabilite.mesures`. Un dict avec `noeuds` toujours rempli et `agrege` à
     `None` si aucun nœud n'est `ACTIVE` (cluster provisionné mais éteint, ou en train de
     basculer d'état) : la liste des nœuds reste utile même sans agrégat CPU/RAM."""
     if not isinstance(amont(), MagnumOpenStack):
