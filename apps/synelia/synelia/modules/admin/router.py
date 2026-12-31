@@ -18,7 +18,7 @@ from synelia.audit import journaliser
 from synelia.cibles import depot_backend, depot_placement
 from synelia.deps import Contexte, Page, exige_admin, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
-from synelia.modules.admin import service
+from synelia.modules.admin import essai_socle, service
 from synelia.modules.admin.service import (
     depot_campagne_maj,
     depot_campagne_migration,
@@ -187,6 +187,7 @@ async def declarer_backend(
         capacite=m.Quota(vcpu=0, ramGo=0, stockageTo=0),
         souverain=True,
         affectation=corps.affectation or m.AffectationBackend(mode="choisies", orgIds=[]),
+        miseEnService=m.MiseEnService(statut="a_tester"),
     )
     await depot_backend.creer(ctx, b)
     await depot_backend.definir_secrets(ctx, b.id, cibles.secrets_connexion(corps.connexion))
@@ -201,18 +202,59 @@ async def tester_backend(
     backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
 ) -> Any:  # noqa: N803
     b = await depot_backend.obtenir(ctx, backendId)
-    resultat = await cibles.tester_backend(ctx, b)
-    if (absentes := resultat.pop("absentes", None)) is not None:
-        await depot_backend.definir_secrets(ctx, b.id, {"absentes": " ".join(absentes)})
-    if b.type == "openstack" and (releve := await cibles.capacite_openstack(ctx, b)):
-        await depot_backend.modifier(ctx, b.id, releve)
-    # Un Proxmox naît sans capacité : le premier test réussi la relève. Une capacité déjà
-    # saisie (grappe de plusieurs nœuds) n'est jamais écrasée.
-    if b.type == "proxmox" and not b.capacite.vcpu:
-        releve = await cibles.capacite_proxmox(ctx, b)
-        if releve:
-            await depot_backend.modifier(ctx, b.id, releve)
-    return resultat
+    return await cibles.relever_socle(ctx, b)
+
+
+@router.get(
+    "/backends/{backendId}/essais",
+    response_model=list[m.EssaiSocle],
+    response_model_exclude_none=True,
+)
+async def lister_essais_backend(
+    backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
+) -> Any:  # noqa: N803
+    return await essai_socle.lister(ctx, backendId)
+
+
+@router.post(
+    "/backends/{backendId}/essais",
+    response_model=m.TravailProvisioning,
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model_exclude_none=True,
+)
+async def essayer_backend(
+    backendId: str, ctx: Contexte = Depends(exige_admin("capacity.manage"))
+) -> Any:  # noqa: N803
+    b = await depot_backend.obtenir(ctx, backendId)
+    await journaliser(
+        ctx, action="backend.essai", cible_type="backend", cible_id=b.id, cible=b.code
+    )
+    return await essai_socle.lancer(ctx, b)
+
+
+@router.post(
+    "/backends/{backendId}/ouverture", response_model=m.Backend, response_model_exclude_none=True
+)
+async def ouvrir_backend(
+    backendId: str,
+    corps: m.AdminBackendsBackendIdOuverturePostRequest,
+    ctx: Contexte = Depends(exige_admin("capacity.manage")),
+) -> Any:  # noqa: N803
+    """Ouvre aux clients un socle dont l'essai a échoué, en connaissance de cause."""
+    b = await depot_backend.obtenir(ctx, backendId)
+    exiger_confirmation(b.code, corps.confirmation)
+    if not (motif := corps.motif.strip()):
+        raise erreurs.validation("Dites pourquoi.", champs={"motif": "Obligatoire."})
+    b = await essai_socle.ouvrir_malgre_tout(ctx, b, motif)
+    await journaliser(
+        ctx,
+        action="backend.ouverture_forcee",
+        cible_type="backend",
+        cible_id=b.id,
+        cible=b.code,
+        details={"motif": motif},
+    )
+    return await cibles.presenter_backend(ctx, b)
 
 
 @router.put(
@@ -268,7 +310,15 @@ async def modifier_backend(
     corps = corps.model_copy(update={"connexion": None})
     b = await depot_backend.modifier(ctx, backendId, corps)
     if connexion is not None:
+        await essai_socle.exiger_libre(ctx, backendId)
+        ancienne = (await depot_backend.secrets(ctx, backendId)).get("url")
         await depot_backend.definir_secrets(ctx, backendId, cibles.secrets_connexion(connexion))
+        servi = any(p.backendId == backendId for p in await depot_placement.tous(ctx))
+        if ancienne != connexion.url and not servi and backendId != cibles.BACKEND_PAR_DEFAUT:
+            # Une autre adresse, c'est un autre cluster : l'essai du précédent n'en dit rien.
+            b = await depot_backend.modifier(
+                ctx, backendId, {"miseEnService": {"statut": "a_tester"}}
+            )
     await journaliser(
         ctx,
         action="backend.modification",
@@ -1324,14 +1374,21 @@ async def modifier_placements(
     # Un Espace vit sur **un** backend (décision du 2026-12-03) : ses ressources suivent son
     # placement, une répartition en pourcentages n'aurait aucun sens pour une VM.
     par_espace: dict[str, float] = {}
+    actuels = {(p.espaceId, p.backendId) for p in await depot_placement.tous(ctx)}
     for p in corps.placements:
         if p.espaceId in par_espace or p.percent != 100.0:
             raise erreurs.validation(
                 f"L'espace {p.espaceId} se place sur un seul backend, à 100 %.",
                 champs={"placements": "une ligne à 100 % par espace"},
             )
-        if await depot_backend.trouver(ctx, p.backendId) is None:
+        b = await depot_backend.trouver(ctx, p.backendId)
+        if b is None:
             raise erreurs.introuvable("Backend", p.backendId)
+        if cibles.non_teste(b) and (p.espaceId, b.id) not in actuels:
+            raise erreurs.conflit(
+                f"{b.code} n'a pas passé son essai de mise en service : lancez-le d'abord.",
+                code="socle_non_teste",
+            )
         par_espace[p.espaceId] = p.percent
     await _refuser_demenagement(ctx, corps.placements)
     for existant in await depot_placement.tous(ctx):

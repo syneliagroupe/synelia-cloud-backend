@@ -43,6 +43,12 @@ class PiloteEspace(Protocol):
 
     def creer(self, spec: SpecEspace) -> dict[str, str]: ...
     def supprimer(self, secrets: dict[str, str]) -> None: ...  # idempotent
+    def vider(self, code: str) -> None:
+        """Supprime l'Espace de ce code **et tout ce qu'il contient**, retrouvé sur l'amont sans
+        rien savoir d'autre : une création interrompue n'a rendu aucun identifiant. Idempotent ;
+        lève s'il reste quelque chose. Réservé aux essais de mise en service, dont le code est
+        tiré au hasard et sert aussi d'organisation."""
+        ...
 
 
 @dataclass(frozen=True)

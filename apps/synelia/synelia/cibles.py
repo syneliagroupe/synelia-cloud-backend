@@ -49,6 +49,9 @@ depot_plage_ip = Depot(
     "plage_ip", m.PlageIp, plateforme=True, libelle="Plage d'IP", champ_nom="cidr"
 )
 
+# Adresse publique qu'un essai de socle occupe : retirée des plages, sans être celle d'un client.
+depot_ip_essai = Depot("ip_essai", m.IpPublique, plateforme=True, champ_nom="adresse")
+
 BACKEND_PAR_DEFAUT = "backend-abj"  # le lab OpenStack : socle de tout Espace sans placement
 ISOLATION = {"openstack": "dure", "proxmox": "applicative"}
 # Clés de la connexion rangées chiffrées sur la ligne Backend (contrat → secret).
@@ -146,7 +149,12 @@ async def sur_socle(ctx: Contexte, espace_id: str | None) -> AsyncIterator[Calla
     """Les appels OpenStack directs faits dans ce bloc visent le socle de cet Espace. Rend de quoi
     épingler un pilote à ce socle, pour l'appeler encore après le bloc."""
     b = await backend_de_l_espace(ctx, espace_id) if espace_id else None
-    b = b or await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
+    async with sur_backend(ctx, b or await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)) as e:
+        yield e
+
+
+@asynccontextmanager
+async def sur_backend(ctx: Contexte, b: m.Backend | None) -> AsyncIterator[Callable[[Any], Any]]:
     with fabrique.sur(await openstack_du_socle(ctx, b)):
         yield fabrique.epingler
 
@@ -191,6 +199,13 @@ async def cible_espace(ctx: Contexte, espace_id: str | None) -> Cible:
         backend = await backend_de_l_espace(ctx, espace_id)
     if backend is None and ctx is not None:
         backend = await depot_backend.trouver(ctx, BACKEND_PAR_DEFAUT)
+    return await cible_du_socle(ctx, backend, secrets_espace)
+
+
+async def cible_du_socle(
+    ctx: Contexte, backend: m.Backend | None, secrets_espace: dict[str, str]
+) -> Cible:
+    """La cible d'un Espace de ce socle, dont voici les identifiants."""
     eteintes = frozenset(backend.capacitesDesactivees or ()) if backend else frozenset()
     simuler = ctx is not None and ctx.reglages.simuler_socles
     if backend is not None and (conf := await openstack_du_socle(ctx, backend)):
@@ -295,6 +310,12 @@ async def _factice(ctx: Contexte, b: m.Backend) -> bool:
     )
 
 
+def non_teste(b: m.Backend) -> bool:
+    """Déclaré depuis que l'essai de mise en service existe, et pas encore ouvert par lui. Un
+    socle sans cette mention servait déjà : il reste ouvert."""
+    return b.miseEnService is not None and b.miseEnService.statut == "a_tester"
+
+
 async def socles_autorises(ctx: Contexte, org_id: str | None) -> list[m.Backend]:
     tous = await depot_backend.tous(ctx)
     return [
@@ -302,6 +323,7 @@ async def socles_autorises(ctx: Contexte, org_id: str | None) -> list[m.Backend]
         for b in tous
         if b.type in ISOLATION
         and b.statut == "en_ligne"
+        and not non_teste(b)
         and autorise(b, org_id)
         and not await _factice(ctx, b)
     ]
@@ -437,6 +459,18 @@ async def proposer_plage(ctx: Contexte, backend_id: str | None, site: str | None
     return str(libre)
 
 
+async def plage_d_essai(ctx: Contexte, b: m.Backend, code: str) -> str:
+    pris = await _plages_prises(ctx, b)
+    pris += [
+        ipaddress.ip_network(p.cidr, strict=False)
+        for p in await depot_plage_ip.tous(ctx, parent_id=b.id)
+    ]
+    libre = _premiere_libre(pris, 24, code)
+    if libre is None:
+        raise erreurs.conflit("Aucune plage d'adresses libre sur ce socle.", code="plages_epuisees")
+    return str(libre)
+
+
 async def exiger_plage_libre(ctx: Contexte, espace_id: str, cidr: str, neuf: bool) -> None:
     """Sur Proxmox, deux réseaux d'un même socle ne peuvent pas se recouvrir, même entre clients :
     le refuser à la demande, avec une plage libre, plutôt qu'au milieu de la création. Ailleurs,
@@ -511,6 +545,11 @@ async def purger_travail(ctx: Contexte, travail: Travail, marque: str) -> None:
         for e in espaces:
             await supprimer_serveurs_marques(ctx, e, marque)
         return
+    if travail.type == "socle.essai":  # tout l'Espace de l'essai part, pas seulement ses serveurs
+        from synelia.modules.admin.essai_socle import purger
+
+        await purger(ctx, travail)
+        return
     espace_id = (travail.entree or {}).get("espaceId")
     if ligne is not None and not espace_id:
         espace_id = ligne.id if ligne.type == "espace" else (ligne.donnees or {}).get("espaceId")
@@ -522,6 +561,8 @@ async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
     from synelia_fournisseurs.proxmox import SocleProxmox
 
     if b.type == "proxmox":
+        if ctx.reglages.simuler_socles:
+            return {"ok": True, "message": "simulé : aucun Proxmox derrière ce socle"}
         socle = SocleProxmox(config_proxmox(await depot_backend.secrets(ctx, b.id)))
         v = await asyncio.to_thread(socle._api, "GET", "/version")
         dit = await asyncio.to_thread(socle.diagnostic)
@@ -541,6 +582,26 @@ async def tester_backend(ctx: Contexte, b: m.Backend) -> dict[str, object]:
     raise erreurs.non_porte(f"Aucun pilote pour le type {b.type}.")
 
 
+async def relever_socle(ctx: Contexte, b: m.Backend) -> dict[str, object]:
+    """Teste la connexion et inscrit ce que le socle dit de lui : services absents, capacité."""
+    resultat = await tester_backend(ctx, b)
+    if (absentes := resultat.pop("absentes", None)) is not None:
+        await depot_backend.definir_secrets(ctx, b.id, {"absentes": " ".join(absentes)})
+    if b.type == "openstack" and (releve := await capacite_openstack(ctx, b)):
+        await depot_backend.modifier(ctx, b.id, releve)
+    if (
+        b.type == "proxmox"
+        and not ctx.reglages.simuler_socles
+        and (releve := await capacite_proxmox(ctx, b))
+    ):
+        # Une capacité déjà saisie n'est jamais écrasée. Le nombre de nœuds, si : il décide de la
+        # migration à chaud, et un socle devient une grappe sans que personne le ressaisisse.
+        if b.capacite.vcpu:
+            del releve["capacite"]
+        await depot_backend.modifier(ctx, b.id, releve)
+    return resultat
+
+
 async def _adresses_prises(ctx: Contexte) -> set[str]:
     """Toutes les IP publiques inscrites, **toutes organisations confondues** : sans lever la
     RLS, une organisation ne verrait que les siennes et reprendrait l'adresse d'une autre."""
@@ -548,7 +609,8 @@ async def _adresses_prises(ctx: Contexte) -> set[str]:
         lignes = (
             await ctx.session.execute(
                 select(Ressource.donnees).where(
-                    Ressource.type == "ip_publique", Ressource.supprime_le.is_(None)
+                    Ressource.type.in_(("ip_publique", "ip_essai")),
+                    Ressource.supprime_le.is_(None),
                 )
             )
         ).scalars()
@@ -632,8 +694,10 @@ async def adresse_libre(ctx: Contexte, espace_id: str) -> str | None:
     b = await backend_de_l_espace(ctx, espace_id) or await depot_backend.trouver(
         ctx, BACKEND_PAR_DEFAUT
     )
-    if b is None:
-        return None
+    return await adresse_libre_du_socle(ctx, b) if b else None
+
+
+async def adresse_libre_du_socle(ctx: Contexte, b: m.Backend) -> str | None:
     # Une écriture sans effet, plutôt que `FOR UPDATE` : elle verrouille aussi sur SQLite.
     await ctx.session.execute(
         update(Ressource).where(Ressource.id == b.id).values(modifie_le=Ressource.modifie_le)
