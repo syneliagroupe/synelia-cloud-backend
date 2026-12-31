@@ -123,3 +123,67 @@ async def test_un_espace_occupe_ou_pas_pret_se_refuse(client_org, espace):
     await _en_vol("espace.delete", "espace", espace)
     corps = {"espaceId": espace, "nom": "trop-tard", "tailleGo": 10, "classe": "ssd"}
     assert _code(await client_org.post("/v1/volumes", json=corps)) == (409, "espace_indisponible")
+
+
+async def test_un_groupe_suit_ses_machines(client_org, espace):
+    c = client_org
+    r = await c.post(
+        "/v1/espaces",
+        json={
+            "code": "voisin",
+            "offerId": "offre-espace-pro",
+            "site": "ABJ",
+            "cidr": "10.62.0.0/24",
+            "quota": QUOTA,
+        },
+    )
+    voisin = await _id(c, "/v1/espaces", "code", "voisin")
+    ailleurs = await _vm(c, voisin, "ailleurs")
+    base = {"espaceId": espace, "nom": "sg-front"}
+    r = await c.post("/v1/groupes-securite", json={**base, "defaultPolicy": {"egress": "deny"}})
+    assert _code(r) == (422, "non_porte")
+    r = await c.post("/v1/groupes-securite", json=base)
+    assert r.json()["defaultPolicy"] == {"ingress": "deny", "egress": "allow"}
+    gid = r.json()["id"]
+
+    # Le même identifiant deux fois, comme la console après un rechargement ; un groupe pour cible.
+    regle = {"id": "rule-s1", "direction": "in", "protocole": "tcp", "ports": "80"}
+    for cible in ("0.0.0.0/0", "sg-front"):
+        r = await c.post(f"/v1/groupes-securite/{gid}/regles", json={**regle, "cible": cible})
+        assert r.status_code == 201, r.text
+    assert len({x["id"] for x in r.json()["rules"]}) == 2
+    r = await c.post(f"/v1/groupes-securite/{gid}/regles", json={**regle, "cible": "partout"})
+    assert r.status_code == 422
+
+    corps = {"espaceId": espace, "nom": "web", "imageId": "ubuntu-24.04", "vcpu": 2, "ramGo": 4}
+    corps |= {"diskGo": 40, "groupesSecurite": [gid]}
+    r = await c.post("/v1/vms", json={**corps, "espaceId": voisin})
+    assert r.status_code == 422
+    r = await c.post("/v1/vms", json=corps)
+    assert r.json()["statut"] == "done", r.text
+    vm = await _id(c, "/v1/vms", "nom", "web")
+
+    async def attaches() -> int:
+        return (await c.get(f"/v1/groupes-securite/{gid}")).json()["attaches"]
+
+    assert await attaches() == 1
+    r = await c.delete(f"/v1/groupes-securite/{gid}", params={"confirmation": "sg-front"})
+    assert _code(r) == (409, "groupe_attache")
+    for cibles, n in (([], 0), ([vm], 1)):  # retiré puis remis
+        await c.put(f"/v1/groupes-securite/{gid}/attachements", json={"cibles": cibles})
+        assert await attaches() == n
+    r = await c.put(f"/v1/groupes-securite/{gid}/attachements", json={"cibles": [ailleurs]})
+    assert r.status_code == 422
+
+    lb = {"espaceId": espace, "nom": "lb", "layer": "l4", "exposure": "interne"}
+    r = await c.post("/v1/load-balancers", json={**lb, "cibles": [{"targetId": ailleurs}]})
+    assert r.status_code == 422
+    r = await c.post("/v1/load-balancers", json={**lb, "cibles": [{"targetId": vm}]})
+    assert r.status_code == 202, r.text
+    lb_id = await _id(c, "/v1/load-balancers", "nom", "lb")
+    assert len((await c.get(f"/v1/load-balancers/{lb_id}")).json()["pool"]) == 1
+
+    r = await c.delete(f"/v1/vms/{vm}", params={"confirmation": "web"})
+    assert r.status_code == 202, r.text
+    assert await attaches() == 0
+    assert (await c.get(f"/v1/load-balancers/{lb_id}")).json()["pool"] == []

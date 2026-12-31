@@ -240,6 +240,16 @@ async def _groupes_securite_neutron(ctx: Contexte, groupes_locaux: list[str] | N
     return ids
 
 
+async def _noter_groupes(ctx: Contexte, entree: dict, vm_id: str) -> None:
+    """La machine naît dans ses groupes : leurs fiches doivent le savoir, sans quoi un groupe
+    encore posé se laisserait supprimer."""
+    from synelia.modules.reseau.service import depot_groupe, noter_attachements
+
+    for gid in entree.get("groupesSecurite") or []:
+        if await depot_groupe.trouver(ctx, gid):
+            await noter_attachements(ctx, gid, {vm_id})
+
+
 _DELTA_DIAGNOSTICS_S = 0.6
 
 
@@ -471,6 +481,7 @@ class ExecuteurVmCreate(Executeur):
             c = dict(travail.contexte)
             c["serveur_id"] = srv.id
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv.id})
+            await _noter_groupes(ctx, entre, vm.id)
             c["ip_privee"] = srv.ip_privee
             travail.contexte = c
             return f"Serveur amont {srv.id} créé"
@@ -515,12 +526,15 @@ class ExecuteurVmCreate(Executeur):
         )
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
+        from synelia.modules.reseau.service import oublier_machine
+
         vm_id = travail.cible_id or ""
         await depot.definir_statut(ctx, vm_id, "error")
         sid = await serveur_id(ctx, vm_id, travail)
         if sid and sid != vm_id:
             await (await pilote_de_vm(ctx, vm_id)).supprimer(sid)
         await _rendre_ips_publiques(ctx, vm_id, travail.contexte.get("ip_publique_id"))
+        await oublier_machine(ctx, await depot.obtenir(ctx, vm_id))
         # La fiche ne référence plus rien : sans cela la relecture prendrait la VM pour une
         # orpheline et la supprimerait, et la relance reprendrait un serveur détruit.
         await depot.definir_secrets(ctx, vm_id, {"serveur_id": ""})
@@ -629,6 +643,7 @@ class ExecuteurVmCompose(Executeur):
             )
             await depot.creer(ctx, vm, parent_id=espace_id)
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv["serveur_id"]})
+            await _noter_groupes(ctx, entre, vm.id)
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         p = await pilote_vm(ctx, (travail.entree or {}).get("espaceId"))
@@ -854,10 +869,13 @@ class ExecuteurVmDelete(Executeur):
                 await instantane_depot.supprimer(ctx, i.id, logique=False)
             await p.supprimer(sid)
         await _rendre_ips_publiques(ctx, travail.cible_id or "")
+        from synelia.modules.reseau.service import oublier_machine
+
         # Machine disparue hors du portail : ses volumes ne doivent pas rester attachés à rien.
         from synelia.modules.stockage.service import liberer_volumes
 
         await liberer_volumes(ctx, travail.cible_id or "")
+        await oublier_machine(ctx, await depot.obtenir(ctx, travail.cible_id or ""))
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)
 
 
