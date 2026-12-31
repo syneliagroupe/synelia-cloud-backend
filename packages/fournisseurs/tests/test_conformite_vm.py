@@ -499,6 +499,13 @@ def test_proxmox_repartiteur_traefik() -> None:
     assert all("source" not in r for r in vm["regles"])  # public : ouvert à tous
 
 
+def test_proxmox_sortie_de_l_agent_en_utf8() -> None:
+    from synelia_fournisseurs.proxmox import _utf8
+
+    assert _utf8("sauvegardé € 日".encode().decode("latin-1")) == "sauvegardé € 日"
+    assert _utf8("déjà décodé") == "déjà décodé" and _utf8(None) == ""
+
+
 def test_proxmox_hote_docker_pilote_par_l_agent() -> None:
     from synelia_fournisseurs.proxmox import HoteProxmox
     from synelia_fournisseurs.vm import Gabarit, PiloteHote
