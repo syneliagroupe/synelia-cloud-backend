@@ -1737,6 +1737,12 @@ class FicheCatalogue(BaseModel):
     captures: list[str] | None = None
     parametresSpecifiques: list[ParametresSpecifique] | None = None
     granulariteRestauration: list[str] | None = None
+    commandeOuverte: Annotated[
+        bool | None,
+        Field(
+            description="Faux : la fiche se consulte, mais `souscrireService` refuse la commande (`422`, `non_porte`). Absent : inconnu."
+        ),
+    ] = None
 
 
 class Palier1(BaseModel):
@@ -3851,7 +3857,12 @@ class SouscriptionService(BaseModel):
     site: Literal["ABJ", "GBM"]
     palier: str
     version: str | None = None
-    domaine: str | None = None
+    domaine: Annotated[
+        str | None,
+        Field(
+            description="Domaine du client. Obligatoire pour WordPress, PrestaShop, l’analyse web et Drive, qui s’installent sur l’hébergement web de ce domaine ; `409` (`hebergement_requis`) s’il n’en a pas."
+        ),
+    ] = None
     sieges: int | None = None
     sso: bool | None = None
     backupPlanId: str | None = None
@@ -5708,6 +5719,12 @@ class ServicesServiceManageIdExportPostRequest(BaseModel):
 
 class ServicesServiceManageIdExportsGetResponse(RootModel[list[ExportService]]):
     root: list[ExportService]
+
+
+class ServicesServiceManageIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
 
 
 class ServicesServiceManageIdMetriquesGetResponse(BaseModel):
