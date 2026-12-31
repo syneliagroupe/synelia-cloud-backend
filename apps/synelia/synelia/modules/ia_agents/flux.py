@@ -337,6 +337,8 @@ async def _executer_connaissance(ctx: Contexte, etat: _Etat, etape: m.EtapeFlux)
             "fragments": [],
             "note": "Base de connaissances non disponible sur cette passerelle (404).",
         }
+    if r.status_code == 402:
+        raise erreurs.quota_depasse((r.json().get("erreur") or {}).get("message", r.text[:200]))
     if r.status_code >= 400:
         raise erreurs.amont_indisponible("connaissances", f"HTTP {r.status_code} : {r.text[:200]}")
     donnees = r.json()

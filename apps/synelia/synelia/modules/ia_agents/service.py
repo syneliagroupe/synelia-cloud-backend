@@ -20,6 +20,7 @@ from synelia_kernel.dates import maintenant
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.ia_agents import budget
 
 depot_modeles = Depot(
     "modele_ia",
@@ -368,7 +369,7 @@ def _cle() -> str:
 
 
 async def _completer(
-    modele: m.ModeleIA, agent: m.AgentIA, messages: list[dict[str, str]]
+    ctx: Contexte, modele: m.ModeleIA, agent: m.AgentIA, messages: list[dict[str, str]]
 ) -> dict[str, Any]:
     corps = {
         "model": modele.slug,
@@ -377,6 +378,7 @@ async def _completer(
         "top_p": agent.topP,
         "max_tokens": agent.jetonsMax,
     }
+    await budget.verifier(ctx)
     debut = time.perf_counter()
     try:
         async with httpx.AsyncClient(base_url=_url(), timeout=60) as client:
@@ -393,6 +395,19 @@ async def _completer(
         raise erreurs.amont_indisponible("litellm", f"HTTP {r.status_code} : {r.text[:200]}")
 
     donnees = r.json()
+    usage = donnees.get("usage") or {}
+    jetons_entree = usage.get("prompt_tokens", 0)
+    jetons_sortie = usage.get("completion_tokens", 0)
+    cout_usd = usage.get("cost")
+    if cout_usd is not None:
+        cout_fcfa = cout_usd * TAUX_USD_XOF
+    else:
+        cout_fcfa = (
+            jetons_entree * (modele.prixEntree or 0) + jetons_sortie * (modele.prixSortie or 0)
+        ) / 1_000_000
+    # Avant de regarder le contenu : une réponse vide a été facturée elle aussi.
+    await budget.crediter(ctx, cout_fcfa)
+
     reponse = donnees["choices"][0]["message"]["content"]
     if reponse is None:
         # Vérifié en direct sur `deepseek/deepseek-v4-flash` : un modèle de raisonnement peut
@@ -405,16 +420,6 @@ async def _completer(
             f"{agent.jetonsMax} jetons (probablement consommés en raisonnement interne) — "
             "augmentez `jetonsMax` sur cet agent.",
         )
-    usage = donnees.get("usage") or {}
-    jetons_entree = usage.get("prompt_tokens", 0)
-    jetons_sortie = usage.get("completion_tokens", 0)
-    cout_usd = usage.get("cost")
-    if cout_usd is not None:
-        cout_fcfa = cout_usd * TAUX_USD_XOF
-    else:
-        cout_fcfa = (
-            jetons_entree * (modele.prixEntree or 0) + jetons_sortie * (modele.prixSortie or 0)
-        ) / 1_000_000
 
     return {
         "reponse": reponse,
@@ -430,6 +435,7 @@ async def invoquer(ctx: Contexte, agent: m.AgentIA, message: str) -> dict[str, A
     if modele is None or not modele.invocable:
         raise erreurs.non_porte("Ce modèle n'est pas disponible sur cette passerelle.")
     return await _completer(
+        ctx,
         modele,
         agent,
         [
@@ -449,7 +455,7 @@ async def invoquer_messages(
     if modele is None or not modele.invocable:
         raise erreurs.non_porte("Ce modèle n'est pas disponible sur cette passerelle.")
     return await _completer(
-        modele, agent, [{"role": "system", "content": agent.consigne}, *messages]
+        ctx, modele, agent, [{"role": "system", "content": agent.consigne}, *messages]
     )
 
 
