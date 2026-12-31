@@ -37,7 +37,7 @@ Côté portail, `bun run demo` et `bun run test:e2e` le lancent eux-mêmes.
 
 La même pile sert la démo publique sur Vercel (`vercel.json`, `api/index.py`) : base Postgres
 Neon, `SYNELIA_GRAINE_DEMO=1`, et une tâche planifiée qui remet tout à zéro chaque nuit
-(`/v1/interne/demo/reinitialiser`, active seulement quand `CRON_SECRET` est posé).
+(`/v1/interne/demo/reinitialiser`, active seulement quand `CRON_SECRET` et `SYNELIA_GRAINE_DEMO` sont posés).
 
 ## Architecture (résumé)
 

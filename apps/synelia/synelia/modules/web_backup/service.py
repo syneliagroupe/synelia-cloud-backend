@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Ressource, Travail
@@ -71,6 +72,17 @@ def point(nombre: str = "1.2 Go", contenu: list[str] | None = None) -> m.Executi
     )
 
 
+async def _vm_proxmox(ctx: Contexte, hebergement_id: str) -> tuple[Any, str]:
+    """(pilote, id) de la VM quand l'hébergement vit sur Proxmox, sinon `(None, "")`."""
+    from synelia.modules.web_hebergement import vps_pve
+    from synelia.modules.web_hebergement.service import _secrets
+
+    secrets = await _secrets(ctx, hebergement_id)
+    if not vps_pve.ici(secrets):
+        return None, ""
+    return await vps_pve.pilote_vm(ctx), secrets["serveur_id"]
+
+
 @executeur("web.backup.run")
 class ExecuteurSauvegardeRun(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -78,9 +90,12 @@ class ExecuteurSauvegardeRun(Executeur):
 
         s = await depot.obtenir(ctx, travail.cible_id or "")
         image_id = None
+        p_vm, vm_id = await _vm_proxmox(ctx, s.hebergementId)
+        if p_vm:  # un échec est un échec : pas de point « ok » sans sauvegarde derrière
+            image_id = await p_vm.sauvegarder(vm_id, f"backup-{s.nomServi}")
         try:
             sid = await serveur_id(ctx, s.hebergementId)
-            if sid and sid != s.hebergementId:
+            if p_vm is None and sid and sid != s.hebergementId:
                 # `amont().instantane` (openstacksdk, synchrone) est déchargé via
                 # `asyncio.to_thread` : même garde que `vms.service`, sans quoi un appel amont
                 # lent gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
@@ -91,7 +106,9 @@ class ExecuteurSauvegardeRun(Executeur):
             image_id = None
         p = point()
         if image_id:
-            p = p.model_copy(update={"message": f"Image Glance {image_id}"})
+            p = p.model_copy(
+                update={"message": f"{'Sauvegarde' if p_vm else 'Image Glance'} {image_id}"}
+            )
         executions = [*s.executions, p]
         await depot.modifier(
             ctx, s.id, {"executions": [e.model_dump(mode="json") for e in executions]}
@@ -144,6 +161,10 @@ class ExecuteurSauvegardeRestore(Executeur):
                     "démo ou antérieure au câblage réel) : restauration impossible.",
                     code="image_restauration_absente",
                 )
+            p_vm, vm_id = await _vm_proxmox(ctx, s.hebergementId)
+            if p_vm:
+                await p_vm.restaurer(vm_id, image_id)
+                return f"Serveur restauré depuis {image_id}"
             sid = await serveur_id(ctx, s.hebergementId)
             await asyncio.to_thread(amont().restaurer, sid, image_id)
             return f"Serveur restauré depuis l'image {image_id}"
@@ -162,7 +183,11 @@ class ExecuteurSauvegardeTestRestauration(Executeur):
             try:
                 secrets = await depot.secrets(ctx, s.id)
                 image_id = secrets.get(f"image_{derniere.id}")
-                if image_id:
+                p_vm, vm_id = await _vm_proxmox(ctx, s.hebergementId)
+                if image_id and p_vm:
+                    utilisable = await p_vm.instantane_utilisable(vm_id, image_id)
+                    resultat = "ok" if utilisable else "echec"
+                elif image_id:
                     # Une restauration ne vaut que ce que vaut l'image qu'elle restaurerait :
                     # on vérifie que le snapshot Glande de la dernière exécution existe
                     # toujours et est réellement utilisable, pas seulement qu'il l'était

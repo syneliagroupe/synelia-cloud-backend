@@ -107,6 +107,16 @@ def test_invite_taille_et_internet(cfg: ConfigProxmox, vm: str) -> None:
         pil.executer(vm, "echo raté >&2; exit 3")
 
 
+def test_fichiers_et_mesure(cfg: ConfigProxmox, vm: str) -> None:
+    hote = HoteProxmox(cfg)
+    gros = "é" * 60_000  # 120 Ko : trois envois à l'agent
+    hote.ecrire(vm, {"/opt/lab/petit": "mot de passe : é'$x", "/opt/lab/gros": gros})
+    assert hote.lire_fichier(vm, "/opt/lab/petit") == "mot de passe : é'$x"
+    assert hote.executer(vm, "wc -c </opt/lab/gros").strip() == "120000"
+    m = hote.mesurer(vm)
+    assert m and 0 < m["ram"] <= 100
+
+
 def test_arret_demarrage(cfg: ConfigProxmox, vm: str) -> None:
     pil = VmProxmox(cfg)
     pil.action(vm, "arret")

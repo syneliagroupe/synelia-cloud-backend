@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from types import SimpleNamespace
 
 from synelia.deps.contexte import Contexte, Principal
 from synelia.modules.web_hebergement.service import zone_vps_secrets
 from synelia_db.session import fabrique, initialiser_schema
 from synelia_kernel.config import reglages
 from synelia_openstack.fabrique import connexion
-from types import SimpleNamespace
 
 # Aligné sur `web_hebergement.service._HEBERGEMENTS_PROTEGES` (serveurs lab de référence).
 _SRV_PROTEGES = {"srv-01a073a1", "srv-01a076fe"}

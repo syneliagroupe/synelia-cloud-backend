@@ -4,6 +4,7 @@ derrière le répartiteur Traefik de la zone (pilotes et secrets remplacés par 
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
 
@@ -21,7 +22,7 @@ class FauxHote:
         self.crees.append(nom)
         return {"hote_id": f"pve/{100 + len(self.crees)}", "ip_privee": "10.9.0.5"}
 
-    async def executer(self, hote_id, script):
+    async def executer(self, hote_id, script, delai_s=600):
         self.scripts.append(script)
         return "ligne 1\nligne 2\n"
 
@@ -95,3 +96,66 @@ async def test_hote_partage_un_reseau_par_projet(zone):
     assert zone.secrets["paas_route_svc-a"] == ""
     await hote_pve.supprimer_hote_projet(ctx, a)
     assert zone.faux.scripts[-1].startswith(f"docker network rm {res_a}")
+
+
+def test_compose_ne_laisse_rien_injecter():
+    """Sur l'hôte partagé, l'image et les variables d'un client ne doivent ajouter aucune clé
+    Compose ni fermer le heredoc du script exécuté en root."""
+    image = "nginx\n    privileged: true"
+    env = {"A": f"x\n{hote_pve._FIN}\nrm -rf /", "B": 'a"b: #é', "C": "${HOME}"}
+    compose, _ = s.construire_service_stack_vm(_service("svc-a"), image, env, 80, None, "r")
+    assert hote_pve._FIN not in compose.splitlines()
+    (service,) = yaml.safe_load(compose)["services"].values()
+    assert set(service) == {"image", "restart", "environment", "networks"}
+    assert service["image"] == image
+    assert service["environment"] == [f"A={env['A']}", f"B={env['B']}", "C=$${HOME}"]
+
+
+async def test_entree_sert_les_noms_clients_en_https_et_le_sftp(zone, monkeypatch):
+    ctx = SimpleNamespace(org_id="org")
+    zone.secrets["paas_sftp_ouverts"] = "20"
+    await hote_pve.publier_route(ctx, "h1_provisoire", "a.cloud.dev01.ovh.smile.ci", "10.9.0.5")
+    await hote_pve.publier_route(ctx, "h1_site", "www.client.ci", "10.9.0.5")
+    # L'entrée est partagée entre organisations : ni règle injectée, ni nom d'un autre client.
+    for hote, code in (
+        ("x`) || Host(`y.ci", "hote_invalide"),
+        ("WWW.client.ci", "hote_deja_route"),
+    ):
+        with pytest.raises(erreurs.AppError) as e:
+            await hote_pve.publier_route(ctx, "h2_site", hote, "10.9.0.6")
+        assert e.value.code == code
+    await hote_pve.publier_route(ctx, "h1_site", "www.client.ci", "10.9.0.7")  # rejouable
+
+    entrees: list[int] = []
+
+    async def _entree(ctx):
+        return {**zone.secrets, "paas_vip": "196.0.0.1", "paas_lb_vm_id": "pve/1"}
+
+    async def _ecouteurs(secrets, spec):
+        entrees.append(len(spec.ecouteurs))
+
+    monkeypatch.setattr(hote_pve, "assurer_entree", _entree)
+    monkeypatch.setattr(
+        hote_pve, "_spec_entree", lambda c, z, n: SimpleNamespace(ecouteurs=[0] * n)
+    )
+    zone.faux.ecouteurs = _ecouteurs
+    assert await hote_pve.ouvrir_sftp(ctx, "h1", "10.9.0.7") == ("196.0.0.1", 49000)
+    assert await hote_pve.ouvrir_sftp(ctx, "h1", "10.9.0.7") == ("196.0.0.1", 49000)
+    for i in range(2, 21):
+        await hote_pve.ouvrir_sftp(ctx, f"h{i}", "10.9.0.8")
+    assert entrees == []  # l'entrée ne redémarre pas dans un lot déjà ouvert
+    assert (await hote_pve.ouvrir_sftp(ctx, "h21", "10.9.0.8"))[1] == 49020
+    assert entrees == [40]
+
+    conf = await hote_pve.configuration_traefik(ctx, "Bearer j")
+    assert conf["http"]["routers"]["h1_site-tls"]["tls"] == {"certResolver": "le"}
+    assert "h1_provisoire-tls" not in conf["http"]["routers"]
+    assert conf["tcp"]["services"]["sftp-49000"]["loadBalancer"]["servers"] == [
+        {"address": "10.9.0.7:2222"}
+    ]
+    await hote_pve.fermer_hebergement(ctx, "h1", sftp_seul=True)
+    conf = await hote_pve.configuration_traefik(ctx, "Bearer j")
+    assert "sftp-49000" not in conf["tcp"]["routers"] and "h1_site" in conf["http"]["routers"]
+    await hote_pve.fermer_hebergement(ctx, "h1")
+    conf = await hote_pve.configuration_traefik(ctx, "Bearer j")
+    assert "http" not in conf and len(conf["tcp"]["routers"]) == 20  # h2 à h21 intacts

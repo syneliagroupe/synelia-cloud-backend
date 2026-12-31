@@ -9,4 +9,4 @@ base=$(mktemp -d)
 export SYNELIA_ENV=test SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0 SYNELIA_TEMPORAL_ADRESSE=
 export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
 [ "${1:-}" = api ] && exec uv run synelia api --hote 0.0.0.0 --port 4000
-exec uv run python tools/lab/proxmox/portail.py
+exec uv run python -u tools/lab/proxmox/portail.py

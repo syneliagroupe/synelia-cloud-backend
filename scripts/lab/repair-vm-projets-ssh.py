@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+from types import SimpleNamespace
 
 from synelia.deps.contexte import Contexte, Principal
 from synelia.deps.pagination import PageParams
@@ -18,7 +19,6 @@ from synelia.modules.projets import service as projets_service
 from synelia.modules.projets.service import depot_projet
 from synelia_db.session import fabrique, initialiser_schema
 from synelia_kernel.config import reglages
-from types import SimpleNamespace
 
 
 async def _ctx(session, org_id: str | None) -> Contexte:

@@ -501,6 +501,15 @@ async def test_projet_hote_docker_partage(client_org, monkeypatch):
     )
     assert r.status_code == 202 and r.json()["statut"] == "done", r.text
 
+    async def _journaux(*_a):
+        return ["démarré"]
+
+    monkeypatch.setattr("synelia.modules.projets.service.journaux_service_vm", _journaux)
+    pid = (await client_org.get("/v1/projets")).json()["donnees"][0]["id"]
+    sid = (await client_org.get(f"/v1/projets/{pid}/services")).json()[0]["id"]
+    r = await client_org.get(f"/v1/projets/{pid}/services/{sid}/journaux")
+    assert [x["message"] for x in r.json()["lignes"]] == ["démarré"], r.text
+
     from synelia_fournisseurs.simule import VmSimulee
 
     monkeypatch.setattr(VmSimulee, "est_reel", True)  # comme le lab OpenStack réel

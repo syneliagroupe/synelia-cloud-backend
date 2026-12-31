@@ -36,6 +36,9 @@ jobs:
               apps/synelia/synelia/tests/test_espaces.py
               apps/synelia/synelia/modules/web_backup
               apps/synelia/synelia/modules/bases
+              packages/fournisseurs/tests
+              apps/synelia/synelia/tests/test_cibles.py
+              apps/synelia/synelia/tests/test_architecture.py
           - groupe: B-plateforme
             chemins: >
               apps/synelia/synelia/modules/admin
@@ -48,6 +51,9 @@ jobs:
               apps/synelia/synelia/modules/observabilite
               apps/synelia/synelia/modules/catalogue
               apps/synelia/synelia/modules/web_dns
+              packages/openstack/tests/test_choix_amont_web.py
+              apps/synelia/synelia/modules/admin_jetons
+              apps/synelia/synelia/tests/test_rbac_client.py
           - groupe: C-reseau-web
             chemins: >
               apps/synelia/synelia/modules/public
@@ -62,6 +68,11 @@ jobs:
               packages/openstack/tests/test_k8s_workload.py
               packages/db/tests/test_schema_diff.py
               apps/synelia/synelia/tests/test_transverses.py
+              apps/synelia/synelia/tests/test_zone_web_proxmox.py
+              apps/synelia/synelia/tests/test_travaux_temporal.py
+              packages/openstack/tests/test_victoria.py
+              packages/openstack/tests/test_minio_rustfs_cli.py
+              packages/openstack/tests/test_capi_kubeconfig.py
           - groupe: D-ia-web
             chemins: >
               apps/synelia/synelia/modules/ia_agents
@@ -76,6 +87,9 @@ jobs:
               apps/synelia/synelia/modules/organisations
               apps/synelia/synelia/modules/compte
               apps/synelia/synelia/modules/web_emails
+              apps/synelia/synelia/modules/auth
+              apps/synelia/synelia/tests/test_push.py
+              apps/synelia/synelia/tests/test_demo_publique.py
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

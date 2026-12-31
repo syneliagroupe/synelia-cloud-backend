@@ -106,7 +106,10 @@ def creer_app() -> FastAPI:
         }
 
     # Démo publique (Vercel) : la tâche planifiée de `vercel.json` présente `CRON_SECRET`.
-    if secret_cron := os.environ.get("CRON_SECRET"):
+    # `CRON_SECRET` est le nom standard de Vercel et `vercel.json` sert aussi la production :
+    # sans `SYNELIA_GRAINE_DEMO`, cette route, qui vide la base, n'existe pas.
+    secret_cron = os.environ.get("CRON_SECRET")
+    if secret_cron and r.graine_demo:
 
         @app.get(f"{r.prefixe_api}/interne/demo/reinitialiser", include_in_schema=False)
         async def reinitialiser_demo(authorization: str = Header("")) -> dict[str, Any]:
