@@ -103,13 +103,46 @@ async def provisionner_passerelle_openvpn(
     if espace.code == "vps-zone" or not reglages().openvpn_actif:
         return {}  # pas de passerelle : ne rien inscrire plutôt qu'un accès qui n'existe pas
 
+    p = await creer_passerelle_openstack(
+        espace.code, espace.cidr, espace.orgId, espace.id, secrets_espace
+    )
+    await _inscrire(ctx, espace, tunnel_id, {"openvpn": "1", **p})
+    # Le client a besoin de cette adresse pour déclarer l'autre bout d'un tunnel IPsec.
+    from synelia.modules.reseau.service import depot_ip
+
+    ip = m.IpPublique(
+        id=nouvel_id(),
+        espaceId=espace.id,
+        adresse=p["endpoint"],
+        attachedTo=tunnel_id,
+        attachedLabel="Passerelle VPN",
+    )
+    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": p["fip_id"]})
+    return {
+        "vpn_tunnel_id": tunnel_id,
+        "vpn_ip_id": ip.id,
+        **{f"vpn_{k}": v for k, v in p.items()},
+    }
+
+
+async def creer_passerelle_openstack(
+    code: str,
+    cidr: str,
+    org_id: str,
+    espace_id: str,
+    secrets_espace: dict[str, str],
+    *,
+    exposer: bool = True,
+) -> dict[str, str]:
+    """La passerelle elle-même, sur l'OpenStack visé : VM, règles, IP flottante, puis attente du
+    script qui émet les profils. Rien n'en est inscrit ici."""
     ident = _identifiants_espace(secrets_espace)
     cle = await asyncio.to_thread(_ssh().generer_cle)
-    nom_keypair = f"synelia-vpn-{espace.code}"[:255]
+    nom_keypair = f"synelia-vpn-{code}"[:255]
     await asyncio.to_thread(_compute().assurer_keypair, nom_keypair, cle["publique"], ident)
     image_id, flavor_id = await asyncio.to_thread(_image_et_gabarit)
-    cloud_init = construire_cloud_init(espace.cidr, cle["publique"])
-    nom_vm = f"vpn-{espace.code}"[:255]
+    cloud_init = construire_cloud_init(cidr, cle["publique"])
+    nom_vm = f"vpn-{code}"[:255]
     srv = await asyncio.to_thread(
         _compute().creer_serveur,
         nom=nom_vm,
@@ -117,8 +150,8 @@ async def provisionner_passerelle_openvpn(
         gabarit_id=flavor_id,
         reseau_id=secrets_espace["reseau_id"],
         identifiants=ident,
-        org_id=espace.orgId,
-        espace_id=espace.id,
+        org_id=org_id,
+        espace_id=espace_id,
         cle_ssh=nom_keypair,
         cloud_init=cloud_init,
     )
@@ -138,7 +171,7 @@ async def provisionner_passerelle_openvpn(
         await _attendre_script_openvpn(publique, cle["prive"])
 
         client_host, client_port = publique, 1194
-        if reglages().openvpn_dev01_firewall and not connexion_propre():
+        if exposer and reglages().openvpn_dev01_firewall and not connexion_propre():
             from synelia.modules.espaces import openvpn_dev01
 
             client_host, client_port = await asyncio.to_thread(
@@ -148,41 +181,13 @@ async def provisionner_passerelle_openvpn(
         # Reprendre la création repart d'une VM neuve : celle-ci ne servirait plus à personne.
         await _defaire_openstack(fip.get("id"), srv["id"])
         raise
-
-    await _inscrire(
-        ctx,
-        espace,
-        tunnel_id,
-        {
-            "openvpn": "1",
-            "serveur_id": srv["id"],
-            "fip_id": fip["id"],
-            "endpoint": publique,
-            "ssh_prive": cle["prive"],
-            "client_host": client_host,
-            "client_port": str(client_port),
-        },
-    )
-    # Le client a besoin de cette adresse pour déclarer l'autre bout d'un tunnel IPsec.
-    from synelia.modules.reseau.service import depot_ip
-
-    ip = m.IpPublique(
-        id=nouvel_id(),
-        espaceId=espace.id,
-        adresse=publique,
-        attachedTo=tunnel_id,
-        attachedLabel="Passerelle VPN",
-    )
-    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": fip["id"]})
     return {
-        "vpn_tunnel_id": tunnel_id,
-        "vpn_ip_id": ip.id,
-        "vpn_serveur_id": srv["id"],
-        "vpn_fip_id": fip["id"],
-        "vpn_endpoint": publique,
-        "vpn_ssh_prive": cle["prive"],
-        "vpn_client_host": client_host,
-        "vpn_client_port": str(client_port),
+        "serveur_id": srv["id"],
+        "fip_id": fip["id"],
+        "endpoint": publique,
+        "ssh_prive": cle["prive"],
+        "client_host": client_host,
+        "client_port": str(client_port),
     }
 
 
@@ -402,12 +407,20 @@ async def _emettre_profil(ctx: Contexte, tunnel_id: str, nom_profil: str, utilis
         return _ovpn_bidon(nom_profil, utilisateur, client_host, client_port)
     if not openstack_vise():
         return _ovpn_bidon(nom_profil, utilisateur, client_host, client_port)
+    return await profil_par_ssh(
+        ssh_host, secrets["ssh_prive"], nom_profil, client_host, client_port
+    )
+
+
+async def profil_par_ssh(
+    ssh_host: str, cle_privee: str, nom_profil: str, client_host: str, client_port: str
+) -> str:
     cmd = (
         f"export SYNELIA_VPN_PUBLIC_HOST={shlex.quote(client_host)}; "
         f"export SYNELIA_VPN_PUBLIC_PORT={shlex.quote(client_port)}; "
         f"/usr/local/bin/synelia-vpn-issue-client {shlex.quote(nom_profil)}"
     )
-    brut = await asyncio.to_thread(_ssh().executer, ssh_host, secrets["ssh_prive"], cmd, "root")
+    brut = await asyncio.to_thread(_ssh().executer, ssh_host, cle_privee, cmd, "root")
     idx = brut.find("client\n")
     profil = brut[idx:] if idx >= 0 else brut
     # VM créées avant SYNELIA_VPN_PUBLIC_PORT : forcer remote public (dev01 DNAT).

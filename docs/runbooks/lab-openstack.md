@@ -152,7 +152,14 @@ sur un seul socle. Les variables `SYNELIA_OS_*` décrivent l'OpenStack **du proc
 4. **Console des machines** : l'adresse ouverte est celle que Nova annonce. `novncproxy_base_url`
    doit donc être publique et en HTTPS. Pour l'OpenStack du processus, `SYNELIA_OS_CONSOLE_HOTE`
    remplace l'hôte (vide : adresse de Nova).
-5. **Affecter** le socle aux organisations. Tailles et images proposées sont celles de ce socle.
+5. Lancer l'**essai de mise en service** (`POST /v1/admin/backends/{id}/essais`, résultat étape par
+   étape en `GET`). Il crée de vraies ressources par les mêmes pilotes que les clients, vérifie
+   chacune, puis supprime tout. Un service absent ne bloque pas ; un échec, si. Tant que l'essai
+   n'est pas passé, aucun client ne voit le socle ; un administrateur peut l'ouvrir quand même en
+   disant pourquoi (`POST …/ouverture`). Les socles déjà en service restent ouverts. Tout vit dans
+   un Espace jetable `essai-…` : si l'essai est interrompu, le worker le vide, et réessaie toutes
+   les 5 minutes tant qu'il en reste.
+6. **Affecter** le socle aux organisations. Tailles et images proposées sont celles de ce socle.
 
 Ne passe pas par un OpenStack déclaré ainsi : hébergement web, projets et cluster PaaS partagés,
 DNS (Designate). `SYNELIA_MAGNUM_OS_*`, `SYNELIA_OPENVPN_IMAGE_ID/FLAVOR_ID` et

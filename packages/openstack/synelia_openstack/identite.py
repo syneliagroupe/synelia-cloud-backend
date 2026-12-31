@@ -69,7 +69,7 @@ class IdentiteSimule:
         return None
 
 
-def _insister(appel: Any, *args: Any, delai_s: float = 180, **kw: Any) -> None:
+def insister(appel: Any, *args: Any, delai_s: float = 180, **kw: Any) -> None:
     """Rejoue un refus « encore utilisé » : un load balancer supprimé juste avant garde son port
     le temps qu'Octavia le défasse."""
     fin = time.monotonic() + delai_s
@@ -137,23 +137,27 @@ class IdentiteOpenStack(IdentiteSimule):
                 project_id=projet_id,
                 external_gateway_info={"network_id": ext.id} if ext else None,
             )
+        # Un passage interrompu a pu laisser le routeur sans ce réseau.
+        if not list(c.network.ports(device_id=rtr.id, network_id=net.id)):
             c.network.add_interface_to_router(rtr, subnet_id=sub.id)
         return {"reseau_id": net.id, "sous_reseau_id": sub.id, "routeur_id": rtr.id}
 
     def supprimer_reseau(self, reseau_id: str, routeur_id: str) -> None:
+        self.supprimer_routeur(routeur_id)
+        insister(self._conn().network.delete_network, reseau_id, ignore_missing=True)
+
+    def supprimer_routeur(self, routeur_id: str) -> None:
         c = self._conn()
         rtr = c.network.find_router(routeur_id, ignore_missing=True)
         if rtr is not None:
             for port in list(c.network.ports(device_id=rtr.id)):
                 if port.device_owner and "router_interface" in port.device_owner:
-                    _insister(
+                    insister(
                         c.network.remove_interface_from_router,
                         rtr,
                         subnet_id=port.fixed_ips[0]["subnet_id"],
                     )
             c.network.delete_router(rtr, ignore_missing=True)
-        if reseau_id:
-            _insister(c.network.delete_network, reseau_id, ignore_missing=True)
 
     def creer_reseau_secondaire(self, projet_id: str | None, nom: str, cidr: str) -> dict[str, Any]:
         """Réseau interne supplémentaire au sein d'un projet déjà existant : network + subnet
@@ -277,9 +281,9 @@ class IdentiteOpenStack(IdentiteSimule):
         if projet is None:
             return
         for r in list(c.network.routers(project_id=projet_id)):
-            self.supprimer_reseau("", r.id)
+            self.supprimer_routeur(r.id)
         for n in list(c.network.networks(project_id=projet_id)):
-            _insister(c.network.delete_network, n.id, ignore_missing=True)
+            insister(c.network.delete_network, n.id, ignore_missing=True)
         compte = c.identity.find_user(f"svc-{projet_id[:8]}", domain_id=projet.domain_id)
         if compte is not None:
             c.identity.delete_user(compte, ignore_missing=True)
