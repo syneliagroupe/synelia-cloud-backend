@@ -7,6 +7,8 @@ async def _espace_demo(client) -> str:
     r = await client.get("/v1/espaces")
     assert r.status_code == 200
     demo = next(e for e in r.json()["donnees"] if e["code"] == "demo-abj")
+    quota = {"vcpu": 256, "ramGo": 512, "stockageTo": 16}  # les nœuds des clusters comptent
+    assert (await client.put(f"/v1/espaces/{demo['id']}/quota", json=quota)).status_code == 200
     return demo["id"]
 
 

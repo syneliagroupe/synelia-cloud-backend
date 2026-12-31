@@ -341,6 +341,9 @@ async def creer(ctx: Contexte, corps: m.BaseManageeCreation) -> tuple[m.BaseMana
         message = "Attendu : un numéro de version, par exemple « 16 » ou « 8.4 »."
         raise erreurs.validation(message, {"version": message})
     exiger_palier(corps.palier)
+    await _verifier_quota(
+        ctx, corps.espaceId, corps.palier, corps.tailleGo or 20, 1 + (corps.replicas or 0)
+    )
     if await hote(ctx, corps.espaceId) is None:
         await gabarit_pour_palier(corps.palier, corps.tailleGo or 20)
     identifiants = generer_identifiants(corps.moteur)
@@ -455,6 +458,18 @@ async def modifier(ctx: Contexte, base: m.BaseManagee, corps: m.BaseManageeCreat
     if not c:
         return c
     await exiger_disponible(ctx, base)
+    if "palier" in c or "tailleGo" in c:
+        from synelia.modules.espaces.service import verifier_quota
+
+        (vcpu, ram), (vcpu0, ram0) = PALIERS[c.get("palier", base.palier)], PALIERS[base.palier]
+        n = 1 + base.replicas
+        await verifier_quota(
+            ctx,
+            base.espaceId,
+            max(0, n * (vcpu - vcpu0)),
+            max(0, n * (ram - ram0)),
+            n * (c.get("tailleGo", base.tailleGo) - base.tailleGo),
+        )
     operations = []
     if "palier" in c or "tailleGo" in c:
         operations.append(("taille", "Redimensionner et redémarrer l'instance", 90))
@@ -476,12 +491,22 @@ async def modifier(ctx: Contexte, base: m.BaseManagee, corps: m.BaseManageeCreat
     return c
 
 
+async def _verifier_quota(
+    ctx: Contexte, espace_id: str, palier: str, taille_go: int, instances: int = 1
+) -> None:
+    from synelia.modules.espaces.service import verifier_quota
+
+    vcpu, ram = PALIERS[palier]
+    await verifier_quota(ctx, espace_id, instances * vcpu, instances * ram, instances * taille_go)
+
+
 async def ajouter_replica(ctx: Contexte, base: m.BaseManagee, site: str | None) -> dict[str, Any]:
     from synelia.modules.espaces.service import depot as depot_espaces
 
     if site and site != (await depot_espaces.obtenir(ctx, base.espaceId)).site:
         raise erreurs.non_porte("Un réplica vit dans l'Espace de sa base : même site.")
     await exiger_disponible(ctx, base)
+    await _verifier_quota(ctx, base.espaceId, base.palier, base.tailleGo)
     return await demarrer_travail(
         ctx,
         "base.replica",
@@ -507,6 +532,7 @@ async def restaurer(
         raise erreurs.validation("Cet instant est à venir.", {"instant": "Dans le passé."})
     await depot.exiger_nom_libre(ctx, nom)
     await exiger_disponible(ctx, base)
+    await _verifier_quota(ctx, base.espaceId, base.palier, base.tailleGo)
     sec = await depot.secrets(ctx, base.id)
     nouvelle = base.model_copy(
         update={

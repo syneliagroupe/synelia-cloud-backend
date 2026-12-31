@@ -18,7 +18,7 @@ from synelia.cibles import pilote_espace
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import exiger_site, verifier_quota
 from synelia.modules.observabilite.mesures import series_ressource
-from synelia.modules.reseau.service import exiger_reseau
+from synelia.modules.reseau.service import exiger_groupes, exiger_reseau
 from synelia.modules.vms import service
 from synelia.modules.vms.service import depot, instantane_depot, pilote_vm, reconcilier_statut
 from synelia.travaux import demarrer_travail
@@ -142,13 +142,12 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         (await pilote_espace(ctx, corps.espaceId, PiloteReseau)).exiger(
             IP_DEDIEE, "IP publique dédiée"
         )
-    espace = await verifier_quota(
-        ctx, corps.espaceId, corps.vcpu or 0, corps.ramGo or 0, corps.diskGo or 0
-    )
+    flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
+    espace = await verifier_quota(ctx, corps.espaceId, vcpu, ram_go, disk_go)
     exiger_site(espace, corps.site)
     if corps.reseauId:
         await exiger_reseau(ctx, corps.espaceId, corps.reseauId)
-    flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
+    await exiger_groupes(ctx, corps.espaceId, corps.groupesSecurite)
     image = await _image_par_id(ctx, corps.espaceId, corps.imageId)
     await depot.exiger_nom_libre(ctx, corps.nom, parent_id=corps.espaceId)
     await service.exiger_plan(ctx, corps.backupPlanId)
@@ -224,6 +223,7 @@ async def supprimer_vm(
 ) -> Any:  # noqa: N803
     vm = await _vm(ctx, vmId)
     exiger_confirmation(vm.nom, confirmation)
+    await service.exiger_sans_volume(ctx, vm)
     await journaliser(ctx, action="vm.suppression", cible_type="vm", cible_id=vmId, cible=vm.nom)
     return await demarrer_travail(
         ctx, "vm.delete", vm.nom, cible_type="vm", cible_id=vmId, etapes=service.ETAPES_SUPPRESSION
@@ -492,6 +492,7 @@ async def creer_vms_en_lot(
     )
     if corps.reseauId:
         await exiger_reseau(ctx, corps.espaceId, corps.reseauId)
+    await exiger_groupes(ctx, corps.espaceId, corps.groupesSecurite)
     noms = [n for mac in corps.machines for n in service.noms_lot(mac.nom, mac.quantite)]
     if len(set(noms)) < len(noms):
         raise erreurs.validation("Deux machines du lot portent le même nom.", {"machines": "Nom."})

@@ -74,10 +74,12 @@ def _image_et_gabarit() -> tuple[str, str]:
     img = next((i for i in imgs if "ubuntu-24" in i["nom"].lower()), None)
     if img is None and imgs:
         img = imgs[0]
-    gab = next((g for g in c.gabarits() if g.get("nom") == "small"), None)
-    if gab is None:
-        gabs = c.gabarits()
-        gab = gabs[0] if gabs else None
+    gabs = c.gabarits()
+    gab = next((g for g in gabs if g.get("nom") == "small"), None)
+    if gab is None and gabs:
+        # Nova ne trie pas ses gabarits : prendre le premier donnait parfois le plus gros.
+        assez = [g for g in gabs if g["ramGo"] >= 2] or gabs
+        gab = min(assez, key=lambda g: (g["ramGo"], g["vcpu"], g["diskGo"]))
     if not img or not gab:
         raise erreurs.amont_indisponible("openvpn", "image ou gabarit introuvable")
     return img["id"], gab["id"]

@@ -6748,6 +6748,7 @@ class GroupeSecurite(BaseModel):
     defaultPolicy: DefaultPolicy
     rules: list[RegleSecurite]
     attaches: int
+    machines: list[str] | None = None
 
 
 class GroupeSecuriteCreation(BaseModel):

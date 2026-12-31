@@ -15,6 +15,8 @@ from typing import Any
 from portail import PROXMOX, image, travail
 
 DEBUT = time.monotonic()
+_STOCKAGE = os.environ.get("PVE_STOCKAGE_SAUVEGARDE", "local")
+DEPOT = "/var/lib/vz/dump" if _STOCKAGE == "local" else f"/mnt/pve/{_STOCKAGE}/dump"
 
 
 def sh(*args: str, entree: str | None = None) -> str:
@@ -23,7 +25,7 @@ def sh(*args: str, entree: str | None = None) -> str:
     return r.stdout
 
 
-def _nova() -> Any:
+def _nova(acces: str = "OS_LABO") -> Any:
     import openstack
 
     e = os.environ
@@ -31,17 +33,17 @@ def _nova() -> Any:
         load_yaml_config=False,
         load_envvars=False,
         auth_type="v3applicationcredential",
-        auth_url=e["OS_LABO_URL"],
-        application_credential_id=e["OS_LABO_ID"],
-        application_credential_secret=e["OS_LABO_SECRET"],
+        auth_url=e[f"{acces}_URL"],
+        application_credential_id=e[f"{acces}_ID"],
+        application_credential_secret=e[f"{acces}_SECRET"],
     )
 
 
-def machines() -> dict[str, str]:
+def machines(acces: str = "OS_LABO") -> dict[str, str]:
     """Nom → identifiant sur le socle."""
     if PROXMOX:
         return {x[1]: x[0] for x in map(str.split, sh("qm", "list").splitlines()[1:])}
-    return {s.name: s.id for s in _nova().compute.servers(all_projects=True)}
+    return {s.name: s.id for s in _nova(acces).compute.servers(all_projects=True)}
 
 
 def dans(machine: str, commande: str) -> str:
@@ -73,7 +75,7 @@ def archives() -> list[str]:
     """Les copies de machines gardées par le socle."""
     if PROXMOX:
         suffixes = (".zst", ".vma", ".gz", ".lzo")
-        return [x for x in sh("ls", "/var/lib/vz/dump").split() if x.endswith(suffixes)]
+        return [x for x in sh("ls", DEPOT).split() if x.endswith(suffixes)]
     images = _nova().image.images()
     return [i.id for i in images if (i.properties or {}).get("image_type") == "snapshot"]
 
