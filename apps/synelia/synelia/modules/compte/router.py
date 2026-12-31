@@ -10,7 +10,7 @@ from synelia_contract import modeles as m
 from synelia_contract.rbac import permissions_effectives
 from synelia_db.modeles import Organisation, SessionAuth, Utilisateur
 from synelia_kernel import erreurs
-from synelia_kernel.chiffrement import chiffrer
+from synelia_kernel.chiffrement import chiffrer, dechiffrer
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
@@ -23,6 +23,7 @@ from synelia.securite import (
     nouveau_secret_totp,
     uri_totp,
     verifier_mot_de_passe,
+    verifier_totp,
 )
 
 router = APIRouter(prefix="/moi", tags=["Compte & organisation active"])
@@ -151,15 +152,52 @@ async def activer_mon_mfa(ctx: Ctx, corps: m.MoiMfaPostRequest) -> Any:
         raise erreurs.non_porte("Seule la méthode TOTP est disponible pour l'instant.")
     u = await _moi(ctx)
     secret = nouveau_secret_totp()
-    u.mfa_secret_chiffre = chiffrer(secret)
-    u.mfa_active = True
     codes = [jeton_opaque(6)[:10] for _ in range(8)]
-    u.preferences = {
-        **(u.preferences or {}),
-        "codes_secours_hash": [hacher_mot_de_passe(c) for c in codes],
-    }
+    hachages = [hacher_mot_de_passe(c) for c in codes]
+    rep = {"secret": secret, "urlOtpauth": uri_totp(secret, u.email), "codesSecours": codes}
+    if corps.avecConfirmation:
+        # En attente dans `preferences` : ni la connexion ni un second facteur déjà actif ne
+        # changent avant `/moi/mfa/confirmation`.
+        u.preferences = {
+            **(u.preferences or {}),
+            "mfa_en_attente": {
+                "secret_chiffre": chiffrer(secret),
+                "codes_secours_hash": hachages,
+            },
+        }
+        return {**rep, "aConfirmer": True}
+    # Client d'avant la confirmation : il annonce « activée » dès cette réponse.
+    await _activer_mfa(ctx, u, chiffrer(secret), hachages)
+    return rep
+
+
+async def _activer_mfa(ctx, u: Utilisateur, secret_chiffre: str, hachages: list[str]) -> None:
+    u.mfa_secret_chiffre = secret_chiffre
+    u.mfa_active = True
+    u.preferences = {**_sans_mfa(u), "codes_secours_hash": hachages}
     await journaliser(ctx, action="compte.mfa_activee", cible_type="utilisateur", cible_id=u.id)
-    return {"secret": secret, "urlOtpauth": uri_totp(secret, u.email), "codesSecours": codes}
+
+
+def _sans_mfa(u: Utilisateur) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in (u.preferences or {}).items()
+        if k not in ("mfa_en_attente", "codes_secours_hash")
+    }
+
+
+@router.post("/mfa/confirmation", status_code=status.HTTP_204_NO_CONTENT)
+async def confirmer_mon_mfa(ctx: Ctx, corps: m.MoiMfaConfirmationPostRequest) -> Response:
+    u = await _moi(ctx)
+    attente = (u.preferences or {}).get("mfa_en_attente")
+    if not attente:
+        raise erreurs.conflit("Aucun second facteur en attente.", code="mfa_sans_attente")
+    if not verifier_totp(dechiffrer(attente["secret_chiffre"]), corps.code):
+        raise erreurs.validation(
+            "Code invalide.", {"code": "Le code à six chiffres ne correspond pas."}
+        )
+    await _activer_mfa(ctx, u, attente["secret_chiffre"], attente["codes_secours_hash"])
+    return Response(status_code=204)
 
 
 @router.delete("/mfa", status_code=status.HTTP_204_NO_CONTENT)
@@ -169,6 +207,7 @@ async def desactiver_mon_mfa(ctx: Ctx) -> Response:
         raise erreurs.conflit("Le MFA n'est pas activé.", code="mfa_inactif")
     u.mfa_active = False
     u.mfa_secret_chiffre = None
+    u.preferences = _sans_mfa(u)
     await journaliser(ctx, action="compte.mfa_desactivee", cible_type="utilisateur", cible_id=u.id)
     return Response(status_code=204)
 
