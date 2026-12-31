@@ -87,6 +87,17 @@ class PauseHumaine(Exception):
         self.donnees = donnees or {}
 
 
+class EchecNonConsigne(Exception):
+    """Une étape a échoué et sa session de base avec elle : l'échec reste à écrire ailleurs.
+    Porte le `contexte` du travail en mémoire — les identifiants amont que l'annulation de la
+    transaction efface, et sans lesquels rien ne pourrait être défait."""
+
+    def __init__(self, message: str, contexte: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.message = message
+        self.contexte = contexte
+
+
 class Executeur:
     """Par défaut : simulation — chaque étape réussit après `simulation_duree_etape_ms`."""
 
@@ -274,7 +285,6 @@ async def executer_hors_requete(
     """Exécute un travail dans sa propre session (tâche de fond, worker Local, Temporal) depuis
     `point_de_reprise`, et rend son statut. Une erreur qui échappe au traitement des étapes
     (base injoignable, bug) est consignée sur le travail au lieu de le laisser `running`."""
-    connu: dict[str, Any] | None = None
     try:
         async with fabrique()() as session:
             travail = await session.get(Travail, travail_id)
@@ -284,27 +294,23 @@ async def executer_hors_requete(
             # l'organisation : il faut poser la RLS sur elle ET pour les suivantes (`rls.poser`).
             rls.org_id_transaction.set(travail.org_id or "")
             await rls.poser(session, travail.org_id)
-            try:
-                await _executer(contexte_de(session, travail), travail)
-                await session.commit()
-            except Exception:
-                connu = travail.__dict__.get("contexte")
-                raise
+            await _executer(contexte_de(session, travail), travail)
+            await session.commit()
             return travail.statut
     except Exception as exc:  # noqa: BLE001
         log.error("travail.erreur_inattendue", travail=travail_id, exc_info=True)
-        return await _consigner_erreur_inattendue(travail_id, contexte_de, connu, exc)
+        return await _consigner_erreur_inattendue(travail_id, contexte_de, exc)
 
 
 async def _executer_en_ligne(ctx: Contexte, travail: Travail) -> None:
+    travail_id = travail.id  # illisible une fois la session annulée
     try:
         await _executer(ctx, travail)
     except Exception as exc:  # noqa: BLE001
-        log.error("travail.erreur_inattendue", travail_type=type(exc).__name__, exc_info=True)
-        id_, connu = travail.__dict__["id"], travail.__dict__.get("contexte")
+        log.error("travail.erreur_inattendue", travail=travail_id, exc_info=True)
         await ctx.session.rollback()
         await _consigner_erreur_inattendue(
-            id_, lambda session, _t: _contexte_sur(ctx, session), connu, exc, insister=False
+            travail_id, lambda session, _t: _contexte_sur(ctx, session), exc, insister=False
         )
         await ctx.session.refresh(travail)
 
@@ -312,16 +318,19 @@ async def _executer_en_ligne(ctx: Contexte, travail: Travail) -> None:
 async def _consigner_erreur_inattendue(
     travail_id: str,
     contexte_de: Callable[[AsyncSession, Travail], Contexte],
-    connu: dict[str, Any] | None,
     exc: Exception,
     *,
     insister: bool = True,
 ) -> str:
     """Marque le travail `failed` puis défait ce qu'il a créé, dans une session neuve : celle de
-    l'exécution est inutilisable. `connu` est le `contexte` en mémoire au moment de l'erreur, qui
-    porte les identifiants amont que l'annulation de la transaction vient d'effacer. La cause
-    étant souvent la base elle-même, on insiste jusqu'à pouvoir écrire."""
-    message = f"Erreur inattendue : {exc.message if isinstance(exc, erreurs.AppError) else type(exc).__name__}"
+    l'exécution est inutilisable. La cause étant souvent la base elle-même, on insiste jusqu'à
+    pouvoir écrire."""
+    connu = exc.contexte if isinstance(exc, EchecNonConsigne) else {}
+    message = (
+        exc.message
+        if isinstance(exc, erreurs.AppError | EchecNonConsigne)
+        else f"Erreur inattendue ({type(exc).__name__})"
+    )
     delai = 1
     while True:
         try:
@@ -334,7 +343,7 @@ async def _consigner_erreur_inattendue(
                 jeton = rls.org_id_transaction.set(travail.org_id or "")
                 try:
                     await rls.poser(session, travail.org_id)
-                    travail.contexte = {**travail.contexte, **(connu or {})}
+                    travail.contexte = {**travail.contexte, **connu}
                     index = point_de_reprise(travail)
                     await _echouer(
                         contexte_de(session, travail), travail, index, message, travail.started_at
@@ -370,6 +379,16 @@ async def _echouer(
     ctx: Contexte, travail: Travail, index: int, message: str, debut: datetime
 ) -> None:
     """Échec de l'étape `index` (`len(taches)` : la finalisation), puis compensation."""
+    contexte = travail.contexte
+    try:
+        await _consigner_echec(ctx, travail, index, message, debut)
+    except Exception as exc:
+        raise EchecNonConsigne(message, contexte) from exc
+
+
+async def _consigner_echec(
+    ctx: Contexte, travail: Travail, index: int, message: str, debut: datetime
+) -> None:
     taches = [dict(t) for t in travail.taches]
     if index < len(taches):
         taches[index]["statut"] = "failed"
