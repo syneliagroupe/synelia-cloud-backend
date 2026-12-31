@@ -9,6 +9,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
+from synelia import cron
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
@@ -227,7 +228,8 @@ def _source(projet: m.Projet, from_: m.Source2 | None) -> m.Source1 | None:
 def _cron(from_: m.Cron1 | None) -> m.Cron | None:
     if from_ is None:
         return None
-    return m.Cron(expression=from_.expression, commande=from_.commande)
+    expression = cron.normaliser(from_.expression) if from_.expression else None
+    return m.Cron(expression=expression, commande=from_.commande or None)
 
 
 def _file(from_: m.File1 | None) -> m.File | None:
@@ -420,6 +422,10 @@ async def creer_service_projet(
 ) -> Any:  # noqa: N803
     projet = await _projet(ctx, projetId)
     _refuser_exposition(corps)
+    if corps.type == "cron" and not (corps.cron and corps.cron.expression):
+        raise erreurs.validation(
+            "Une tâche planifiée demande une expression cron.", champs={"cron.expression": "requis"}
+        )
     await s.depot_service.exiger_nom_libre(ctx, corps.nom, parent_id=projetId)
     espace = await Depot("espace", m.EspaceCloud).obtenir(ctx, projet.espaceId)
     site: Literal["ABJ", "GBM"] = "ABJ" if espace.site == "ABJ" else "GBM"
@@ -493,8 +499,14 @@ async def creer_service_projet(
 async def obtenir_service_projet(
     projetId: str, serviceId: str, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
-    await _projet(ctx, projetId)
-    return await s.depot_service.obtenir(ctx, serviceId)
+    projet = await _projet(ctx, projetId)
+    svc = await s.depot_service.obtenir(ctx, serviceId)
+    if svc.type != "cron":
+        return svc
+    try:
+        return svc.model_copy(update={"cron": await s.etat_cron(ctx, svc, projet)})
+    except erreurs.AppError:
+        return svc  # hôte injoignable : la fiche reste lisible, sans dernière exécution
 
 
 @router_projets.patch(
@@ -542,7 +554,10 @@ async def modifier_service_projet(
         if valeur is not None:
             changements[champ] = valeur
     if corps.cron is not None:
-        changements["cron"] = _cron(corps.cron)
+        nouveau = _cron(corps.cron)
+        if svc.cron and nouveau:  # un champ omis est gardé
+            nouveau = svc.cron.model_copy(update=nouveau.model_dump(exclude_none=True))
+        changements["cron"] = nouveau
     if corps.file is not None:
         changements["file"] = _file(corps.file)
     if corps.variables:
@@ -659,6 +674,10 @@ async def executer_service_projet(
             "L'exécution manuelle n'est possible que pour les services cron ou worker.",
             code="execution_non_supportee",
         )
+    if svc.type == "cron" and svc.statut != "running":
+        raise erreurs.conflit(
+            "Cette tâche n'est pas en service : démarrez-la d'abord.", code="service_arrete"
+        )
     await journaliser(
         ctx,
         action="service.execution",
@@ -668,7 +687,8 @@ async def executer_service_projet(
     )
     return await demarrer_travail(
         ctx,
-        "projet_service.create",
+        # Un worker tourne en continu : l'exécuter, c'est le relancer.
+        "projet_service.execution" if svc.type == "cron" else "projet_service.create",
         svc.nom,
         cible_type="projet_service",
         cible_id=serviceId,
@@ -892,7 +912,7 @@ async def creer_domaine_applicatif(
         verification=m.Verification(
             etat="attente", enregistrement=_enregistrement(hote, entree.adresse)
         ),
-        redirections=corps.redirections,
+        redirections=s.redirections(projet, hote, corps.redirections),
     )
     await s.depot_domaine.creer(ctx, domaine, parent_id=corps.serviceId)
     await s.depot_domaine.definir_statut(ctx, domaine.id, "en_verification")
@@ -944,7 +964,10 @@ async def modifier_domaine_applicatif(
                 etat="attente", enregistrement=_enregistrement(hote, entree.adresse)
             ).model_dump(mode="json"),
         }
-    for champ in ("chemin", "portConteneur", "https", "redirections"):
+    if corps.redirections is not None:
+        demandees = s.redirections(projet, changements.get("hote", d.hote), corps.redirections)
+        changements["redirections"] = [r.model_dump() for r in demandees or []]
+    for champ in ("chemin", "portConteneur", "https"):
         valeur = getattr(corps, champ, None)
         if valeur is not None:
             changements[champ] = valeur

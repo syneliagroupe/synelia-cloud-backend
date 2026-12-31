@@ -72,7 +72,8 @@ class SshReel(SshSimule):
         client = self._client(hote, cle_privee, utilisateur)
         try:
             dossier = chemin.rsplit("/", 1)[0]
-            client.exec_command(f"mkdir -p {dossier}")
+            # `exec_command` rend la main avant la fin : le fichier s'ouvrirait sans dossier.
+            client.exec_command(f"mkdir -p {dossier}")[1].channel.recv_exit_status()
             sftp = client.open_sftp()
             try:
                 with sftp.open(chemin, "w") as f:
