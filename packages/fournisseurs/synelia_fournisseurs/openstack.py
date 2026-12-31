@@ -86,6 +86,9 @@ class VmOpenStack:
     def supprimer(self, vm_id: str) -> None:
         self._nova.supprimer_serveur(vm_id)
 
+    def supprimer_marquees(self, marque: str) -> None:
+        self._nova.supprimer_marques(marque, (self._ident or {}).get("projet_id"))
+
     def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
         self._nova.redimensionner(vm_id, gabarit.id)
 

@@ -14,6 +14,7 @@ import ipaddress
 
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
+from synelia_kernel.marque import marque_courante, porte
 from synelia_openstack.compute import GABARITS, IMAGES
 
 from synelia_fournisseurs import vm as v
@@ -69,6 +70,7 @@ class VmSimulee:
             "statut": v.StatutVm.en_marche,
             "ip": ip,
             "gabarit": spec.gabarit,
+            "marque": marque_courante.get(),
         }
         return v.VmAmont(vm_id, v.StatutVm.en_marche, ip)
 
@@ -87,6 +89,10 @@ class VmSimulee:
     def supprimer(self, vm_id: str) -> None:
         self._vms.pop(vm_id, None)  # idempotent, comme Nova et Proxmox
         self._supprimees.add(vm_id)
+
+    def supprimer_marquees(self, marque: str) -> None:
+        for vm_id in [i for i, x in self._vms.items() if porte(x.get("marque"), marque)]:
+            self.supprimer(vm_id)
 
     def redimensionner(self, vm_id: str, gabarit: v.Gabarit) -> None:
         self._vm(vm_id)["gabarit"] = gabarit

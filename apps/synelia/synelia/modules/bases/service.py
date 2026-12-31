@@ -266,6 +266,7 @@ async def replica_serveur_ids(ctx: Contexte, base_id: str) -> list[str]:
 @executeur("base.create")
 class ExecuteurBaseCreate(Executeur):
     compensable = True
+    cree_serveurs = True
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 0:
@@ -308,6 +309,7 @@ class ExecuteurBaseReplica(Executeur):
     compteur incrémenté sans aucune ressource derrière."""
 
     compensable = True
+    cree_serveurs = True
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 0:
