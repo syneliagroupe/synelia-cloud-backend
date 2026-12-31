@@ -26,7 +26,8 @@ async def travail(c: Any, r: Any) -> dict:
     return corps
 
 
-async def essai(app: Any) -> None:
+async def ouvrir_espace(app: Any) -> tuple[Any, dict]:
+    """Client connecté et Espace sur ce Proxmox."""
     c = await client(app, "admin@synelia.cloud", "Synelia!2026")
     e = os.environ
     socle = await travail(
@@ -77,6 +78,15 @@ async def essai(app: Any) -> None:
     espaces = (await c.get("/espaces?parPage=200")).json()["donnees"]
     esp = next(x for x in espaces if x["code"] == "lab-pve")
     print("Espace :", esp["backendType"], esp["capacites"])
+    return c, esp
+
+
+async def fermer_espace(c: Any, esp: dict) -> None:
+    await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": "lab-pve"}))
+
+
+async def essai(app: Any) -> None:
+    c, esp = await ouvrir_espace(app)
     images = await c.get(f"/catalogue/images?espaceId={esp['id']}")
     print("Images :", images.status_code, images.text[:300])
     r = await c.post(
@@ -84,7 +94,7 @@ async def essai(app: Any) -> None:
         json={
             "espaceId": esp["id"],
             "nom": "web-01",
-            "imageId": e["PVE_MODELE_LINUX"],
+            "imageId": os.environ["PVE_MODELE_LINUX"],
             "vcpu": 1,
             "ramGo": 1,
             "diskGo": 10,
@@ -105,14 +115,15 @@ async def essai(app: Any) -> None:
     print("VM :", {k: x.get(k) for k in ("statut", "ips", "vcpu", "ramGo", "diskGo")})
     assert x["statut"] == "running" and x["ips"][0]["adresse"].startswith("10.79.0.")
     await travail(c, await c.delete(f"/vms/{x['id']}", params={"confirmation": "web-01"}))
-    await travail(c, await c.delete(f"/espaces/{esp['id']}", params={"confirmation": "lab-pve"}))
+    await fermer_espace(c, esp)
     print("OK : Espace et VM créés puis supprimés par le portail.")
 
 
-async def principal() -> None:
+async def principal(essai: Any) -> None:
     app = creer_app()
     async with app.router.lifespan_context(app):
         await essai(app)
 
 
-asyncio.run(principal())
+if __name__ == "__main__":
+    asyncio.run(principal(essai))
