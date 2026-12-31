@@ -213,3 +213,17 @@ async def test_nom_unique_sans_egard_a_la_casse(client_org, registrar):
     )
     assert r.status_code == 409, r.text
     assert len(registrar.commandes) == 1
+
+
+async def test_commande_avec_zone_dns(client_org, registrar):
+    registrar.suivi = Suivi("termine")
+    corps = {"nom": "avec-zone.com", "dureeAnnees": 1, "titulaire": TITULAIRE}
+    r = await client_org.post("/v1/web/domaines", json={**corps, "creerZoneDns": True})
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+    d = await _domaine(client_org, "avec-zone.com")
+    zone = await client_org.get(f"/v1/web/dns/{d['zoneId']}")
+    assert zone.status_code == 200 and zone.json()["domaine"] == "avec-zone.com", zone.text
+
+    r = await client_org.post("/v1/web/domaines", json={**corps, "nom": "sans-zone.com"})
+    assert r.status_code == 202, r.text
+    assert not (await _domaine(client_org, "sans-zone.com")).get("zoneId")
