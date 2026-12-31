@@ -12,6 +12,7 @@ from synelia_kernel.marque import marque_courante, marquer
 from synelia import cibles
 from synelia.modules.projets import hote_pve
 from synelia.modules.projets import service as s
+from synelia.modules.projets.installation import Recette
 
 
 class FauxHote:
@@ -65,6 +66,10 @@ def zone(monkeypatch):
     async def _sans_variables(ctx, service_id):
         return []
 
+    async def _sans_recette(ctx, service):
+        return Recette()
+
+    monkeypatch.setattr(s, "recette_service", _sans_recette)
     monkeypatch.setattr(s, "variables_service", _sans_variables)
     monkeypatch.setattr(hote_pve, "_zone", _zone)
     monkeypatch.setattr(hote_pve, "_ecrire_zone", _ecrire)
@@ -229,6 +234,10 @@ async def test_serveurs_d_un_essai_coupe_supprimes_avant_d_en_creer(monkeypatch)
     async def _adresse(_ctx, _espace_id):
         return "196.0.0.2/24@196.0.0.1"
 
+    async def _besoin(_ctx, _projet):
+        return 1, 2, 20
+
+    monkeypatch.setattr(s, "besoin_projet", _besoin)
     monkeypatch.setattr(hote_pve, "Depot", FauxDepot)
     monkeypatch.setattr(hote_pve, "_zone", _zone)
     monkeypatch.setattr(hote_pve, "_ecrire_zone", _ecrire)
