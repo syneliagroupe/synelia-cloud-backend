@@ -405,6 +405,10 @@ def recette_base(moteur: str, version: str, mot_de_passe: str) -> Recette:
     if moteur == "redis":  # l'image n'a pas de variable pour le mot de passe
         serveur = ("docker-entrypoint.sh", "redis-server", "--appendonly", "yes")
         lancement = (*serveur, "--requirepass", mot_de_passe)
+    if moteur == "mysql":
+        # Ses mesures internes prennent 200 Mo : dans une base de 512 Mo, le premier import un peu
+        # gros faisait tuer le serveur par le noyau.
+        lancement = ("docker-entrypoint.sh", "mysqld", "--performance-schema=OFF")
     return Recette((chemin,), lancement, 240)
 
 

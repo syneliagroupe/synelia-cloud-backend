@@ -53250,7 +53250,8 @@
                   "enum": [
                     "local",
                     "autre_site",
-                    "immuable"
+                    "immuable",
+                    "objet"
                   ]
                 },
                 "bucketId": {
@@ -53373,7 +53374,8 @@
                   "enum": [
                     "local",
                     "autre_site",
-                    "immuable"
+                    "immuable",
+                    "objet"
                   ]
                 },
                 "bucketId": {

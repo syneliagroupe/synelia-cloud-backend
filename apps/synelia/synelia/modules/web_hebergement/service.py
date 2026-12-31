@@ -969,12 +969,24 @@ async def publier_hote(ctx: Contexte, hebergement_id: str, hote: str) -> None:
     await asyncio.to_thread(entree_dev01.publier_site_web, hote, ip)
 
 
-async def attendre_reponse(ctx: Contexte, hebergement_id: str, hote: str) -> None:
+async def attendre_site(ctx: Contexte, site: m.SiteWeb) -> None:
+    """PrestaShop peut servir son accueil après une installation interrompue, sans compte
+    administrateur : son administration doit répondre aussi."""
+    chemins = [""]
+    if application_pour_site(site.type, site.hote) == "prestashop":
+        chemins.append(f"{dossier_admin_prestashop(site.id)}/")
+    await attendre_reponse(ctx, site.hebergementId, site.hote, *chemins)
+
+
+async def attendre_reponse(ctx: Contexte, hebergement_id: str, hote: str, *chemins: str) -> None:
     """Attend que l'application réponde vraiment sur son VPS, à travers sa route Traefik. Dix
     minutes : PrestaShop et Nextcloud s'installent au premier démarrage. Une page 4xx/5xx est
     un échec : `docker compose up` réussit aussi quand l'application, elle, ne marche pas."""
     vps = await acces_vps(ctx, hebergement_id)
-    commande = f"curl -fsS -o /dev/null -m 20 -H {shlex.quote(f'Host: {hote}')} http://127.0.0.1/"
+    commande = " && ".join(
+        f"curl -fsS -o /dev/null -m 20 -H {shlex.quote(f'Host: {hote}')} http://127.0.0.1/{chemin}"
+        for chemin in chemins or ("",)
+    )
     for _ in range(60):
         try:
             await vps.executer(commande)
@@ -2792,6 +2804,9 @@ class ExecuteurSiteInstaller(Executeur):
             await depot_sites.definir_secrets(ctx, site.id, {"lb_policy_id": policy_id})
             travail.contexte = {**travail.contexte, "lb_policy_id": policy_id}
             return f"Domaine {site.hote} routé sur le load balancer partagé"
+        if index == 3:
+            await attendre_site(ctx, site)
+            return f"{site.hote} répond"
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
