@@ -43,7 +43,9 @@ async def _relais(ctx: Contexte) -> m.RelaisSmtp:
 
 @router.get("", response_model=m.RelaisSmtp, response_model_exclude_none=True)
 async def obtenir_relais_smtp(ctx: Contexte = Depends(exige(None))) -> Any:
-    return await _relais(ctx)
+    relais = await _relais(ctx)
+    relais.authentification = await service.authentification(relais)
+    return relais
 
 
 @router.post(
@@ -59,6 +61,7 @@ async def activer_relais_smtp(
         raise erreurs.conflit(
             "Un relais SMTP est déjà actif pour cette organisation.", code="relais_deja_actif"
         )
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises) or []
     relais = m.RelaisSmtp(
         id=nouvel_id(),
         orgId=ctx.org_id,
@@ -102,6 +105,7 @@ async def modifier_relais_smtp(
     relais = await _relais(ctx)
     if relais.actif is False and corps.actif is not False:
         raise erreurs.introuvable("Relais SMTP", relais.id)
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises)
     modifs = {
         k: v for k, v in corps.model_dump(mode="json", exclude_unset=True).items() if v is not None
     }
@@ -118,6 +122,14 @@ async def modifier_relais_smtp(
             "parJour": quota_jour,
             "parHeure": max(100, quota_jour // 24),
         }
+    if "domainesAutorises" in modifs:
+        # L'état connu était celui des anciens domaines.
+        vide = m.Authentification1(spf="absent", dkim="absent", dmarc="")
+        suite = relais.model_copy(
+            update={"domainesAutorises": modifs["domainesAutorises"], "authentification": vide}
+        )
+        etat = await service.authentification(suite)
+        modifs["authentification"] = etat.model_dump(mode="json")
     await depot.modifier(ctx, relais.id, modifs)
     await journaliser(
         ctx,
@@ -126,7 +138,9 @@ async def modifier_relais_smtp(
         cible_id=relais.id,
         details=modifs,
     )
-    return await depot.obtenir(ctx, relais.id)
+    relais = await depot.obtenir(ctx, relais.id)
+    relais.authentification = await service.authentification(relais)
+    return relais
 
 
 # ── clés ────────────────────────────────────────────────────────────────
@@ -144,6 +158,7 @@ async def lister_cles_smtp(statut: str | None = None, ctx: Contexte = Depends(ex
 async def creer_cle_smtp(
     corps: m.CleSmtpCreation, ctx: Contexte = Depends(exige("secrets.update"))
 ) -> Any:
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises)
     cle = m.CleSmtp(
         id=nouvel_id(),
         nom=corps.nom,
@@ -170,6 +185,7 @@ async def modifier_cle_smtp(
     ctx: Contexte = Depends(exige("secrets.update")),
 ) -> Any:  # noqa: N803
     await depot_cle.obtenir(ctx, cleSmtpId)
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises)
     modifs = {
         k: v for k, v in corps.model_dump(mode="json", exclude_unset=True).items() if v is not None
     }
@@ -255,13 +271,14 @@ async def tester_relais_smtp(
     # `ExecuteurSmtpActivate` — mêmes identifiant/secret que ceux relus par le daemon.
     relais = await _relais(ctx)
     identifiant = mot_de_passe = None
+    de = corps.de or next((f"essai@{d}" for d in relais.domainesAutorises), "")
     if relais.actif and relais.identifiant:
         secrets = await depot.secrets(ctx, relais.id)
         identifiant = relais.identifiant
         mot_de_passe = secrets.get("mot_de_passe")
     resultat = await asyncio.to_thread(
         service.amont().envoyer_test,
-        corps.de or "",
+        de,
         corps.destinataire,
         identifiant=identifiant,
         mot_de_passe=mot_de_passe,

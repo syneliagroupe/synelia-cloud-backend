@@ -253,7 +253,7 @@ async def exporter_base_hebergement(
 
 @router.post(
     "/{serveurId}/rotation-mot-de-passe",
-    status_code=status.HTTP_200_OK,
+    response_model=m.WebBasesServeurIdRotationMotDePassePostResponse,
 )
 async def rotation_mot_de_passe_serveur(
     serveurId: str, ctx: Contexte = Depends(exige("service.admin"))

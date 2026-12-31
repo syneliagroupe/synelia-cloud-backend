@@ -15,6 +15,7 @@ from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.espaces import service
 from synelia.modules.espaces.service import depot
+from synelia.modules.facturation import avance
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/espaces", tags=["Espaces Cloud"])
@@ -54,12 +55,16 @@ async def creer_espace(
     await depot.exiger_nom_libre(ctx, corps.code)
     offres = Depot("offre", m.Offre, plateforme=True)
     offre = await offres.trouver(ctx, corps.offerId)
+    if offre is None or offre.categorie != "espace_cloud" or offre.statut != "publiee":
+        raise erreurs.validation(
+            "Offre d'Espace Cloud inconnue ou retirée de la vente.", {"offerId": "inconnue"}
+        )
     espace = m.EspaceCloud(
         id=nouvel_id(),
         orgId=ctx.org_id,
         code=corps.code,
         offerId=corps.offerId,
-        offreNom=offre.nom if offre else None,
+        offreNom=offre.nom,
         site=corps.site,
         cidr=corps.cidr,
         quota=corps.quota,
@@ -72,6 +77,7 @@ async def creer_espace(
     await depot.creer(ctx, espace)
     await cibles.placer_espace(ctx, espace.id, ctx.org_id, corps.backendId, corps.site)
     await service.exiger_adresse_passerelle(ctx, espace.id)
+    await avance.retenir(ctx, offre, espace.id)
     await journaliser(
         ctx, action="espace.creation", cible_type="espace", cible_id=espace.id, cible=espace.code
     )

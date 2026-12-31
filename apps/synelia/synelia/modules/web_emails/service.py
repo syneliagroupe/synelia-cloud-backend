@@ -7,6 +7,7 @@ from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
+from synelia_kernel import erreurs
 from synelia_openstack import zimbra
 
 from synelia.depot import Depot
@@ -67,12 +68,12 @@ class ExecuteurMessagerieActivate(Executeur):
         # même garde que `vms.service`, sans quoi un appel amont lent gèlerait la boucle asyncio
         # — donc l'API entière, tous tenants confondus.
         await asyncio.to_thread(amont().creer_domaine, mess.domaine)
-        # Ne jamais affirmer SPF/DKIM/DMARC « valide » en dur : `ZimbraReel` ne les
-        # configure pas automatiquement à la création du domaine (nécessite une
-        # publication DNS manuelle, cf. `verifier_authentification`), seul `ZimbraSimule`
-        # peut répondre « valide » sans rien avoir à faire. Interroger l'amont lui-même
-        # pour que la fiche stockée corresponde toujours à l'état réel, simulé ou non.
-        resultat = await asyncio.to_thread(amont().verifier_authentification, mess.domaine)
+        # Ce que le DNS publie déjà pour ce domaine. Une panne du DNS ne fait pas échouer
+        # l'activation : la vérification se relance depuis la fiche.
+        try:
+            resultat = await asyncio.to_thread(amont().verifier_authentification, mess.domaine)
+        except erreurs.AppError:
+            resultat = {}
         await depot.modifier(
             ctx,
             mess.id,

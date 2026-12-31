@@ -2637,6 +2637,52 @@
         }
       }
     },
+    "/admin/espaces": {
+      "get": {
+        "tags": [
+          "Super admin — infrastructure"
+        ],
+        "operationId": "listerEspacesPlateforme",
+        "summary": "Lister les Espaces de la plateforme elle-même",
+        "description": "Réseau et load balancer partagés, sans organisation : absents de `/espaces`.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EspaceCloud"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/admin/facturation/cycle": {
       "post": {
         "tags": [
@@ -3127,6 +3173,590 @@
           },
           "403": {
             "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/facturation/ventilation": {
+      "get": {
+        "tags": [
+          "Super admin — finance"
+        ],
+        "operationId": "obtenirVentilationRevenuPlateforme",
+        "summary": "Ventiler le revenu mensuel par famille",
+        "description": "Abonnements et consommation des organisations actives. Une famille sans revenu est omise.",
+        "x-rbac": "invoice.view",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "famille": {
+                        "type": "string"
+                      },
+                      "montant": {
+                        "type": "integer",
+                        "format": "int32",
+                        "description": "FCFA hors taxes."
+                      },
+                      "pct": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "famille",
+                      "montant",
+                      "pct"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/ia": {
+      "get": {
+        "tags": [
+          "Super admin — pilotage"
+        ],
+        "operationId": "obtenirSyntheseIaPlateforme",
+        "summary": "Obtenir l’usage de l’IA par organisation et par modèle",
+        "description": "Les jetons viennent des compteurs des clés IA : aucun détail par modèle n’est mesuré.",
+        "x-rbac": "capacity.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "jetons": {
+                      "type": "integer",
+                      "format": "int32"
+                    },
+                    "organisations": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "org": {
+                            "type": "string",
+                            "description": "Nom de l’organisation."
+                          },
+                          "agents": {
+                            "type": "integer",
+                            "format": "int32"
+                          },
+                          "publies": {
+                            "type": "integer",
+                            "format": "int32",
+                            "description": "Agents publiés."
+                          },
+                          "flux": {
+                            "type": "integer",
+                            "format": "int32"
+                          },
+                          "cles": {
+                            "type": "integer",
+                            "format": "int32"
+                          },
+                          "jetons": {
+                            "type": "integer",
+                            "format": "int32"
+                          }
+                        },
+                        "required": [
+                          "org",
+                          "agents",
+                          "publies",
+                          "flux",
+                          "cles",
+                          "jetons"
+                        ]
+                      }
+                    },
+                    "modeles": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "slug": {
+                            "type": "string"
+                          },
+                          "nom": {
+                            "type": "string"
+                          },
+                          "hebergement": {
+                            "type": "string"
+                          },
+                          "agents": {
+                            "type": "integer",
+                            "format": "int32"
+                          }
+                        },
+                        "required": [
+                          "slug",
+                          "nom",
+                          "hebergement",
+                          "agents"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "jetons",
+                    "organisations",
+                    "modeles"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/jetons": {
+      "get": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "listerJetonsAdmin",
+        "summary": "Lister les jetons d’API de la plateforme",
+        "x-rbac": "sso.configure",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "$ref": "#/components/parameters/Page"
+          },
+          {
+            "$ref": "#/components/parameters/ParPage"
+          },
+          {
+            "$ref": "#/components/parameters/Tri"
+          },
+          {
+            "$ref": "#/components/parameters/Ordre"
+          },
+          {
+            "$ref": "#/components/parameters/Recherche"
+          },
+          {
+            "name": "statut",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "revoquee",
+                "expiree"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "donnees": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CleApi"
+                      }
+                    },
+                    "pagination": {
+                      "$ref": "#/components/schemas/Pagination"
+                    }
+                  },
+                  "required": [
+                    "donnees",
+                    "pagination"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "creerJetonAdmin",
+        "summary": "Créer un jeton d’API de la plateforme",
+        "x-rbac": "sso.configure",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleApiCreation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleApiSecret"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/jetons/{jetonId}": {
+      "get": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "obtenirJetonAdmin",
+        "summary": "Obtenir un jeton d’API de la plateforme",
+        "x-rbac": "sso.configure",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "jetonId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du jeton.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleApi"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "modifierJetonAdmin",
+        "summary": "Modifier un jeton d’API de la plateforme",
+        "x-rbac": "sso.configure",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "jetonId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du jeton.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleApiCreation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleApi"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "revoquerJetonAdmin",
+        "summary": "Supprimer un jeton d’API de la plateforme",
+        "description": "Action destructive : le nom exact de la ressource est exigé en confirmation.",
+        "x-rbac": "sso.configure",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "$ref": "#/components/parameters/Confirmation"
+          },
+          {
+            "name": "jetonId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du jeton.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Supprimé. Aucun corps."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/jetons/{jetonId}/rotation": {
+      "post": {
+        "tags": [
+          "Super admin — exploitation"
+        ],
+        "operationId": "rotationnerJetonAdmin",
+        "summary": "Faire tourner le secret d’un jeton",
+        "description": "L’ancien secret cesse aussitôt de fonctionner : `delaiGraceHeures` est consigné dans l’audit, il ne prolonge rien.",
+        "x-rbac": "sso.configure",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "jetonId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du jeton.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "delaiGraceHeures": {
+                    "type": "integer",
+                    "format": "int32"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleApiSecret"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -4263,6 +4893,122 @@
         }
       }
     },
+    "/admin/organisations/{orgId}/espaces": {
+      "get": {
+        "tags": [
+          "Super admin — clients"
+        ],
+        "operationId": "listerEspacesOrganisation",
+        "summary": "Lister les Espaces d’une organisation",
+        "x-rbac": "org.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de l’organisation.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "org-dba"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EspaceCloud"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/organisations/{orgId}/membres": {
+      "get": {
+        "tags": [
+          "Super admin — clients"
+        ],
+        "operationId": "listerMembresOrganisation",
+        "summary": "Lister les membres d’une organisation",
+        "x-rbac": "org.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de l’organisation.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "org-dba"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Membre"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/admin/organisations/{orgId}/notification": {
       "post": {
         "tags": [
@@ -4361,6 +5107,65 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/admin/organisations/{orgId}/tickets": {
+      "get": {
+        "tags": [
+          "Super admin — clients"
+        ],
+        "operationId": "listerTicketsOrganisation",
+        "summary": "Lister les tickets d’une organisation",
+        "description": "Avec les notes internes, que le client ne voit jamais.",
+        "x-rbac": "org.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de l’organisation.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "org-dba"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Ticket"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -5794,6 +6599,64 @@
         }
       }
     },
+    "/attestations/{attestationId}/document": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "operationId": "telechargerAttestation",
+        "summary": "Télécharger une attestation générée",
+        "x-rbac": "compliance.export",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "attestationId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du modèle d’attestation.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/audit": {
       "get": {
         "tags": [
@@ -6033,6 +6896,74 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/audit/exports/{travailId}": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "operationId": "telechargerExportAudit",
+        "summary": "Télécharger un export du journal d’audit",
+        "description": "Le fichier préparé par `POST /audit/export`. `409` tant que le travail n’est pas terminé.",
+        "x-rbac": "compliance.export",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "travailId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du travail rendu par la demande d’export.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -9100,6 +10031,64 @@
         }
       }
     },
+    "/conformite/rapports/{rapportId}/document": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "operationId": "telechargerRapportConformite",
+        "summary": "Télécharger un rapport de conformité",
+        "x-rbac": "compliance.export",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "rapportId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du rapport.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/copilote": {
       "post": {
         "tags": [
@@ -10081,6 +11070,64 @@
           },
           "403": {
             "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/docs/certificats/{parcoursSlug}": {
+      "get": {
+        "tags": [
+          "Documentation & formation"
+        ],
+        "operationId": "telechargerCertificatFormation",
+        "summary": "Télécharger son attestation de suivi",
+        "description": "Constate un suivi déclaré, pas un examen. `404` tant que le parcours n’est pas terminé.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "parcoursSlug",
+            "in": "path",
+            "required": true,
+            "description": "Slug du parcours.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -12834,6 +13881,86 @@
           },
           "404": {
             "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/facturation/paystack/webhook": {
+      "post": {
+        "tags": [
+          "Facturation"
+        ],
+        "operationId": "recevoirWebhookPaystack",
+        "summary": "Recevoir un événement Paystack",
+        "description": "Appelé par Paystack, jamais par un client du portail. Répond toujours `200` : un événement dont la signature est absente ou fausse est ignoré, et la réponse le dit.",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "x-paystack-signature",
+            "in": "header",
+            "required": false,
+            "description": "HMAC SHA-512 du corps brut.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "event": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "object",
+                    "properties": {}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "statut": {
+                      "type": "string",
+                      "enum": [
+                        "recu",
+                        "signature_invalide"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "statut"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -22007,8 +23134,8 @@
         ],
         "operationId": "basculerPra",
         "summary": "Déclencher une bascule",
-        "description": "Une bascule de test s’exécute en isolation sur le site de repli ; une bascule réelle coupe le site source et exige la saisie du nom exact du plan.",
-        "x-rbac": "dr.failover.real",
+        "description": "Une bascule de test redémarre la dernière copie de chaque machine du plan dans une machine temporaire sans réseau, sur la plateforme d’origine, puis la supprime : la production n’est pas touchée. Elle ne demande que `dr.failover.test`. Une bascule réelle coupe le site source, exige la saisie du nom exact du plan et le droit `dr.failover.real`.",
+        "x-rbac": "dr.failover.test",
         "parameters": [
           {
             "$ref": "#/components/parameters/Organisation"
@@ -23720,6 +24847,53 @@
         }
       }
     },
+    "/projets/services": {
+      "get": {
+        "tags": [
+          "Projets applicatifs"
+        ],
+        "operationId": "listerServicesTousProjets",
+        "summary": "Lister les services de tous les projets de l’organisation",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServiceProjet"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/projets/synthese": {
       "get": {
         "tags": [
@@ -23754,6 +24928,85 @@
           },
           "403": {
             "$ref": "#/components/responses/Interdit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/public/capacite": {
+      "get": {
+        "tags": [
+          "Vitrine publique"
+        ],
+        "operationId": "listerCapaciteParSite",
+        "summary": "Lister la capacité installée par site",
+        "description": "Somme des socles du site. `chargePct` est la moyenne de leur charge vCPU.",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "site": {
+                        "type": "string"
+                      },
+                      "vcpu": {
+                        "type": "integer",
+                        "format": "int32"
+                      },
+                      "ramGo": {
+                        "type": "integer",
+                        "format": "int32"
+                      },
+                      "stockageTo": {
+                        "type": "number"
+                      },
+                      "chargePct": {
+                        "type": "integer",
+                        "format": "int32"
+                      },
+                      "hotes": {
+                        "type": "integer",
+                        "format": "int32"
+                      },
+                      "socles": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "site",
+                      "vcpu",
+                      "ramGo",
+                      "stockageTo",
+                      "chargePct",
+                      "hotes",
+                      "socles"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -26811,7 +28064,7 @@
         ],
         "operationId": "rotationnerCleApi",
         "summary": "Faire tourner le secret d’une clé",
-        "description": "L’ancien secret reste valable le temps du délai de grâce demandé.",
+        "description": "L’ancien secret cesse aussitôt de fonctionner : `delaiGraceHeures` est consigné dans l’audit, il ne prolonge rien.",
         "x-rbac": "sso.configure",
         "parameters": [
           {
@@ -29178,6 +30431,64 @@
         }
       }
     },
+    "/support/pieces/{pieceId}": {
+      "get": {
+        "tags": [
+          "Support"
+        ],
+        "operationId": "telechargerPieceJointe",
+        "summary": "Télécharger une pièce jointe",
+        "description": "Même authentification que le reste de l’API : ce n’est pas un lien public.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "pieceId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant cité par `pieces` dans un message.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/support/tickets": {
       "get": {
         "tags": [
@@ -29978,6 +31289,70 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/travaux/{travailId}/export": {
+      "get": {
+        "tags": [
+          "Travaux de provisioning"
+        ],
+        "operationId": "telechargerExportTravail",
+        "summary": "Télécharger le fichier produit par un travail",
+        "description": "`404` si le travail n’a pas (ou pas encore) produit de fichier.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "travailId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du travail.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le fichier, en pièce jointe.",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -32603,6 +33978,90 @@
       }
     },
     "/vpn/{tunnelId}/profils/{profilNom}": {
+      "get": {
+        "tags": [
+          "Réseau"
+        ],
+        "operationId": "telechargerProfilVpn",
+        "summary": "Obtenir de nouveau la configuration d’un profil VPN",
+        "description": "Réémet la configuration du profil. `409 profil_revoque` si le profil a été révoqué.",
+        "x-rbac": "network.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "tunnelId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du tunnel.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "profilNom",
+            "in": "path",
+            "required": true,
+            "description": "Nom du profil.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "nom": {
+                      "type": "string"
+                    },
+                    "configuration": {
+                      "type": "string"
+                    },
+                    "expire": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "nom",
+                    "configuration"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "Réseau"
@@ -33791,6 +35250,73 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/web/bases/{serveurId}/rotation-mot-de-passe": {
+      "post": {
+        "tags": [
+          "Web Cloud — bases"
+        ],
+        "operationId": "rotationnerMotDePasseServeurBases",
+        "summary": "Renouveler le mot de passe administrateur du moteur",
+        "description": "Le nouveau mot de passe n’est renvoyé qu’une fois ; l’ancien cesse aussitôt de fonctionner.",
+        "x-rbac": "service.admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "serveurId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du serveur de bases.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "db-dba-maria"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "motDePasse": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "motDePasse"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -35001,6 +36527,72 @@
       }
     },
     "/web/domaines/{domaineId}": {
+      "delete": {
+        "tags": [
+          "Web Cloud — domaines & DNS"
+        ],
+        "operationId": "resilierDomaine",
+        "summary": "Résilier un domaine",
+        "description": "`409` tant qu’un hébergement y est attaché ou que l’enregistrement est en cours.",
+        "x-rbac": "network.manage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "$ref": "#/components/parameters/Confirmation"
+          },
+          {
+            "name": "domaineId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant ou nom du domaine.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "dba.africa"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepté — travail de provisioning créé.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TravailProvisioning"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      },
       "get": {
         "tags": [
           "Web Cloud — domaines & DNS"
@@ -35395,6 +36987,61 @@
           },
           "424": {
             "$ref": "#/components/responses/Degrade"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/web/domaines/parametres-entree": {
+      "get": {
+        "tags": [
+          "Web Cloud — domaines & DNS"
+        ],
+        "operationId": "obtenirParametresEntreeWeb",
+        "summary": "Obtenir les cibles DNS de la plateforme",
+        "description": "Ce que doit viser un domaine géré ailleurs. Un champ absent n’est pas configuré sur la plateforme.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "dnsEntreeA": {
+                      "type": "string",
+                      "description": "Adresse IPv4 pour l’apex `@`."
+                    },
+                    "dnsEntreeWildcardCname": {
+                      "type": "string",
+                      "description": "Nom que vise l’enregistrement générique `*`."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"
@@ -41086,319 +42733,6 @@
           },
           "403": {
             "$ref": "#/components/responses/Interdit"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
-    },
-    "/attestations/{attestationId}/document": {
-      "get": {
-        "tags": [
-          "Audit"
-        ],
-        "operationId": "telechargerAttestation",
-        "summary": "Télécharger une attestation générée",
-        "x-rbac": "compliance.export",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "attestationId",
-            "in": "path",
-            "required": true,
-            "description": "Identifiant du modèle d’attestation.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Le fichier, en pièce jointe.",
-            "content": {
-              "application/pdf": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "404": {
-            "$ref": "#/components/responses/Introuvable"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
-    },
-    "/conformite/rapports/{rapportId}/document": {
-      "get": {
-        "tags": [
-          "Audit"
-        ],
-        "operationId": "telechargerRapportConformite",
-        "summary": "Télécharger un rapport de conformité",
-        "x-rbac": "compliance.export",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "rapportId",
-            "in": "path",
-            "required": true,
-            "description": "Identifiant du rapport.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Le fichier, en pièce jointe.",
-            "content": {
-              "application/pdf": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "404": {
-            "$ref": "#/components/responses/Introuvable"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
-    },
-    "/docs/certificats/{parcoursSlug}": {
-      "get": {
-        "tags": [
-          "Documentation & formation"
-        ],
-        "operationId": "telechargerCertificatFormation",
-        "summary": "Télécharger son attestation de suivi",
-        "description": "Constate un suivi déclaré, pas un examen. `404` tant que le parcours n’est pas terminé.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "parcoursSlug",
-            "in": "path",
-            "required": true,
-            "description": "Slug du parcours.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Le fichier, en pièce jointe.",
-            "content": {
-              "application/pdf": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "404": {
-            "$ref": "#/components/responses/Introuvable"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
-    },
-    "/services/{serviceManageId}/identifiants-admin": {
-      "get": {
-        "tags": [
-          "Services managés"
-        ],
-        "operationId": "obtenirIdentifiantsAdminService",
-        "summary": "Identifiants administrateur de l’application installée",
-        "description": "Compte créé à l’installation (PrestaShop, Drive). `404` quand l’application demande de créer ce compte à la première visite (WordPress, analyse web) ; `409` tant que rien n’est installé.",
-        "x-rbac": "service.admin",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "serviceManageId",
-            "in": "path",
-            "required": true,
-            "description": "Identifiant du service managé.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Succès.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "utilisateur": {
-                      "type": "string",
-                      "example": "admin"
-                    },
-                    "motDePasse": {
-                      "type": "string",
-                      "description": "Mot de passe initial généré à l’installation."
-                    },
-                    "url": {
-                      "type": "string",
-                      "description": "Page de connexion de l’application.",
-                      "format": "uri"
-                    }
-                  },
-                  "required": [
-                    "utilisateur",
-                    "motDePasse",
-                    "url"
-                  ]
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "404": {
-            "$ref": "#/components/responses/Introuvable"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflit"
-          },
-          "429": {
-            "$ref": "#/components/responses/TropDeRequetes"
-          },
-          "500": {
-            "$ref": "#/components/responses/Serveur"
-          }
-        }
-      }
-    },
-    "/support/pieces/{pieceId}": {
-      "get": {
-        "tags": [
-          "Support"
-        ],
-        "operationId": "telechargerPieceJointe",
-        "summary": "Télécharger une pièce jointe",
-        "description": "Même authentification que le reste de l’API : ce n’est pas un lien public.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Organisation"
-          },
-          {
-            "$ref": "#/components/parameters/Langue"
-          },
-          {
-            "name": "pieceId",
-            "in": "path",
-            "required": true,
-            "description": "Identifiant cité par `pieces` dans un message.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Le fichier, en pièce jointe.",
-            "content": {
-              "application/octet-stream": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Invalide"
-          },
-          "401": {
-            "$ref": "#/components/responses/NonAuthentifie"
-          },
-          "403": {
-            "$ref": "#/components/responses/Interdit"
-          },
-          "404": {
-            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"

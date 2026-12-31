@@ -4,6 +4,8 @@ Un domaine n'a qu'un seul serveur (VPS) : Drive s'installe sur l'hébergement d�
 service pour ce domaine, il n'obtient plus sa propre VM — l'activer sans hébergement
 préalable est désormais un vrai refus (409), pas une simulation muette."""
 
+import sys
+
 
 async def _creer_hebergement(client_org, nom: str) -> None:
     import pytest
@@ -78,13 +80,17 @@ async def test_cycle_drive(client_org):
     ouv = r.json()
     assert ouv["url"].startswith("https://") and ouv["methode"] == "redirection"
 
+    r = await client_org.post(f"/v1/web/drive/{did}/sieges", json={"userId": "u-1"})
+    assert r.status_code == 422, r.text  # pas membre de l'organisation
+    r = await client_org.get("/v1/membres")
+    membre = r.json()["donnees"][0]["userId"]
     r = await client_org.post(
-        f"/v1/web/drive/{did}/sieges", json={"userId": "u-1", "quotaTotal": 20}
+        f"/v1/web/drive/{did}/sieges", json={"userId": membre, "quotaTotal": 20}
     )
     assert r.status_code == 201, r.text
     assert r.json()["statut"] == "actif"
 
-    r = await client_org.post(f"/v1/web/drive/{did}/sieges", json={"userId": "u-1"})
+    r = await client_org.post(f"/v1/web/drive/{did}/sieges", json={"userId": membre})
     assert r.status_code == 409 and r.json()["erreur"]["code"] == "siege_deja_attribue"
 
     r = await client_org.get(f"/v1/web/drive/{did}/sieges")
@@ -101,7 +107,13 @@ async def test_cycle_drive(client_org):
     assert admin["url"].startswith("https://drive.")
 
 
-async def test_quota_drive(client_org):
+async def test_quota_drive(client_org, monkeypatch):
+    async def membre(_ctx, _id):
+        """Le quota se compte ici sur des personnes fictives."""
+
+    # Le paquet réexporte `router` : le module se prend dans `sys.modules`.
+    module = sys.modules["synelia.modules.web_drive.router"]
+    monkeypatch.setattr(module, "exiger_membre", membre)
     await _creer_hebergement(client_org, "quota.ci")
     r = await client_org.post(
         "/v1/web/drive", json={"domaine": "quota.ci", "palier": "starter", "sieges": 2}

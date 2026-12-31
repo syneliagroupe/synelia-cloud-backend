@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -94,8 +95,16 @@ def _attendre_disparition(lire: Callable[[], Any], *, attente_s: float = 60.0) -
     )
 
 
+# Étiquettes des pods d'où le collecteur de journaux tire les champs `org` et `ressource` que lit
+# `victoria.extrait_logs` (docs/runbooks/journaux.md).
+ETIQUETTE_ORG = "synelia.cloud/org"
+ETIQUETTE_RESSOURCE = "synelia.cloud/ressource"
+
+
 class K8sWorkloadSimule:
     """Aucun cluster réel : simule namespaces et déploiements, instantanément."""
+
+    est_reel = False
 
     def creer_namespace(self, nom: str) -> None:
         return None
@@ -121,6 +130,7 @@ class K8sWorkloadSimule:
         lancement: list[str] | None = None,
         gid: int | None = None,
         planification: str | None = None,
+        etiquettes: dict[str, str] | None = None,
     ) -> None:
         return None
 
@@ -136,6 +146,20 @@ class K8sWorkloadSimule:
     def executer_cron(self, namespace: str, nom: str, attente_s: float) -> None:
         return None
 
+    def executer_tache(
+        self,
+        namespace: str,
+        nom: str,
+        image: str,
+        commande: list[str],
+        env: dict[str, str],
+        *,
+        montage: str,
+        disque_go: int,
+        attente_s: float,
+    ) -> str:
+        return ""
+
     def supprimer_deployment(self, namespace: str, nom: str) -> None:
         return None
 
@@ -148,6 +172,8 @@ class K8sWorkloadSimule:
 
 class K8sWorkloadReel(K8sWorkloadSimule):
     """`kubernetes-client` vers le cluster Magnum désigné par `SYNELIA_PAAS_CLUSTER_ID`."""
+
+    est_reel = True
 
     def _cluster_id(self) -> str:
         cluster_id = os.environ.get(ENV_CLUSTER_ID)
@@ -348,6 +374,7 @@ class K8sWorkloadReel(K8sWorkloadSimule):
         lancement: list[str] | None = None,
         gid: int | None = None,
         planification: str | None = None,
+        etiquettes: dict[str, str] | None = None,
     ) -> None:
         from kubernetes import client as k8s_client
 
@@ -393,7 +420,7 @@ class K8sWorkloadReel(K8sWorkloadSimule):
             else None,
         )
         gabarit = k8s_client.V1PodTemplateSpec(
-            metadata=k8s_client.V1ObjectMeta(labels={"app": nom}),
+            metadata=k8s_client.V1ObjectMeta(labels={**(etiquettes or {}), "app": nom}),
             spec=k8s_client.V1PodSpec(
                 containers=[conteneur],
                 restart_policy="Never" if planification else None,
@@ -560,6 +587,79 @@ class K8sWorkloadReel(K8sWorkloadSimule):
             raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
         lignes = self.journaux(namespace, nom, 5)
         raise erreurs.amont_indisponible("kubernetes", f"La commande a échoué : {lignes[-300:]}")
+
+    def executer_tache(
+        self,
+        namespace: str,
+        nom: str,
+        image: str,
+        commande: list[str],
+        env: dict[str, str],
+        *,
+        montage: str,
+        disque_go: int,
+        attente_s: float,
+    ) -> str:
+        """Un Job d'une seule passe, avec le volume `nom` (créé au besoin, jamais supprimé ici)
+        monté sur `montage`. Rend les dernières lignes du pod ; échec ou délai dépassé : `424`."""
+        from kubernetes import client as k8s_client
+
+        self._assurer_volumes(namespace, nom, [nom], disque_go)
+        lots = k8s_client.BatchV1Api(self._api_client())
+        job = f"{nom}-{uuid.uuid4().hex[:8]}"
+        etiquettes = {"app": job}
+        gabarit = k8s_client.V1PodTemplateSpec(
+            metadata=k8s_client.V1ObjectMeta(labels=etiquettes),
+            spec=k8s_client.V1PodSpec(
+                restart_policy="Never",
+                containers=[
+                    k8s_client.V1Container(
+                        name="tache",
+                        image=image,
+                        command=commande,
+                        env=[k8s_client.V1EnvVar(name=k, value=v) for k, v in env.items()],
+                        volume_mounts=[k8s_client.V1VolumeMount(name="v", mount_path=montage)],
+                    )
+                ],
+                volumes=[
+                    k8s_client.V1Volume(
+                        name="v",
+                        persistent_volume_claim=k8s_client.V1PersistentVolumeClaimVolumeSource(
+                            claim_name=nom
+                        ),
+                    )
+                ],
+            ),
+        )
+        try:
+            lots.create_namespaced_job(
+                namespace,
+                k8s_client.V1Job(
+                    metadata=k8s_client.V1ObjectMeta(name=job, labels=etiquettes),
+                    spec=k8s_client.V1JobSpec(
+                        backoff_limit=0,
+                        active_deadline_seconds=int(attente_s),
+                        ttl_seconds_after_finished=86400,
+                        template=gabarit,
+                    ),
+                ),
+            )
+            fin = time.monotonic() + attente_s + 30  # le cluster arrête le Job avant nous
+            while time.monotonic() < fin:
+                st = lots.read_namespaced_job(job, namespace).status
+                if st.succeeded:
+                    return self.journaux(namespace, job, 20)
+                if st.failed or any(
+                    c.type == "Failed" and c.status == "True" for c in st.conditions or []
+                ):
+                    break
+                time.sleep(3)
+        except k8s_client.exceptions.ApiException as exc:
+            raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
+        lignes = self.journaux(namespace, job, 5)[-300:]
+        raise erreurs.amont_indisponible(
+            "kubernetes", f"La tâche a échoué : {lignes or 'délai dépassé, aucun journal.'}"
+        )
 
     def _assurer_volumes(self, namespace: str, nom: str, pvcs: list[str], taille_go: int) -> None:
         """Dans la classe de stockage par défaut du cluster. Déjà là, un volume est gardé."""

@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from synelia_kernel import erreurs
 
-from synelia_fournisseurs.proxmox import _Pve
+from synelia_fournisseurs.proxmox import POINT_MESURES, _Pve
 
 Genre = Literal["vm", "lb", "service"]
 Points = list[tuple[float, float]]  # (instant Unix, valeur)
@@ -123,12 +124,88 @@ class MetriquesOpenStack:
         return int(sum(envoyes)) if envoyes else None
 
 
+# Deux relevés des compteurs de Traefik, séparés par `---`. Le premier est celui qu'a laissé la
+# lecture précédente s'il a entre 5 s et 10 min ; sinon on en prend deux à 2 s d'écart.
+_LIRE_TRAEFIK = f"""set -eu
+a=$(sed -n 's/.*"{POINT_MESURES}": {{"address": "\\([0-9.:]*\\)".*/\\1/p' /etc/traefik/traefik.yml)
+[ -n "$a" ] || exit 0
+d=/run/synelia-mesures; mkdir -p $d
+lire() {{ date +'instant %s.%N'; curl -fsS -m 5 "http://$a/metrics" | \
+  grep -E '^traefik_(entrypoint_request(s_total|_duration_seconds_bucket)|open_connections)' || :; }}
+age=9999; [ -s $d/avant ] && age=$(( $(date +%s) - $(stat -c %Y $d/avant) ))
+garder=1
+if [ $age -lt 5 ] || [ $age -gt 600 ]; then lire >$d/avant; sleep 2
+elif [ $age -lt 60 ]; then garder=0; fi
+cat $d/avant; echo ---; lire >$d/apres; cat $d/apres
+[ $garder = 0 ] || mv $d/apres $d/avant
+"""
+_LIGNE = re.compile(r"^(\w+)(?:\{(.*)\})? (\S+)")
+
+
+def _compteurs(texte: str) -> dict[tuple[str, str], float]:
+    """(série, code ou seau) -> cumul, tous points d'entrée du client confondus."""
+    res: dict[tuple[str, str], float] = {}
+    for ligne in texte.splitlines():
+        if ligne.startswith("instant "):
+            res["instant", ""] = float(ligne.split()[1])
+        elif trouve := _LIGNE.match(ligne):
+            nom, etiquettes, valeur = trouve.groups()
+            e = dict(re.findall(r'(\w+)="([^"]*)"', etiquettes or ""))
+            if e.get("entrypoint") != POINT_MESURES:
+                cle = (nom.removeprefix("traefik_"), e.get("le") or e.get("code") or "")
+                res[cle] = res.get(cle, 0) + float(valeur)
+    return res
+
+
+def traefik_vers_valeurs(sortie: str) -> dict[str, float]:
+    """Débits entre deux relevés. Sans requête sur la période, pas de latence à afficher."""
+    avant, _, apres = (_compteurs(p) for p in sortie.partition("---"))
+    delta_s = apres.get(("instant", ""), 0) - avant.get(("instant", ""), 0)
+    if delta_s <= 0:
+        return {}
+    # Traefik redémarré entre les deux : ses compteurs repartent de zéro.
+    delta = {k: max(0.0, v - avant.get(k, 0)) for k, v in apres.items()}
+    codes = {code: v for (nom, code), v in delta.items() if nom == "entrypoint_requests_total"}
+    total = sum(codes.values())
+    par_classe = {c: sum(v for code, v in codes.items() if code[:1] == c) for c in "45"}
+    res = {
+        "rps": total / delta_s,
+        "erreurs_5xx": par_classe["5"] / delta_s * 60,
+        "connexions": sum(v for (nom, _), v in apres.items() if nom == "open_connections"),
+    }
+    if not total:
+        return res
+    res |= {f"taux_{c}xx": v / total * 100 for c, v in par_classe.items()}
+    seaux = sorted(
+        (float(le), v)
+        for (nom, le), v in delta.items()
+        if nom == "entrypoint_request_duration_seconds_bucket"
+    )
+    for q in (50, 95, 99):
+        if (s := _quantile(seaux, q / 100)) is not None:
+            res[f"latence_p{q}"] = s * 1000
+    return res
+
+
+def _quantile(seaux: list[tuple[float, float]], q: float) -> float | None:
+    """Interpolation linéaire dans le seau, comme `histogram_quantile` ; plafonnée au dernier
+    seau borné."""
+    if not seaux or not seaux[-1][1]:
+        return None
+    rang, bas, cumul = q * seaux[-1][1], 0.0, 0.0
+    for haut, n in seaux:
+        if n >= rang and n > cumul:
+            return bas if math.isinf(haut) else bas + (haut - bas) * (rang - cumul) / (n - cumul)
+        bas, cumul = haut, n
+    return bas
+
+
 class MetriquesProxmox(_Pve):
     capacites: frozenset[str] = frozenset()
-    # Un répartiteur est une VM Traefik : on mesure son trafic, pas encore ses requêtes.
+    # Un répartiteur est une VM Traefik : son trafic vient de Proxmox, ses requêtes de Traefik.
     portees = {
         "vm": frozenset({"cpu", "ram", "disque", "reseau_entrant"}),
-        "lb": frozenset({"reseau_entrant"}),
+        "lb": frozenset({"rps", "latence_p95", "erreurs_5xx", "connexions", "reseau_entrant"}),
     }
 
     def releve(self, spec: SpecMesure) -> dict[str, float]:
@@ -139,6 +216,11 @@ class MetriquesProxmox(_Pve):
         res = {k: p[-1][1] for k, p in points.items() if p}
         if spec.genre == "vm" and (d := self._disque(spec.id)) is not None:
             res["disque"] = d
+        if spec.genre == "lb":
+            try:
+                res |= traefik_vers_valeurs(self.executer(spec.id, _LIRE_TRAEFIK, 10))
+            except erreurs.AppError:  # agent muet : il reste le trafic
+                pass
         return res
 
     def historique(self, spec: SpecMesure, fenetre: str) -> dict[str, Points]:
@@ -170,7 +252,9 @@ class MetriquesProxmox(_Pve):
             if exc.statut == 404:
                 return {}
             raise
-        res: dict[str, Points] = {k: [] for k in self.portees[spec.genre] - {"disque"}}
+        res: dict[str, Points] = {
+            k: [] for k in self.portees[spec.genre] & {"cpu", "ram", "reseau_entrant"}
+        }
         for x in sorted(lignes, key=lambda x: x["time"]):
             valeurs = {
                 "cpu": x["cpu"] * 100 if x.get("cpu") is not None else None,
@@ -220,13 +304,17 @@ class MetriquesSimulees:
         "disque": (25, 40),
         "reseau_entrant": (0.4, 12),
         "rps": (20, 380),
+        "latence_p50": (8, 20),
         "latence_p95": (40, 160),
+        "latence_p99": (210, 240),
+        "taux_4xx": (0.2, 2),
+        "taux_5xx": (0, 0.4),
         "erreurs_5xx": (0, 6),
         "connexions": (4, 60),
     }
     portees = {
         "vm": frozenset({"cpu", "ram", "disque", "reseau_entrant", "connexions"}),
-        "lb": frozenset({"rps", "latence_p95", "erreurs_5xx", "connexions", "reseau_entrant"}),
+        "lb": frozenset(_BORNES) - {"cpu", "ram", "disque"},
         "service": frozenset({"cpu", "ram", "reseau_entrant"}),
     }
 

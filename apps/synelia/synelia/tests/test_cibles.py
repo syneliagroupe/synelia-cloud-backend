@@ -118,7 +118,7 @@ async def test_socle_declare_affecte_et_plages(client_org):
         qui="org",
         json={
             "code": "sans-plage",
-            "offerId": "x",
+            "offerId": "offre-espace-pro",
             "site": "ABJ",
             "cidr": "10.41.0.0/24",
             "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},
@@ -147,7 +147,7 @@ async def test_socle_declare_affecte_et_plages(client_org):
             qui="org",
             json={
                 "code": "mauvais-site",
-                "offerId": "x",
+                "offerId": "offre-espace-pro",
                 "site": "GBM",
                 "cidr": "10.41.0.0/24",
                 "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},
@@ -164,7 +164,7 @@ async def test_socle_declare_affecte_et_plages(client_org):
         qui="org",
         json={
             "code": "sur-pve",
-            "offerId": "x",
+            "offerId": "offre-espace-pro",
             "site": "ABJ",
             "cidr": "10.40.0.0/24",
             "quota": {"vcpu": 4, "ramGo": 8, "stockageTo": 1},

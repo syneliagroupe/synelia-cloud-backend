@@ -13,16 +13,19 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
+from synelia.cibles import exiger_espace
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import depot as depot_espaces
 from synelia.modules.espaces.service import exiger_site
-from synelia.modules.observabilite.mesures import series_ressource
-from synelia.modules.reseau import service, traefik
+from synelia.modules.observabilite.mesures import releve_ressource, series_ressource
+from synelia.modules.reseau import service, traefik, tunnels
 from synelia.modules.reseau.service import (
     ajouter_regle_amont,
+    appliquer_lb,
     associer_ip_amont,
     attacher_groupe_amont,
+    composer_pool,
     configuration_traefik,
     creer_groupe_amont,
     creer_reseau_amont,
@@ -41,13 +44,11 @@ from synelia.modules.reseau.service import (
     reconcilier_lb,
     reconcilier_reseau,
     resoudre_cible_attachement_ip,
-    sante_defaut,
     spec_traefik,
     supprimer_groupe_amont,
     supprimer_lb_amont,
     supprimer_regle_amont,
     supprimer_reseau_amont,
-    synchroniser_pool_amont,
 )
 from synelia.travaux import demarrer_travail
 
@@ -112,6 +113,7 @@ async def creer_reseau(
 ) -> Any:
     await depot_reseau.exiger_nom_libre(ctx, corps.nom)
     _valider_cidr(corps.cidr)
+    await exiger_espace(ctx, corps.espaceId)
     secrets_amont = await creer_reseau_amont(ctx, corps.espaceId, corps.nom, corps.cidr)
     reseau = m.Reseau(
         id=nouvel_id(),
@@ -338,6 +340,7 @@ async def creer_groupe_securite(
     corps: m.GroupeSecuriteCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
     await depot_groupe.exiger_nom_libre(ctx, corps.nom)
+    await exiger_espace(ctx, corps.espaceId)
     pp = corps.defaultPolicy
     politique = (
         m.DefaultPolicy(ingress=pp.ingress or "deny", egress=pp.egress or "deny")
@@ -582,6 +585,29 @@ async def _exiger_socle_lb(ctx: Contexte, corps: m.LoadBalancerCreation, exposur
     return p
 
 
+def _ecouteurs(layer: str, demandes: list[m.Listener1] | None) -> list[m.Listener]:
+    permis = ("tcp", "udp") if layer == "l4" else ("http", "https")
+    ecouteurs = [
+        m.Listener(
+            protocole=(ln.protocole or permis[0]).lower(),
+            port=ln.port or (443 if (ln.protocole or "").lower() == "https" else 80),
+            certId=ln.certId,
+            tlsMin=ln.tlsMin,
+        )
+        for ln in demandes or [m.Listener1()]
+    ]
+    champs: dict[str, str] = {}
+    if any(ln.protocole not in permis for ln in ecouteurs):
+        champs["listeners"] = f"Couche {layer[1]} : {' ou '.join(permis).upper()}."
+    elif any(not 1 <= ln.port <= 65535 for ln in ecouteurs):
+        champs["listeners"] = "Port entre 1 et 65535."
+    elif len({ln.port for ln in ecouteurs}) < len(ecouteurs):
+        champs["listeners"] = "Un port ne sert qu'à un écouteur."
+    if champs:
+        raise erreurs.validation("Écouteurs invalides.", champs)
+    return ecouteurs
+
+
 @router_lb.post(
     "",
     response_model=m.TravailProvisioning,
@@ -591,6 +617,7 @@ async def _exiger_socle_lb(ctx: Contexte, corps: m.LoadBalancerCreation, exposur
 async def creer_load_balancer(
     corps: m.LoadBalancerCreation, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:
+    await exiger_espace(ctx, corps.espaceId)
     await _exiger_socle_lb(ctx, corps, corps.exposure)
     await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
@@ -603,17 +630,9 @@ async def creer_load_balancer(
         vip="",
         algo=corps.algo or "round_robin",
         sticky=corps.sticky,
-        listeners=[
-            m.Listener(
-                protocole=ln.protocole or "tcp",
-                port=ln.port or 80,
-                certId=ln.certId,
-                tlsMin=ln.tlsMin,
-            )
-            for ln in corps.listeners or []
-        ],
+        listeners=_ecouteurs(corps.layer, corps.listeners),
         pool=[],
-        healthCheck=sante_defaut(),
+        healthCheck=service.sante(corps.healthCheck, corps.layer),
         waf=None,
         rateLimit=None,
         metriques=metriques_vides(),
@@ -637,7 +656,18 @@ async def creer_load_balancer(
 async def obtenir_load_balancer(
     lbId: str, ctx: Contexte = Depends(exige(_rbac_lecture, lecture=True))
 ) -> Any:  # noqa: N803
-    return await reconcilier_lb(ctx, await depot_lb.obtenir(ctx, lbId))
+    lb = await reconcilier_lb(ctx, await depot_lb.obtenir(ctx, lbId))
+    r = await releve_ressource(ctx, lbId)
+    lb.metriques = m.Metriques(
+        rps=round(r.get("rps", 0), 2),
+        p50=round(r.get("latence_p50", 0), 1),
+        p95=round(r.get("latence_p95", 0), 1),
+        p99=round(r.get("latence_p99", 0), 1),
+        taux4xx=round(r.get("taux_4xx", 0), 2),
+        taux5xx=round(r.get("taux_5xx", 0), 2),
+        connexions=int(r.get("connexions", 0)),
+    )
+    return lb
 
 
 @router_lb.patch("/{lbId}", response_model=m.LoadBalancer, response_model_exclude_none=True)
@@ -651,26 +681,37 @@ async def modifier_load_balancer(
     if corps.nom != lb.nom:
         await depot_lb.exiger_nom_libre(ctx, corps.nom)
     _exiger_amont_lb(corps)
-    changement = corps.model_dump(mode="json", exclude_none=True)
-    if "cibles" in changement:
-        changement.pop("cibles")
-    if "listeners" in changement:
-        changement["listeners"] = [
-            m.Listener(
-                protocole=ln.protocole or "tcp",
-                port=ln.port or 80,
-                certId=ln.certId,
-                tlsMin=ln.tlsMin,
-            ).model_dump()
-            for ln in corps.listeners or []
-        ]
-    await depot_lb.modifier(ctx, lbId, changement)
-    if p_traefik and "listeners" in changement:
+    if (corps.espaceId, corps.layer, corps.exposure) != (lb.espaceId, lb.layer, lb.exposure):
+        raise erreurs.non_porte(
+            "Un load balancer ne change ni d'Espace, ni de couche, ni d'exposition : recréez-le."
+        )
+    maj: dict[str, Any] = {
+        "nom": corps.nom,
+        "algo": corps.algo or lb.algo,
+        # Le corps absent garde la valeur ; envoyé à `null`, il retire l'affinité.
+        "sticky": corps.sticky if "sticky" in corps.model_fields_set else lb.sticky,
+    }
+    if corps.listeners:
+        maj["listeners"] = _ecouteurs(lb.layer, corps.listeners)
+    if corps.healthCheck:
+        ancien = lb.healthCheck.model_dump(exclude_none=True)
+        demande = m.HealthCheck1.model_validate(
+            {**ancien, **corps.healthCheck.model_dump(exclude_none=True)}
+        )
+        maj["healthCheck"] = service.sante(demande, lb.layer)
+    if corps.cibles is not None:
+        maj["pool"] = await composer_pool(
+            ctx, [m.Cible2(targetId=c.targetId, poids=c.poids) for c in corps.cibles]
+        )
+    voulu = lb.model_copy(update=maj)
+    await _exiger_regles(ctx, voulu)
+    if p_traefik and voulu.listeners != lb.listeners:
         # Les points d'entrée sont statiques chez Traefik : réécrits, puis redémarrage.
         secrets_lb = await depot_lb.secrets(ctx, lbId)
         if secrets_lb.get("lb_vm_id"):
-            lb = await depot_lb.obtenir(ctx, lbId)
-            await p_traefik.ecouteurs(secrets_lb, await spec_traefik(ctx, lb, secrets_lb))
+            await p_traefik.ecouteurs(secrets_lb, await spec_traefik(ctx, voulu, secrets_lb))
+    await appliquer_lb(ctx, voulu)
+    await depot_lb.remplacer(ctx, lbId, voulu)
     await journaliser(
         ctx,
         action="lb.modification",
@@ -712,10 +753,44 @@ async def modifier_pool_load_balancer(
     lbId: str, corps: m.LoadBalancersLbIdPoolPutRequest, ctx: Contexte = Depends(exige("lb.create"))
 ) -> Any:  # noqa: N803
     lb = await depot_lb.obtenir(ctx, lbId)
-    pool = await synchroniser_pool_amont(ctx, lb, corps.cibles)
-    await depot_lb.modifier(ctx, lbId, {"pool": [p.model_dump() for p in pool]})
+    voulu = lb.model_copy(update={"pool": await composer_pool(ctx, corps.cibles)})
+    await appliquer_lb(ctx, voulu)
+    await depot_lb.remplacer(ctx, lbId, voulu)
     await journaliser(ctx, action="lb.pool", cible_type="load_balancer", cible_id=lbId)
     return await depot_lb.obtenir(ctx, lbId)
+
+
+async def _exiger_regles(ctx: Contexte, lb: m.LoadBalancer, *, nouvelles: bool = False) -> None:
+    """Une règle qui ne pourrait pas s'appliquer est refusée avec sa raison. Une cible sortie du
+    pool après coup ne bloque rien : le trafic de sa règle va au pool commun."""
+    regles = lb.reglesL7 or []
+    if not regles:
+        return
+    if lb.layer != "l7":
+        raise erreurs.non_porte("Les règles de routage demandent un load balancer de couche 7.")
+    if await pilote_lb(ctx, lb.espaceId) is None and not any(
+        ln.protocole.lower() == "http" for ln in lb.listeners
+    ):
+        raise erreurs.non_porte(
+            "Sur ce socle, le HTTPS est transmis chiffré aux machines : les règles de routage "
+            "s'appliquent à un écouteur HTTP, ajoutez-en un."
+        )
+    if not nouvelles:
+        return
+    for i, r in enumerate(regles):
+        champs: dict[str, str] = {}
+        if not (r.hote or r.chemin or r.entete):
+            champs[f"regles.{i}"] = "Au moins un hôte, un chemin ou un en-tête."
+        if r.hote and not traefik.HOTE.fullmatch(r.hote):
+            champs[f"regles.{i}.hote"] = "Un nom d'hôte exact, ex. api.exemple.ci."
+        if r.chemin and not traefik.CHEMIN.fullmatch(traefik.prefixe(r.chemin) or ""):
+            champs[f"regles.{i}.chemin"] = "Un début de chemin, ex. /v1 ou /v1/*."
+        if r.entete and not traefik.entete(r.entete):
+            champs[f"regles.{i}.entete"] = "« Nom: valeur », ex. X-Canary: true."
+        if traefik.cible_regle(lb, r.cible) is None:
+            champs[f"regles.{i}.cible"] = "Une machine du pool (son nom), ou « refus-403 »."
+        if champs:
+            raise erreurs.validation("Règle de routage invalide.", champs)
 
 
 @router_lb.put("/{lbId}/regles-l7", response_model=m.LoadBalancer, response_model_exclude_none=True)
@@ -724,12 +799,15 @@ async def modifier_regles_l7(
     corps: m.LoadBalancersLbIdReglesL7PutRequest,
     ctx: Contexte = Depends(exige("lb.create")),
 ) -> Any:  # noqa: N803
-    await depot_lb.obtenir(ctx, lbId)
+    lb = await depot_lb.obtenir(ctx, lbId)
     regles = [
-        m.ReglesL7Item(hote=r.hote, chemin=r.chemin, entete=r.entete, cible=r.cible).model_dump()
+        m.ReglesL7Item(hote=r.hote, chemin=r.chemin, entete=r.entete, cible=r.cible)
         for r in corps.regles
     ]
-    await depot_lb.modifier(ctx, lbId, {"reglesL7": regles})
+    voulu = lb.model_copy(update={"reglesL7": regles})
+    await _exiger_regles(ctx, voulu, nouvelles=True)
+    await appliquer_lb(ctx, voulu)
+    await depot_lb.remplacer(ctx, lbId, voulu)
     await journaliser(ctx, action="lb.regles_l7", cible_type="load_balancer", cible_id=lbId)
     return await depot_lb.obtenir(ctx, lbId)
 
@@ -752,6 +830,9 @@ async def lister_tunnels(
     statut: str | None = None,
     ctx: Contexte = Depends(exige(_rbac_lecture, lecture=True)),
 ) -> Any:  # noqa: N803
+    await tunnels.rafraichir(
+        ctx, await depot_vpn.tous(ctx, filtre=lambda t: not espaceId or t.espaceId == espaceId)
+    )
     return await depot_vpn.lister(
         ctx,
         page,
@@ -771,30 +852,56 @@ async def lister_tunnels(
 async def creer_tunnel(
     corps: m.TunnelVpnCreation, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    espace = await depot_espaces.obtenir(ctx, corps.espaceId)
     await depot_vpn.exiger_nom_libre(ctx, corps.nom)
+    secrets: dict[str, str] = {}
+    if corps.type == "ipsec":
+        secrets = await tunnels.valider_ipsec(
+            ctx,
+            espace,
+            corps.passerelleDistante,
+            corps.reseauxAnnonces,
+            corps.secretPartage,
+            corps.propositions,
+        )
+        await tunnels.exiger_passerelle(ctx, espace.id)
+    else:
+        await tunnels.exiger_sans_passerelle(ctx, espace.id)
     tunnel = m.TunnelVpn(
         id=nouvel_id(),
         espaceId=corps.espaceId,
         nom=corps.nom,
         type=corps.type,
-        passerelleDistante=corps.passerelleDistante,
-        reseauxAnnonces=corps.reseauxAnnonces,
-        statut="up",
-        derniereNegociation=maintenant(),
+        passerelleDistante=corps.passerelleDistante if corps.type == "ipsec" else None,
+        reseauxAnnonces=corps.reseauxAnnonces if corps.type == "ipsec" else [espace.cidr],
+        statut="negociation",
         profils=[],
     )
-    await depot_vpn.creer(ctx, tunnel)
+    await depot_vpn.creer(ctx, tunnel, secrets=secrets)
     await journaliser(
         ctx, action="vpn.creation", cible_type="vpn_tunnel", cible_id=tunnel.id, cible=tunnel.nom
     )
-    return tunnel
+    # Installer la passerelle prend une à plusieurs minutes : suivi dans les tâches, le tunnel
+    # reste « en négociation » jusque-là.
+    await demarrer_travail(
+        ctx,
+        "network.vpn.create",
+        tunnel.nom,
+        cible_type="vpn_tunnel",
+        cible_id=tunnel.id,
+        etapes=[{"nom": "Configurer la passerelle VPN", "dureeS": 60}],
+    )
+    return await depot_vpn.obtenir(ctx, tunnel.id)
 
 
 @router_vpn.get("/{tunnelId}", response_model=m.TunnelVpn, response_model_exclude_none=True)
 async def obtenir_tunnel(
     tunnelId: str, ctx: Contexte = Depends(exige(_rbac_lecture, lecture=True))
 ) -> Any:  # noqa: N803
-    return await depot_vpn.obtenir(ctx, tunnelId)
+    t = await depot_vpn.obtenir(ctx, tunnelId)
+    return (await tunnels.rafraichir(ctx, [t])).get(tunnelId, t)
 
 
 @router_vpn.patch("/{tunnelId}", response_model=m.TunnelVpn, response_model_exclude_none=True)
@@ -804,13 +911,25 @@ async def modifier_tunnel(
     t = await depot_vpn.obtenir(ctx, tunnelId)
     if corps.nom and corps.nom != t.nom:
         await depot_vpn.exiger_nom_libre(ctx, corps.nom)
-    await depot_vpn.modifier(ctx, tunnelId, corps)
+    if corps.espaceId != t.espaceId or corps.type != t.type:
+        raise erreurs.validation(
+            "Un tunnel ne change ni d'Espace ni de type : supprimez-le et recréez-le."
+        )
+    maj: dict[str, Any] = {"nom": corps.nom}
+    if t.type == "ipsec":
+        maj |= await tunnels.modifier_ipsec(ctx, t, corps)
+    elif corps.reseauxAnnonces and corps.reseauxAnnonces != t.reseauxAnnonces:
+        raise erreurs.validation(
+            "L'accès nomade annonce le réseau de l'Espace, et lui seul.",
+            {"reseauxAnnonces": "Non modifiable."},
+        )
+    await depot_vpn.modifier(ctx, tunnelId, maj)
     await journaliser(
         ctx,
         action="vpn.modification",
         cible_type="vpn_tunnel",
         cible_id=tunnelId,
-        details=corps.model_dump(mode="json", exclude_none=True),
+        details=corps.model_dump(mode="json", exclude_none=True, exclude={"secretPartage"}),
     )
     return await depot_vpn.obtenir(ctx, tunnelId)
 
@@ -821,10 +940,11 @@ async def supprimer_tunnel(
 ) -> Response:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
     exiger_confirmation(t.nom, confirmation)
+    # La passerelle d'abord : si elle refuse, le tunnel reste visible et se supprime à nouveau.
+    await tunnels.supprimer(ctx, t)
     await journaliser(
         ctx, action="vpn.suppression", cible_type="vpn_tunnel", cible_id=tunnelId, cible=t.nom
     )
-    await depot_vpn.supprimer(ctx, tunnelId)
     return Response(status_code=204)
 
 
@@ -840,6 +960,10 @@ async def creer_profil_vpn(
     ctx: Contexte = Depends(exige("network.manage")),
 ) -> Any:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
+    if t.type != "ssl":
+        raise erreurs.validation(
+            "Un tunnel site à site n'a pas de profils : ils se créent sur l'accès nomade."
+        )
     if not _NOM_PROFIL.fullmatch(corps.nom):
         # Le nom devient celui du certificat et d'un fichier sur la passerelle.
         raise erreurs.validation(
@@ -920,13 +1044,7 @@ async def renegocier_tunnel_vpn(
     tunnelId: str, ctx: Contexte = Depends(exige("network.manage"))
 ) -> Any:  # noqa: N803
     t = await depot_vpn.obtenir(ctx, tunnelId)
-    if t.type == "ssl":
-        from synelia.modules.espaces import openvpn
-
-        # Le serveur redémarre : chaque poste renégocie, avec la liste des profils à jour.
-        revoques = [p.nom for p in (t.profils or []) if p.revoque]
-        await openvpn.revoquer_profils_openvpn(ctx, tunnelId, revoques)
-    await depot_vpn.modifier(ctx, tunnelId, {"derniereNegociation": maintenant(), "statut": "up"})
+    await tunnels.renegocier(ctx, t)
     await journaliser(
         ctx, action="vpn.renegociation", cible_type="vpn_tunnel", cible_id=tunnelId, cible=t.nom
     )

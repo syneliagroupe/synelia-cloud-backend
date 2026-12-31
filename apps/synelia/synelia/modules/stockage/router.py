@@ -10,6 +10,7 @@ from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
+from synelia.cibles import exiger_espace
 from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import verifier_quota
@@ -54,6 +55,9 @@ async def creer_volume(
     corps: m.VolumeCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot_volume.exiger_nom_libre(ctx, corps.nom)
+    await exiger_espace(ctx, corps.espaceId)
+    if corps.attacherA:
+        await Depot("vm", m.Vm).obtenir(ctx, corps.attacherA)
     await service.exiger_attache_si_besoin(ctx, corps.espaceId, corps.attacherA)
     vol = m.Volume(
         id=nouvel_id(),
@@ -363,6 +367,8 @@ async def creer_bucket(
         raise erreurs.validation("Le nom du bucket est requis.", {"nom": "Champ requis."})
     service.exiger_region_servie(corps.region)
     await depot_bucket.exiger_nom_libre(ctx, corps.nom)
+    if corps.espaceId:
+        await exiger_espace(ctx, corps.espaceId)
     nom_reel = service.nom_reel_bucket(ctx, corps.nom)
     await service.exiger_nom_reel_libre(ctx, nom_reel)
     # `accessLogs` demandé à la création est rendu à `false` plutôt que refusé : la console le

@@ -9,6 +9,8 @@ from typing import Any
 
 from synelia_kernel.ids import nouvel_id
 
+from synelia_openstack import octavia
+
 
 class NetworkSimule:
     """Aucun amont : renvoie des identifiants plausibles, instantanément."""
@@ -69,6 +71,9 @@ class NetworkSimule:
         return lb
 
     def supprimer_load_balancer(self, lb_id: str) -> None:
+        return None
+
+    def configurer_lb(self, lb_id: str, etat: octavia.Etat) -> None:
         return None
 
     def associer_ip_flottante_lb(self, lb_id: str, projet_id: str | None) -> dict[str, Any]:
@@ -319,6 +324,9 @@ class NetworkOpenStack(NetworkSimule):
             resultat["fip_id"] = fip.get("id")
             resultat["fip_adresse"] = fip.get("adresse")
         return resultat
+
+    def configurer_lb(self, lb_id: str, etat: octavia.Etat) -> None:
+        octavia.configurer(self._c().load_balancer, lb_id, etat)
 
     def supprimer_load_balancer(self, lb_id: str) -> None:
         self._c().load_balancer.delete_load_balancer(lb_id, cascade=True, ignore_missing=True)
