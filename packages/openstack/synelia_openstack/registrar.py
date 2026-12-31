@@ -52,6 +52,12 @@ class RegistrarSimule:
     def domaine_du_compte(self, nom: str) -> bool:
         return False
 
+    def poser_txt(self, zone: str, sous_domaine: str, valeur: str) -> str:
+        return ""
+
+    def retirer_txt(self, zone: str, id_: str) -> None:
+        return None
+
 
 class RegistrarOvh(RegistrarSimule):
     """Registrar réel via l'API OVH (signature applicative), branché seulement
@@ -204,6 +210,20 @@ class RegistrarOvh(RegistrarSimule):
         self._supprimer_sous_domaine_zone_ovh(zone, "www")
         self._upsert_enregistrement_zone_ovh(zone, "A", "", ip_apex.strip(), ttl)
         self._upsert_enregistrement_zone_ovh(zone, "CNAME", "*", cname_cible, ttl)
+        self._requete("POST", f"/domain/zone/{zone}/refresh")
+
+    def poser_txt(self, zone: str, sous_domaine: str, valeur: str) -> str:
+        """Ajoute un TXT sans toucher à ses voisins ; rend l'identifiant qui le retirera."""
+        r = self._requete(
+            "POST",
+            f"/domain/zone/{zone}/record",
+            {"fieldType": "TXT", "subDomain": sous_domaine, "target": valeur, "ttl": 60},
+        )
+        self._requete("POST", f"/domain/zone/{zone}/refresh")
+        return str(r["id"])
+
+    def retirer_txt(self, zone: str, id_: str) -> None:
+        self._requete("DELETE", f"/domain/zone/{zone}/record/{id_}", accepter_404=True)
         self._requete("POST", f"/domain/zone/{zone}/refresh")
 
     def _supprimer_sous_domaine_zone_ovh(self, zone: str, sub_domain: str) -> None:

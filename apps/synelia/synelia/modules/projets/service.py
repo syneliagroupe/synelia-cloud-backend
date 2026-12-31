@@ -10,7 +10,7 @@ from typing import Any
 
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
-from synelia_fournisseurs import PiloteHote
+from synelia_fournisseurs import PiloteHote, PiloteLb
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import slug_court
@@ -1021,13 +1021,26 @@ class ExecuteurProjetDelete(Executeur):
 
 @executeur("domaine_certificat.emission")
 class ExecuteurCertificat(Executeur):
+    """Rejoue l'émission d'un domaine déjà routé. « Actif » se constate sur ce que l'entrée
+    sert, sauf sur une plateforme simulée, qui n'a pas d'entrée."""
+
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        await depot_domaine.modifier(
-            ctx,
-            travail.cible_id or "",
-            {
-                "certificat": m.Certificat1(etat="actif", emetteur="Let's Encrypt").model_dump(
-                    mode="json"
-                )
-            },
-        )
+        d = await depot_domaine.obtenir(ctx, travail.cible_id or "")
+        service = await depot_service.obtenir(ctx, d.serviceId)
+        projet = await depot_projet.obtenir(ctx, service.projetId)
+        try:
+            entree_zone = await hote_pve.pilote_zone(ctx, PiloteLb)
+            proxmox = entree_zone is not None and entree_zone.type == "proxmox"
+            if ctx.reglages.fournisseur == "simule" and not proxmox and not entree_dev01.actif():
+                emetteur, expire = "Let's Encrypt", maintenant() + timedelta(days=90)
+            else:
+                if projet.cible not in CIBLES_DOCKER:
+                    ip = await ExecuteurDomaineRoutage()._ip_service(d, service, projet)
+                    await asyncio.to_thread(entree_dev01.emettre_certificat, d.hote, ip)
+                emetteur, expire = await asyncio.to_thread(entree_dev01.lire_certificat, d.hote)
+        except Exception:
+            echec = m.Certificat1(etat="echec").model_dump(mode="json")
+            await depot_domaine.modifier(ctx, d.id, {"certificat": echec})
+            raise
+        actif = m.Certificat1(etat="actif", emetteur=emetteur, expire=expire)
+        await depot_domaine.modifier(ctx, d.id, {"certificat": actif.model_dump(mode="json")})

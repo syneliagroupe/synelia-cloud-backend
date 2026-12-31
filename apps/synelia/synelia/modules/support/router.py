@@ -22,7 +22,7 @@ router = APIRouter(prefix="/support", tags=["Support client"])
 
 _PIECE_MAX = 10 * 1024 * 1024
 
-_SLA = {
+SLA = {
     "critique": {"premiereReponseMin": 30, "resolutionMin": 240},
     "majeure": {"premiereReponseMin": 120, "resolutionMin": 480},
     "mineure": {"premiereReponseMin": 480, "resolutionMin": 2880},
@@ -36,7 +36,7 @@ def _vue(t: m.Ticket) -> dict[str, Any]:
     return d
 
 
-def _nouveau_numero() -> str:
+def nouveau_numero() -> str:
     return f"T-{maintenant().strftime('%Y%m')}-{nouvel_id()[-4:].upper()}"
 
 
@@ -131,7 +131,7 @@ async def lister_tickets(
 )
 async def creer_ticket(corps: m.TicketCreation, ctx: Ctx) -> Any:
     await service.exiger_mes_pieces(ctx, corps.pieces)
-    numero = _nouveau_numero()
+    numero = nouveau_numero()
     now = maintenant()
     t = m.Ticket(
         id=nouvel_id(),
@@ -140,8 +140,8 @@ async def creer_ticket(corps: m.TicketCreation, ctx: Ctx) -> Any:
         sujet=corps.sujet,
         gravite=corps.gravite,
         statut="ouvert",
-        slaCible=m.SlaCible(**_SLA[corps.gravite]),
-        slaRestantMin=_SLA[corps.gravite]["premiereReponseMin"],
+        slaCible=m.SlaCible(**SLA[corps.gravite]),
+        slaRestantMin=SLA[corps.gravite]["premiereReponseMin"],
         ressourcesLiees=list(corps.ressourcesLiees or []),
         service=corps.service,
         assigneA=None,
