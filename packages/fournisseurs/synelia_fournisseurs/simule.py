@@ -29,6 +29,7 @@ class VmSimulee:
     capacites = frozenset(
         {v.INSTANTANE, v.REDIMENSIONNER, v.MIGRER, v.CONSOLE, v.JOURNAUX, v.TAILLE_LIBRE}
     )
+    instantane_memoire = False
 
     def __init__(self) -> None:
         self._vms: dict[str, dict] = {}
@@ -100,7 +101,14 @@ class VmSimulee:
     def sauvegarder(self, vm_id: str, nom: str) -> str:
         return self.instantane(vm_id, nom)  # image hors de l'hyperviseur (Glance) / simulé
 
-    def instantane(self, vm_id: str, nom: str) -> str:
+    def cartes_reseau(self, vm_id: str, nombre: int) -> None:
+        self._joindre(vm_id)["cartes"] = nombre
+
+    def details_instantane(self, vm_id: str, instantane_id: str) -> tuple[float, bool]:
+        gabarit = self._vm(vm_id)["gabarit"]
+        return float(gabarit.disque_go if gabarit else 0), False
+
+    def instantane(self, vm_id: str, nom: str, memoire: bool = False) -> str:
         self._vm(vm_id)
         ref = f"snap-{nouvel_id()[-12:]}"  # même raison que `creer`
         self._instantanes[ref] = vm_id
