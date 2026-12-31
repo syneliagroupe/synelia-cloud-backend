@@ -86,7 +86,13 @@ class FauxPve:
                 return tache()
             vnet = corps.get("vnet") or p[3]
             if req.method != "POST" and vnet not in self.vnets:
-                return httpx.Response(500, json={"message": f"vnet '{vnet}' does not exist"})
+                return httpx.Response(  # relevé sur PVE 9.3.1
+                    400,
+                    json={
+                        "message": "Parameter verification failed.\n",
+                        "errors": {"vnet": f"could not find vnet '{vnet}'"},
+                    },
+                )
             if req.method == "POST" and len(p) == 3:
                 self.vnets[vnet] = []
             elif req.method == "POST":
@@ -147,12 +153,16 @@ class FauxPve:
             if (d := corps.pop("delete", None)) and d.startswith("scsi"):  # → disque inutilisé
                 n = sum(k.startswith("unused") for k in conf)
                 conf[f"unused{n}"] = conf.pop(d).split(",")[0]
-            elif d:
-                conf.pop(d)
+            elif d:  # retirer `unusedN` détruit le disque, comme le vrai
+                vm.setdefault("detruits", set()).add(conf.pop(d))
             for k, val in corps.items():  # `stockage:Go` alloue un disque neuf
                 if re.fullmatch(r"[\w-]+:\d+", val):
                     n = sum("disk" in str(x) for x in conf.values())
                     val = f"{val.split(':')[0]}:vm-{vmid}-disk-{n + 1},size={val.split(':')[1]}G"
+                if val.split(",")[0] in vm.get("detruits", ()):
+                    return httpx.Response(500, json={"message": f"no such logical volume {val}"})
+                for u in [u for u, x in conf.items() if u.startswith("unused") and x == val]:
+                    conf.pop(u)
                 conf[k] = val
             return ok()
         if reste in (["config"], ["resize"], ["firewall", "rules"], ["firewall", "options"]):
