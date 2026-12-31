@@ -50,7 +50,7 @@ _TIMEOUT_HTTP_S = 45  # cf. `synelia_openstack.fabrique._TIMEOUT_API_S` : jamais
 
 @dataclass(frozen=True)
 class ConfigProxmox:
-    url: str  # https://hote:8006/api2/json
+    url: str  # https://hote:8006, `/api2/json` facultatif
     jeton_id: str  # utilisateur@royaume!nom
     jeton_secret: str
     noeud: str
@@ -77,7 +77,8 @@ class _Pve:
     def __init__(self, config: ConfigProxmox, client: httpx.Client | None = None) -> None:
         self.cfg = config
         self._http = client or httpx.Client(
-            base_url=config.url.rstrip("/"),
+            # `https://hote:8006` tel qu'on l'ouvre au navigateur, ou l'URL d'API entière.
+            base_url=config.url.rstrip("/").removesuffix("/api2/json") + "/api2/json",
             headers={"Authorization": f"PVEAPIToken={config.jeton_id}={config.jeton_secret}"},
             verify=config.verifier_tls,
             timeout=_TIMEOUT_HTTP_S,
