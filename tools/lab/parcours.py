@@ -355,7 +355,7 @@ class Client(Compte):
 
     async def volumes(self) -> None:
         if not self.offre("volume_detache"):
-            return
+            return await self.volume_de_machine()
         e, vm = self.esp["id"], await self.trouver("/vms", nom="web-01")
         corps = {"espaceId": e, "tailleGo": 1, "classe": "ssd"}
         await self.faire("POST", "/volumes", {**corps, "nom": "disque", "attacherA": vm["id"]})
@@ -373,6 +373,19 @@ class Client(Compte):
         lu = await self.lire(f"/volumes/{v['id']}")
         assert (lu["tailleGo"], lu.get("attachedTo")) == (2, autre["id"]), lu
         await self.faire("POST", "/volumes", {**corps, "nom": "libre"})
+
+    async def volume_de_machine(self) -> None:
+        """Proxmox : un volume est un disque de sa machine, qu'on agrandit et supprime sur place."""
+        vm = await self.trouver("/vms", nom="web-01")
+        corps = {"espaceId": self.esp["id"], "tailleGo": 1, "classe": "ssd", "nom": "disque"}
+        await self.refuse("POST", "/volumes", corps, quoi="volume sans machine")
+        await self.faire("POST", "/volumes", {**corps, "attacherA": vm["id"]})
+        v = await self.trouver("/volumes", nom="disque")
+        await self.faire("POST", f"/volumes/{v['id']}/extension", {"tailleGo": 2})
+        assert (await self.lire(f"/volumes/{v['id']}"))["tailleGo"] == 2
+        await self.refuse(
+            "DELETE", f"/vms/{vm['id']}", quoi="machine avec volume", confirmation="web-01"
+        )
 
     async def repartiteur(self) -> None:
         if not self.offre("lb"):
@@ -775,6 +788,21 @@ async def declarer(admin: Compte) -> dict | None:
     t = await admin.faire("POST", f"/admin/backends/{socle['id']}/test")
     dire("admin", "test de connexion :", t)
     assert t["ok"], t
+    if not await admin.liste(f"/admin/backends/{socle['id']}/essais"):
+        # Invisible des clients tant que l'essai complet du socle n'a pas réussi.
+        try:
+            await admin.faire("POST", f"/admin/backends/{socle['id']}/essais")
+        except AssertionError as exc:
+            ecart("admin", f"essai du socle : {exc}")
+        essai = (await admin.liste(f"/admin/backends/{socle['id']}/essais"))[0]
+        dire("admin", "essai du socle :", json.dumps(essai, ensure_ascii=False, indent=1))
+        if essai.get("resteANettoyer"):
+            ecart("admin", "l'essai du socle laisse quelque chose")
+        if essai["statut"] != "reussi":
+            ecart("admin", f"essai du socle {essai['statut']} : {essai.get('message')}")
+            dire("admin", "ouverture forcée")
+            corps = {"motif": "labo : la suite du parcours", "confirmation": socle["code"]}
+            await admin.appel("POST", f"/admin/backends/{socle['id']}/ouverture", corps)
     socle = await admin.lire(f"/admin/backends/{socle['id']}")
     dire("admin", "socle :", {k: socle.get(k) for k in ("statut", "capacites", "capacite")})
     return socle
