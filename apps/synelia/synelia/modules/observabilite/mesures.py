@@ -181,7 +181,7 @@ async def releve(c: Mesurable) -> dict[str, float]:
 
 
 async def relever_tous(
-    cibles: list[Mesurable], lire: Callable[[Mesurable], Awaitable[Any]] = releve
+    cibles: list[Mesurable], lire: Callable[[Mesurable], Awaitable[Any]] | None = None
 ) -> dict[str, Any]:
     """Un socle muet prive de mesure ses ressources, pas celles des autres."""
     jetons = asyncio.Semaphore(_SIMULTANES)
@@ -189,7 +189,7 @@ async def relever_tous(
     async def un(c: Mesurable) -> Any:
         async with jetons:
             try:
-                return await lire(c)
+                return await (lire or releve)(c)
             except Exception:  # noqa: BLE001
                 return {}
 

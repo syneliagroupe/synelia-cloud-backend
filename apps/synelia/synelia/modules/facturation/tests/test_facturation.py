@@ -434,7 +434,7 @@ async def test_pdf_de_facture_complet(client):
     r = await client.get("/v1/facturation/factures/facture-demo/pdf")
     assert r.status_code == 200 and r.content.startswith(b"%PDF-")
     assert "SYN-2026-000001.pdf" in r.headers["content-disposition"]
-    texte = r.content.decode("cp1252")
+    texte = r.content.decode("cp1252").replace("\\(", "(").replace("\\)", ")")
     org = (await client.get(f"/v1/organisations/{client.org_id}")).json()["nom"]
     for attendu in (org, "2026-08", "15/09/2026", "Consommation Espace Pro", "À régler"):
         assert attendu in texte, attendu
