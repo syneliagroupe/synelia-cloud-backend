@@ -200,10 +200,11 @@ async def creer_instance(
     """La VM de la base, où `operation` démarre : `{id, ip_privee}`. `image` : ce qu'elle copie
     au lieu d'une VM neuve (VM Proxmox, image Glance). `primaire` : la VM à recopier."""
     from synelia.modules.espaces.service import depot as depot_espaces
+    from synelia.modules.reseau.service import reseau_amont
 
     sec = await depot.secrets(ctx, base.id)
     secrets_espace = await depot_espaces.secrets(ctx, base.espaceId)
-    reseau_id = sec.get("reseau_id") or secrets_espace.get("reseau_id")
+    reseau_id = await reseau_amont(ctx, base.espaceId, sec.get("reseau_id"))
     script = inst.amorce(reglages, operation, *arguments)
     p = await hote(ctx, base.espaceId)
     if p is not None:
@@ -329,6 +330,9 @@ async def exiger_disponible(ctx: Contexte, base: m.BaseManagee) -> None:
 
 
 async def creer(ctx: Contexte, corps: m.BaseManageeCreation) -> tuple[m.BaseManagee, dict]:
+    if corps.version and not inst.version_valide(corps.version):
+        message = "Attendu : un numéro de version, par exemple « 16 » ou « 8.4 »."
+        raise erreurs.validation(message, {"version": message})
     exiger_palier(corps.palier)
     if await hote(ctx, corps.espaceId) is None:
         await gabarit_pour_palier(corps.palier, corps.tailleGo or 20)

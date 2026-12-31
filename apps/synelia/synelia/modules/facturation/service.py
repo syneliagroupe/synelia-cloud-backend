@@ -5,9 +5,11 @@ from __future__ import annotations
 import textwrap
 from datetime import date, datetime, timedelta
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
 from synelia_kernel import erreurs, pdf
@@ -17,6 +19,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.audit.service import utc
 from synelia.modules.facturation import metrologie
 from synelia.travaux import Executeur, executeur
 
@@ -94,6 +97,48 @@ _CIBLES_SLA: dict[str, tuple[str, ...]] = {
 _DISPO_CIBLE: dict[str, float] = {"compute": 99.9, "stockage": 99.9, "reseau": 99.9}
 
 
+depot_credit_sla = Depot("credit_sla", m.CreditSla, libelle="Crédit SLA", champ_nom="composant")
+CREDIT_SLA_FCFA = 5000
+
+
+async def credits_sla(ctx: Contexte, depuis: datetime | None = None) -> list[m.CreditSla]:
+    """Les crédits appliqués, le plus récent d'abord."""
+    lignes = sorted(await depot_credit_sla.lignes(ctx), key=lambda r: r.cree_le, reverse=True)
+    return [
+        m.CreditSla.model_validate(r.donnees)
+        for r in lignes
+        if depuis is None or (utc(r.cree_le) or depuis) >= depuis
+    ]
+
+
+async def crediter_sla(ctx: Contexte, periode: str, engagement: dict[str, Any]) -> str:
+    """Un crédit par composant et par fenêtre de mesure de 30 jours. L'identifiant dérive du
+    mois : deux réclamations simultanées ne passent pas toutes les deux."""
+    composant, jour = engagement["composant"], maintenant()
+    deja = erreurs.conflit(
+        "Un crédit a déjà été appliqué pour ce composant sur les 30 derniers jours.",
+        code="sla_deja_credite",
+    )
+    if any(c.composant == composant for c in await credits_sla(ctx, jour - timedelta(days=30))):
+        raise deja
+    ref = str(uuid5(NAMESPACE_URL, f"synelia:sla:{ctx.org_id}:{composant}:{jour:%Y-%m}"))
+    credit = m.CreditSla(
+        periode=periode,
+        composant=composant,
+        dispoConstatee=engagement["constate"],
+        engagement=engagement["dispo"],
+        credit=CREDIT_SLA_FCFA,
+        statut="applique",
+    )
+    try:
+        await depot_credit_sla.creer(ctx, credit, id_=ref)
+    except IntegrityError:
+        await ctx.session.rollback()
+        raise deja from None
+    await crediter(ctx, ctx.org_id, f"Crédit SLA {composant} {periode}", CREDIT_SLA_FCFA)
+    return ref
+
+
 async def sla_engagements(ctx: Contexte) -> dict[str, Any]:
     depuis = maintenant() - timedelta(days=30)
     engagements: list[dict[str, Any]] = []
@@ -121,7 +166,7 @@ async def sla_engagements(ctx: Contexte) -> dict[str, Any]:
                 "resolutionCritique": 60,
             }
         )
-    return {"engagements": engagements, "credits": []}
+    return {"engagements": engagements, "credits": await credits_sla(ctx)}
 
 
 async def offre_souscrite(ctx: Contexte, org_id: str) -> m.Offre | None:

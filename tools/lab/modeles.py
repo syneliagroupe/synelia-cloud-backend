@@ -22,6 +22,7 @@ import urllib.request
 from pathlib import Path
 
 from synelia.modules.modeles.service import FICHES
+from synelia.modules.projets import copies_base as cb
 from synelia.modules.projets import installation as inst
 from synelia.modules.projets import service as s
 from synelia_contract import modeles as m
@@ -181,8 +182,59 @@ SQL = {
 }
 
 
+VIDER = {
+    "postgresql": f"{SQL['postgresql']} 'drop table t; create table apres (v int)'",
+    "mysql": f"{SQL['mysql']} 'drop table t; create table apres (v int)'",
+    "mariadb": f"{SQL['mariadb']} 'drop table t; create table apres (v int)'",
+    "mongodb": f"mongosh --quiet 'mongodb://app:{MDP}@127.0.0.1/app?authSource=admin' "
+    "--eval 'db.t.drop(); db.apres.insertOne({v: 1})'",
+}
+TABLES = {
+    "postgresql": f"{SQL['postgresql']} '\\dt'",
+    "mysql": f"{SQL['mysql']} 'show tables'",
+    "mariadb": f"{SQL['mariadb']} 'show tables'",
+    "mongodb": f"mongosh --quiet 'mongodb://app:{MDP}@127.0.0.1/app?authSource=admin' "
+    "--eval 'db.getCollectionNames()'",
+}
+
+
+def essayer_copie(pile: Pile, sv: m.ServiceProjet, lire: str) -> None:
+    """Copie, dégâts, restauration ; puis une copie illisible, qui ne doit rien changer."""
+    projet = m.Projet.model_construct(id="p", cible="vm")
+    secrets = {"motDePasse": MDP, "utilisateur": "app", "base": "app"}
+    dossier = f"{cb.DOSSIER}/{sv.id}"
+
+    def geste(quoi: str, fichier: str = "a.copie") -> str:
+        env = {"F": fichier, **cb._acces(sv, projet, secrets)}
+        sortie = sh(cb.script_hote(sv, "synelia", s.image_service(sv) or "", env, quoi))
+        assert cb._FAIT in sortie
+        return sortie
+
+    try:
+        assert "TAILLE " in geste(cb._COPIER) and "PRESENTE" in geste(cb._VERIFIER)
+        pile.exec(VIDER[sv.moteur])
+        geste(cb._RESTAURER)
+        assert TEMOIN in pile.exec(lire), "restauration sans les données"
+        assert "apres" not in pile.exec(TABLES[sv.moteur]), "la base n'a pas été vidée"
+
+        sh(f"cd {dossier} && echo abc >b.copie && sha256sum b.copie >b.copie.sha256")
+        try:
+            geste(cb._RESTAURER, "b.copie")
+        except RuntimeError as exc:
+            assert "retrouvé son état" in str(exc), exc
+        else:
+            raise AssertionError("copie illisible acceptée")
+        assert TEMOIN in pile.exec(lire), "état d'avant perdu"
+        sh(f"echo x >>{dossier}/a.copie")
+        assert "PRESENTE" not in geste(cb._VERIFIER)
+        geste(cb._SUPPRIMER)
+        assert not sh(f"ls {dossier} | grep a.copie || true")
+    finally:
+        sh(f"rm -rf {dossier}")
+
+
 def essayer_base(moteur: str) -> str:
-    pile, _ = base(moteur, inst.VERSIONS[moteur])
+    pile, sv = base(moteur, inst.VERSIONS[moteur])
     try:
         duree = pile.lancer()
         if moteur == "redis":
@@ -200,6 +252,8 @@ def essayer_base(moteur: str) -> str:
         pile.exec(ecrire)
         pile.lancer()
         assert TEMOIN in pile.exec(lire), "données perdues à la recréation"
+        if moteur in cb.MOTEURS:
+            essayer_copie(pile, sv, lire)
         return f"{duree:.0f} s"
     finally:
         pile.retirer()
