@@ -180,6 +180,8 @@ async def test_flux_pause_humaine_puis_reprise(client):
     # Tant qu'aucune décision n'est prise, le travail reste en l'état si on le relit.
     r = await client.get(f"/v1/travaux/{travail_id}")
     assert r.json()["statut"] == "running"
+    # Le travail dit quel flux reprendre : on peut approuver sans être l'auteur du lancement.
+    assert r.json()["cibleId"] == flux_id
 
     r = await client.post(
         f"/v1/ia/flux/{flux_id}/executions/{travail_id}/reprendre",
