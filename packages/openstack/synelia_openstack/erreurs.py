@@ -8,7 +8,7 @@ from synelia_kernel import erreurs
 def traduire(exc: Exception, ressource: str = "Ressource") -> erreurs.AppError:
     nom = type(exc).__name__
     message = str(exc)
-    if nom == "ResourceNotFound":
+    if "NotFound" in nom:  # `ResourceNotFound` n'est plus qu'un alias de `NotFoundException`
         return erreurs.introuvable(ressource)
     if "No more IP addresses available" in message:
         # Pool d'IP flottantes du réseau externe épuisé (constaté en direct : Neutron 409
