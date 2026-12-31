@@ -17,9 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from portail import fermer_espace, ouvrir_espace, principal
+from synelia_fournisseurs import Gabarit, proxmox
 
 MODE = (sys.argv[1:] or ["simple"])[0]
 HA = MODE == "ha"
+if HA:  # trois serveurs de 4 Go ne tiennent pas dans le labo ; les clients gardent 4 Go
+    proxmox._GABARIT_CP = Gabarit("k8s-cp", "k8s-cp", 2, 2, 20)
 # Module → namespace où ses déploiements doivent tourner.
 MODULES = {
     "traefik": "traefik",
