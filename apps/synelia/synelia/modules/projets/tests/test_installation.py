@@ -53,7 +53,7 @@ def test_chaque_modele_a_sa_recette():
 
 async def test_modele_avec_base(client_org, piles):
     """La base démarre d'abord, les deux gardent leurs données, l'image du client est ignorée et
-    le prix est celui de la fiche."""
+    seule la machine se paie."""
     pid = (await _projet_vm(client_org, await _espace(client_org)))["id"]
     r = await _installer(
         client_org,
@@ -67,8 +67,11 @@ async def test_modele_avec_base(client_org, piles):
     sv = await _services(client_org, pid)
     assert {x["statut"] for x in sv.values()} == {"running"} and set(sv) == {"site", "site-db"}
     assert sv["site"]["source"]["ref"] == inst.MODELES["wordpress"].image
+    # Sur une VM dédiée, la machine se paie ; les services qu'elle porte n'ajoutent rien.
+    assert {x["coutMensuel"] for x in sv.values()} == {0}
     fiche = next(f for f in FICHES if f.slug == "wordpress")
-    assert abs(sum(x["coutMensuel"] for x in sv.values()) - fiche.prixIndicatif) <= 2
+    synthese = (await client_org.get("/v1/projets/synthese")).json()
+    assert synthese["coutMensuel"] >= fiche.prixIndicatif
 
     base, app = (next(iter(p["services"].values())) for p in piles)
     assert base["image"] == "mariadb:11.8" and base["volumes"] == ["v0:/var/lib/mysql"]
@@ -167,3 +170,32 @@ def test_gabarit_introuvable():
     assert s.gabarit_vm_projet(1, 2) == s.web_heb.gabarit_pour_palier("starter")
     with pytest.raises(erreurs.AppError):
         s.gabarit_vm_projet(512, 4096)
+
+
+async def test_tache_planifiee_et_worker(client_org, piles):
+    """La commande remplace l'entrée de l'image, le conteneur ne se relance pas de lui-même, et
+    un worker connaît sa file."""
+    pid = (await _projet_vm(client_org, await _espace(client_org)))["id"]
+    for corps in (
+        {"type": "cron", "cron": {"expression": "0 2 * * *", "commande": "./purge $JOURS"}},
+        {"type": "worker", "file": {"nom": "mails", "concurrence": 4}},
+    ):
+        r = await client_org.post(
+            f"/v1/projets/{pid}/services",
+            json={
+                "nom": corps["type"],
+                "environnement": "production",
+                "source": {"type": "image", "ref": "alpine:3.23"},
+                **corps,
+            },
+        )
+        assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+    tache, worker = (next(iter(p["services"].values())) for p in piles)
+    assert tache["restart"] == "no"
+    assert tache["entrypoint"] == ["/bin/sh", "-c", "./purge $$JOURS"]
+    assert worker["restart"] == "unless-stopped"
+    assert set(worker["environment"]) == {"WORKER_QUEUE=mails", "WORKER_CONCURRENCY=4"}
+
+    ids = {n: x["id"] for n, x in (await _services(client_org, pid)).items()}
+    r = await client_org.post(f"/v1/projets/{pid}/services/{ids['cron']}/execution")
+    assert r.json()["type"] == "projet_service.execution" and r.json()["statut"] == "done"

@@ -47,9 +47,11 @@ async def _utilisateur_par_email(ctx: Contexte, email: str) -> Utilisateur | Non
 
 @router.post("/connexion", response_model=m.Session, response_model_exclude_none=True)
 async def se_connecter(ctx: CtxPublic, corps: m.DemandeConnexion) -> Any:
-    u = await _utilisateur_par_email(ctx, str(corps.email))
-    if u is None or not verifier_mot_de_passe(
-        corps.motDePasse.get_secret_value(), u.mot_de_passe_hash
+    email = str(corps.email).lower()
+    u = await _utilisateur_par_email(ctx, email)
+    if (
+        not await service.verifier_mdp_limite(ctx, u, email, corps.motDePasse.get_secret_value())
+        or u is None
     ):
         raise erreurs.non_authentifie("Identifiants incorrects.")
     if u.statut == "suspendu":
@@ -246,6 +248,7 @@ async def rafraichir_session(ctx: CtxPublic, corps: m.AuthRafraichirPostRequest)
         org_id=s.org_id,
         famille=s.famille,
         emprunt=s.emprunt,
+        role=s.role if s.emprunt else None,
         duree_s=reste,
     )
     await journaliser(
@@ -563,7 +566,7 @@ async def accepter_invitation(
     if u is not None and u.statut == "actif" and u.mot_de_passe_hash:
         # Le compte sert déjà : le lien fait entrer dans l'organisation, il ne remplace ni le
         # mot de passe ni le second facteur.
-        if not verifier_mot_de_passe(mdp, u.mot_de_passe_hash):
+        if not mdp or not await service.verifier_mdp_limite(ctx, u, u.email, mdp):
             raise erreurs.validation(
                 "Un compte existe déjà pour cette adresse : saisissez son mot de passe.",
                 {"motDePasse": "incorrect" if mdp else "requis"},
@@ -684,6 +687,7 @@ async def reinitialiser_mot_de_passe(
     _verifier_longueur(mdp)
     u.mot_de_passe_hash = hacher_mot_de_passe(mdp)
     u.reinit_jeton_hash = None
+    u.preferences = {k: v for k, v in (u.preferences or {}).items() if k != "mdp_echecs"}
     u.statut = "actif"  # le lien reçu par courriel prouve l'adresse
     await service.revoquer_sessions(ctx.session, SessionAuth.utilisateur_id == u.id)
     org = service.choisir_organisation(await service.appartenances(ctx.session, u), u)

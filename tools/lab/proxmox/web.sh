@@ -17,6 +17,7 @@ SYNELIA_DATABASE_URL=${SYNELIA_DATABASE_URL:-postgresql+asyncpg://labo:labo@127.
 SYNELIA_TRAVAUX_EN_LIGNE=0  # en fond, comme en production : un travail dure des minutes
 SYNELIA_URL_PUBLIQUE=${SYNELIA_URL_PUBLIQUE:-http://203.0.113.1:4000}
 SYNELIA_VPS_ZONE_ESPACE_ID=zone-web-lab
+SYNELIA_SERVICES_OUVERTS='["wordpress","prestashop","analytics-web","drive-pro"]'
 [ -f "$BASE/zone.env" ] && . "$BASE/zone.env"
 set +a
 
@@ -34,6 +35,9 @@ relancer() {
 case "$1" in
   relancer) relancer ;;
   prepare)
+    # L'hôte partagé des projets demande 8 Gio : sans échange, le noyau tue sa VM sur ce labo.
+    [ -e /swapfile ] || { fallocate -l 8G /swapfile && chmod 600 /swapfile &&
+      mkswap /swapfile >/dev/null && swapon /swapfile; }
     if [[ $SYNELIA_DATABASE_URL == *labo@127.0.0.1/labo ]]; then
       command -v psql >/dev/null || apt-get install -y -q postgresql >/dev/null
       systemctl start postgresql@17-main || systemctl start postgresql

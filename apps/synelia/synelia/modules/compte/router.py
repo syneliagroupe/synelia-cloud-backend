@@ -16,13 +16,12 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Ctx
-from synelia.deps.contexte import verifier_mfa_organisation
+from synelia.deps.contexte import exiger_acces_temporaire, verifier_mfa_organisation
 from synelia.modules.auth import service as auth
 from synelia.modules.compte import cles_ssh
 from synelia.securite import (
     hacher_mot_de_passe,
     politiques_securite,
-    verifier_mot_de_passe,
     verifier_totp,
 )
 
@@ -95,7 +94,11 @@ async def choisir_organisation_active(ctx: Ctx, corps: m.MoiOrganisationActivePu
         # jusqu'à l'insertion de la session, où la RLS Postgres le refusait en 500 brut.
         raise erreurs.validation("Organisation introuvable.", {"orgId": "inconnue"})
     await verifier_mfa_organisation(ctx.session, p, corps.orgId)
-    if corps.memoriser:
+    await exiger_acces_temporaire(ctx.session, p, corps.orgId)
+    # Un client ouvert le temps d'un accès ne devient pas l'organisation des prochaines connexions.
+    if corps.memoriser and (
+        corps.orgId in p.roles_par_org or not ctx.reglages.acces_temporaire_requis
+    ):
         u.org_active_id = corps.orgId
     rep = await auth.ouvrir_session(
         ctx.session, u, ip=ctx.ip, user_agent=ctx.entete("user-agent"), org_id=corps.orgId
@@ -131,7 +134,7 @@ async def modifier_mes_preferences(ctx: Ctx, corps: m.Preferences) -> Any:
 @router.put("/mot-de-passe", response_model=m.MoiMotDePassePutResponse)
 async def changer_mon_mot_de_passe(ctx: Ctx, corps: m.MoiMotDePassePutRequest) -> Any:
     u = await _moi(ctx)
-    if not verifier_mot_de_passe(corps.actuel.get_secret_value(), u.mot_de_passe_hash):
+    if not await auth.verifier_mdp_limite(ctx, u, u.email, corps.actuel.get_secret_value()):
         raise erreurs.validation("Mot de passe actuel incorrect.", {"actuel": "incorrect"})
     if len(corps.nouveau.get_secret_value()) < 8:
         raise erreurs.validation("Mot de passe trop court.", {"nouveau": "8 caractères minimum"})

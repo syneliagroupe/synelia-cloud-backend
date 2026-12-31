@@ -42,6 +42,8 @@ x-env-backend: &env-backend
   SYNELIA_LITELLM_URL: http://litellm:4000
   SYNELIA_LITELLM_MASTER_KEY: ${SYNELIA_LITELLM_MASTER_KEY:?}
   SYNELIA_MINIO_URL: http://minio:9000
+  # Le même stockage vu des hôtes de projets ; vide, les copies des bases de projet y restent.
+  SYNELIA_MINIO_URL_HOTES: ${SYNELIA_MINIO_URL_HOTES:-}
   SYNELIA_MINIO_ROOT_USER: ${SYNELIA_MINIO_ROOT_USER:?}
   SYNELIA_MINIO_ROOT_PASSWORD: ${SYNELIA_MINIO_ROOT_PASSWORD:?}
   # Zimbra global (zimbra/docker-compose.yml, réseau partagé) : amont réel du module web_emails.
@@ -67,6 +69,8 @@ x-env-backend: &env-backend
   SYNELIA_FACTURATION_AUTO: ${SYNELIA_FACTURATION_AUTO:-false}
   # Paystack (sandbox) — voir modules/facturation/paystack.py. Vide tant que non configuré :
   # l'API répond alors `clePublique: ""` plutôt que de planter au démarrage.
+  # Adresse du proxy inverse vue par l'API (voir .env.example) ; défaut d'uvicorn : 127.0.0.1.
+  FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
   PAYSTACK_PUBLIC_KEY: ${PAYSTACK_PUBLIC_KEY:-}
   PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
   # IA — bases de connaissances (module ia_agents/connaissances.py) : Docling extrait,

@@ -22,6 +22,8 @@ from synelia_kernel.journal import journal
 from synelia import push
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.projets import copies_base
+from synelia.modules.projets.service import depot_service
 from synelia.modules.stockage.service import (
     amont_cinder,
     depot_volume,
@@ -139,18 +141,29 @@ def vms_du_plan(scope: m.Scope1, plan_id: str | None, vms: list[m.Vm]) -> list[m
 
 async def cibles(
     ctx: Contexte, scope: m.Scope1, plan_id: str | None = None
-) -> list[m.Vm | m.Volume]:
+) -> list[m.Vm | m.Volume | m.ServiceProjet]:
     """Ce qu'un plan protège aujourd'hui. Vide pour une ressource disparue ou un Espace sans
     machine."""
+    if scope.type == "service":
+        base = await depot_service.trouver(ctx, scope.valeur)
+        bases = [base] if base and not copies_base.pourquoi_pas(base) else []
+        return [*vms_du_plan(scope, plan_id, await depot_vms.tous(ctx)), *bases]
     volume = await depot_volume.trouver(ctx, scope.valeur) if scope.type == "ressource" else None
     return [*vms_du_plan(scope, plan_id, await depot_vms.tous(ctx)), *([volume] if volume else [])]
 
 
 async def avec_couverture(ctx: Contexte, plans: list[m.PlanSauvegarde]) -> list[m.PlanSauvegarde]:
     """`ressourcesProtegees` compté sur le parc actuel : figé dans le plan, il ignorerait les
-    machines rattachées, créées ou supprimées depuis."""
+    machines rattachées, créées ou supprimées depuis. Une base de projet ne choisit pas sa
+    destination : on dit où ira sa prochaine copie."""
+    lieu = [m.Destination(type="objet" if copies_base.stockage_objet() else "local")]
     return [
-        p.model_copy(update={"ressourcesProtegees": len(await cibles(ctx, p.scope, p.id))})
+        p.model_copy(
+            update={
+                "ressourcesProtegees": len(await cibles(ctx, p.scope, p.id)),
+                **({"destinations": lieu} if p.scope.type == "service" else {}),
+            }
+        )
         for p in plans
     ]
 
@@ -169,11 +182,20 @@ async def valider_plan(ctx: Contexte, corps: m.PlanSauvegardeCreation) -> None:
             "courte est « horaire ».",
             champs={"frequence": "non prise en charge"},
         )
-    if corps.scope.type == "service":
+    if corps.scope.type != "service" and any(d.type == "objet" for d in corps.destinations):
         raise erreurs.validation(
-            "Un plan protège des machines ou des volumes, pas un service managé.",
-            champs={"scope.type": "non pris en charge"},
+            "Seules les copies d'une base de projet vont dans le stockage objet.",
+            champs={"destinations": "non prise en charge"},
         )
+    if corps.scope.type == "service":
+        service = await depot_service.trouver(ctx, corps.scope.valeur)
+        if service is None:
+            raise erreurs.validation(
+                f"Aucun service de projet « {corps.scope.valeur} » dans cette organisation.",
+                champs={"scope.valeur": "inconnu"},
+            )
+        if raison := copies_base.pourquoi_pas(service):
+            raise erreurs.validation(raison, champs={"scope.valeur": "non pris en charge"})
     if corps.scope.type == "ressource" and not await cibles(ctx, corps.scope):
         raise erreurs.validation(
             f"Aucune machine ni aucun volume « {corps.scope.valeur} » dans cette organisation.",
@@ -214,7 +236,8 @@ def plan_vers_modele(corps: m.PlanSauvegardeCreation, ctx: Contexte) -> m.PlanSa
 # ── copies chez le socle ─────────────────────────────────────────────────────
 # Une copie est un dict JSON (contexte du travail, puis secrets du point) : `image_id` (la
 # machine), et `snapshot_ids` + `volume_ids` pour ses volumes de données quand le socle les tient
-# à part (Cinder). Un point d'avant peut n'avoir que les seconds.
+# à part (Cinder). Un point d'avant peut n'avoir que les seconds. Une base de projet n'a que `dump`
+# (`projets/copies_base.py`).
 
 
 async def _instantanes_de_volume(ctx: Contexte, espace_id: str) -> bool:
@@ -251,19 +274,35 @@ async def _espace_du_volume(ctx: Contexte, volume_id: str) -> str:
     return r.donnees["espaceId"] if r else ""
 
 
+def type_cible(cible: m.Vm | m.Volume | m.ServiceProjet) -> str:
+    return {m.Vm: "vm", m.Volume: "volume", m.ServiceProjet: "base"}[type(cible)]
+
+
 async def _copier(
-    ctx: Contexte, plan: m.PlanSauvegarde, cible: m.Vm | m.Volume, noter: Any
+    ctx: Contexte, plan: m.PlanSauvegarde, cible: m.Vm | m.Volume | m.ServiceProjet, noter: Any
 ) -> None:
     """Crée la copie de `cible`. `noter` l'inscrit dans le travail dès qu'une partie existe."""
     copie: dict[str, Any] = {
         "cible_id": cible.id,
         "cible_nom": cible.nom,
-        "type": "volume" if isinstance(cible, m.Volume) else "vm",
+        "type": type_cible(cible),
         "nature": "snapshot",
         "taille_go": 0.0,
         "snapshot_ids": [],
         "volume_ids": [],
     }
+    if isinstance(cible, m.ServiceProjet):
+        copie["dump"] = await copies_base.copier(ctx, cible)
+        copie |= {"nature": "complete", "taille_go": copie["dump"]["octets"] / 1024**3}
+        await noter(copie)
+        if copies_base.stockage_objet():
+            try:
+                copie["dump"] = await copies_base.envoyer(ctx, cible, copie["dump"])
+            except Exception as exc:  # noqa: BLE001 — la copie existe, elle est restée sur l'hôte
+                cause = exc.message if isinstance(exc, erreurs.AppError) else str(exc)
+                copie["avertissement"] = f"copie gardée sur l'hébergement du projet : {cause}"
+            await noter(copie)
+        return
     nom = f"backup-{plan.nom}-{nouvel_id()[-8:]}"
     separables = await _instantanes_de_volume(ctx, cible.espaceId)
     if isinstance(cible, m.Volume):
@@ -300,7 +339,9 @@ async def _copier(
         await noter(copie)
 
 
-async def _copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
+async def copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
+    if copie.get("dump"):
+        return await copies_base.presente(ctx, copie["cible_id"], copie["dump"])
     if copie.get("image_id"):
         espace_id, sid = await _machine(ctx, copie["cible_id"])
         p = await pilote_vm(ctx, espace_id)
@@ -332,6 +373,8 @@ async def _supprimer_copie(ctx: Contexte, copie: dict[str, Any]) -> None:
         except Exception as exc:
             raise erreurs.amont_indisponible("sauvegarde", f"Suppression refusée : {exc}") from exc
 
+    if copie.get("dump"):
+        await supprimer(copies_base.supprimer(ctx, copie["cible_id"], copie["dump"]))
     if copie.get("image_id"):
         espace_id, sid = await _machine(ctx, copie["cible_id"])
         p = await pilote_vm(ctx, espace_id)
@@ -349,6 +392,7 @@ async def copie_du_point(ctx: Contexte, point: m.PointRestauration) -> dict[str,
     secrets = await points.secrets(ctx, point.id)
     return {
         "cible_id": point.resourceId,
+        "dump": json.loads(secrets.get("dump") or "null"),
         "image_id": secrets.get("image_id"),
         "snapshot_ids": json.loads(secrets.get("snapshot_ids") or "[]"),
         "volume_ids": json.loads(secrets.get("volume_ids") or "[]"),
@@ -372,12 +416,13 @@ def _point(plan: m.PlanSauvegarde, copie: dict[str, Any]) -> m.PointRestauration
         resourceNom=copie["cible_nom"],
         resourceType=copie["type"],
         date=date,
-        tailleGo=round(copie["taille_go"], 1),
+        # L'export d'une petite base pèse quelques Mo : au dixième de Go, il vaudrait zéro.
+        tailleGo=round(copie["taille_go"], 1 if copie["taille_go"] >= 1 else 4),
         type=copie["nature"],
         immuableJusquau=expiration if plan.immutable else None,
         verifie=True,  # l'étape « Contrôler la présence » vient de la retrouver
         # Où est la copie, pas où le plan la souhaite : rien n'est envoyé vers un autre site.
-        destination="local",
+        destination="objet" if (copie.get("dump") or {}).get("objet") else "local",
         expiration=expiration,
     )
 
@@ -407,8 +452,8 @@ class ExecuteurSauvegarde(Executeur):
             trouvees = await cibles(ctx, plan.scope, plan.id)
             if not trouvees:
                 raise erreurs.conflit(
-                    f"Impossible de sauvegarder « {plan.scope.valeur} » : aucune VM ni aucun "
-                    "volume ne correspond à ce plan.",
+                    f"Impossible de sauvegarder « {plan.scope.valeur} » : aucune VM, aucun "
+                    "volume ni aucune base de projet ne correspond à ce plan.",
                     code="sauvegarde_sans_ressource_reelle",
                 )
             return f"Plan « {plan.nom} » validé, {len(trouvees)} ressource(s) couverte(s)."
@@ -428,6 +473,8 @@ class ExecuteurSauvegarde(Executeur):
                     continue  # reprise après un arrêt du worker
                 try:
                     await _copier(ctx, plan, cible, noter)
+                    if reserve := copies[cible.id].get("avertissement"):
+                        echecs.append(f"{cible.nom} : {reserve}")
                 except Exception as exc:  # noqa: BLE001 — une machine en échec ne prive pas les autres
                     cause = exc.message if isinstance(exc, erreurs.AppError) else str(exc)
                     echecs.append(f"{cible.nom} : {cause}")
@@ -446,7 +493,7 @@ class ExecuteurSauvegarde(Executeur):
             return f"{message} En échec : {' ; '.join(echecs)}" if echecs else message
         if index == 2:  # noqa: PLR2004
             for copie in copies.values():
-                if not await _copie_presente(ctx, copie):
+                if not await copie_presente(ctx, copie):
                     raise erreurs.conflit(
                         f"La copie de {copie['cible_nom']} est introuvable sur le socle.",
                         code="copie_introuvable",
@@ -468,6 +515,8 @@ class ExecuteurSauvegarde(Executeur):
                 "snapshot_ids": json.dumps(copie["snapshot_ids"]),
                 "volume_ids": json.dumps(copie["volume_ids"]),
             }
+            if copie.get("dump"):
+                secrets["dump"] = json.dumps(copie["dump"])
             if copie.get("image_id"):
                 secrets["image_id"] = copie["image_id"]
             await points.creer(ctx, point, secrets=secrets)
@@ -506,7 +555,7 @@ class ExecuteurVerification(Executeur):
         if index != 0:
             return None
         point = await points.obtenir(ctx, travail.cible_id or "")
-        presente = await _copie_presente(ctx, await copie_du_point(ctx, point))
+        presente = await copie_presente(ctx, await copie_du_point(ctx, point))
         await points.modifier(ctx, point.id, {"verifie": presente})
         if not presente:
             raise erreurs.conflit(
@@ -586,7 +635,7 @@ class ExecuteurRestauration(Executeur):
         point = await points.obtenir(ctx, restauration.pointId)
         copie = await copie_du_point(ctx, point)
         if index == 0:
-            if not await _copie_presente(ctx, copie):
+            if not await copie_presente(ctx, copie):
                 raise erreurs.conflit(
                     "Aucune copie utilisable sur le socle pour ce point : rien à restaurer.",
                     code="copie_introuvable",
@@ -594,6 +643,9 @@ class ExecuteurRestauration(Executeur):
             return "Copie retrouvée et utilisable."
         if index != 1:
             return None
+        if copie["dump"]:
+            await copies_base.restaurer(ctx, point.resourceId, copie["dump"])
+            return f"Base {point.resourceNom} restaurée."
         messages = []
         if copie["image_id"] and not travail.contexte.get("machine_restauree"):
             vm = await depot_vms.trouver(ctx, point.resourceId)
@@ -663,16 +715,13 @@ async def conformite(ctx: Contexte) -> list[dict[str, Any]]:
     couples = [
         (plan, *cible)
         for plan in plans
-        for cible in [
-            (c.id, c.nom, "vm" if isinstance(c, m.Vm) else "volume")
-            for c in await cibles(ctx, plan.scope, plan.id)
-        ]
+        for cible in [(c.id, c.nom, type_cible(c)) for c in await cibles(ctx, plan.scope, plan.id)]
         or [(plan.scope.valeur, plan.scope.valeur, plan.scope.type)]
     ]
     for plan, ressource_id, ressource_nom, type_ressource in couples:
         pts_plan = [p for p in pts if p.planId == plan.id and p.resourceId == ressource_id]
         # Ce qui existe, pas ce que le plan déclare ; l'original est la première des trois copies.
-        supports = len({p.destination for p in pts_plan})
+        supports = len({"local", *(p.destination for p in pts_plan)})
         hors_site = any(p.destination == "autre_site" for p in pts_plan)
         copies = len(pts_plan) + 1
         regle = m.Regle321(copies=copies >= 3, supports=supports >= 2, horsSite=hors_site)

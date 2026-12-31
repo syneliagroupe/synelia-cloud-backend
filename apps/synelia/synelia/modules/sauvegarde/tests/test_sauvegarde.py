@@ -111,7 +111,7 @@ async def test_plans_irrealisables_refuses(client_org):
     for corps, champ in [
         (_plan("rien-de-connu"), "scope.valeur"),
         (_plan("rien-de-connu", "espace"), "scope.valeur"),
-        (_plan("svc-1", "service"), "scope.type"),
+        (_plan("svc-1", "service"), "scope.valeur"),
         (_plan(vm_id, frequence="continu"), "frequence"),
         (_plan(vm_id, retentionJours=0), "retentionJours"),
         (_plan(vm_id, fenetre="25:00-04:00"), "fenetre"),

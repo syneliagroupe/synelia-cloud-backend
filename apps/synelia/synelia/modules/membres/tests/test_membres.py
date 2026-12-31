@@ -3,7 +3,7 @@
 Le client est l'admin plateforme (super_admin) : on crée une organisation puis on y
 travaille via `X-Organisation-Id` pour sceller les opérations sur les membres de celle-ci."""
 
-from synelia_testing import inscrire_et_verifier
+from synelia_testing import inscrire_et_verifier, ouvrir_acces
 
 ORG_NOM = "Membre Org"
 
@@ -18,6 +18,7 @@ async def _creer_org(client) -> tuple[str, str]:
         },
     )
     assert r.status_code == 201, r.text
+    await ouvrir_acces(client, r.json()["id"])
     return r.json()["id"], "kouassi@membre.ci"
 
 
@@ -99,6 +100,7 @@ async def test_role_change_effet_immediat_sans_relogin(client):
     membre_jeton = session["accessToken"]
     oid = session["organisationActive"]
     membre_headers = {"Authorization": f"Bearer {membre_jeton}"}
+    await ouvrir_acces(client, oid)
 
     # Encore `org_admin` selon son propre jeton : l'action réservée aux admins passe.
     r = await client.get("/v1/membres", headers=membre_headers)

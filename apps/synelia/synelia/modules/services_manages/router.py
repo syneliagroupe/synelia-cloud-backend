@@ -14,6 +14,7 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation, pagine
+from synelia.modules.organisations.service import exiger_membre
 from synelia.modules.services_manages import installation, service
 from synelia.modules.services_manages.service import (
     _VERSION_PAR_DEFAUT,
@@ -320,7 +321,7 @@ async def modifier_configuration_service(
         action="service_manage.configuration",
         cible_type="service_manage",
         cible_id=serviceManageId,
-        details=list(corps.valeurs or {}),
+        details={"champs": list(corps.valeurs or {})},
     )
     return {"configuration": cfg, "effets": effets, "travailId": None}
 
@@ -498,6 +499,7 @@ async def attribuer_siege(
         raise erreurs.conflit(
             "Un siège existe déjà pour cet utilisateur.", code="siege_deja_present"
         )
+    await exiger_membre(ctx, corps.userId)
     u = await ctx.session.get(Utilisateur, corps.userId)
     siege = m.Siege(
         id=nouvel_id(),

@@ -33,12 +33,13 @@ from synelia_kernel import erreurs
 from synelia_kernel.chiffrement import deriver
 from synelia_kernel.ids import nouvel_id
 
+from synelia_openstack import courriel_dns
+
 ENV_URL = "SYNELIA_ACME_URL"
 ENV_URL_COMMERCIAL = "SYNELIA_ACME_COMMERCIAL_URL"
 ENV_EAB_KID = "SYNELIA_ACME_COMMERCIAL_EAB_KID"
 ENV_EAB_HMAC = "SYNELIA_ACME_COMMERCIAL_EAB_HMAC"
 # Résolveur (`ip` ou `ip:port`) qui vérifie les enregistrements ; vide : celui du système.
-ENV_RESOLVEUR = "SYNELIA_ACME_RESOLVEUR"
 
 ALGORITHME = "RSA-2048"
 _ORDRE_P256 = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
@@ -262,20 +263,10 @@ class AcmeReel(AcmeSimule):
                 return False
 
     def visible(self, defi: dict[str, str]) -> bool:
-        import dns.exception
-        import dns.resolver
-
-        if adresse := os.environ.get(ENV_RESOLVEUR):
-            resolveur = dns.resolver.Resolver(configure=False)
-            ip, _, port = adresse.partition(":")
-            resolveur.nameservers, resolveur.port = [ip], int(port or 53)
-        else:
-            resolveur = dns.resolver.Resolver()
         try:
-            reponses = resolveur.resolve(defi["nom"], "TXT", lifetime=10)
-        except dns.exception.DNSException:
+            return defi["valeur"] in courriel_dns.txt(defi["nom"])
+        except courriel_dns.DNSException:
             return False
-        return any(b"".join(r.strings).decode(errors="replace") == defi["valeur"] for r in reponses)
 
     def valider(self, commande: dict[str, Any]) -> None:
         type_ = self._type(commande["methode"])

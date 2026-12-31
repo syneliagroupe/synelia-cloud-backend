@@ -295,3 +295,24 @@ async def test_relais_smtp_ne_depend_pas_du_socle(client_zone_vps, monkeypatch):
     creds = r.json()
     await rs._rafraichir_cache()
     assert rs._CACHE[creds["identifiant"]]["mot_de_passe"] == creds["motDePasse"]
+
+
+async def test_deux_travaux_n_effacent_pas_leurs_routes(client_zone_vps):  # noqa: F811
+    """Chaque travail garde sa session des minutes durant : celle qui a lu la zone avant qu'une
+    autre n'y publie une route ne doit pas l'effacer en publiant la sienne."""
+    async with fabrique()() as lente, fabrique()() as vive:
+        a, b = map(espaces._ctx_amorcage_plateforme, (lente, vive))
+        depot = espaces.depot_plateforme
+        lue = await depot.ligne(a, ESPACE_ID_TEST)  # tenue, comme par une étape en cours
+        await lente.commit()
+        await hote_pve.publier_route(b, "b", "b.essai.ci", "10.0.0.2")
+        await depot.modifier(b, ESPACE_ID_TEST, {"code": "de-b"})
+        await vive.commit()
+        await hote_pve.publier_route(a, "a", "a.essai.ci", "10.0.0.1")
+        with pytest.raises(erreurs.AppError):  # vue malgré la lecture d'avant
+            await hote_pve.publier_route(a, "c", "b.essai.ci", "10.0.0.3")
+        await depot.modifier(a, ESPACE_ID_TEST, {"offreNom": "de a"})
+        assert (await depot.obtenir(a, ESPACE_ID_TEST)).code == "de-b"
+        await lente.commit()
+        assert lue is not None
+    assert {"paas_route_a", "paas_route_b"} <= set(await _zone("paas_route_"))

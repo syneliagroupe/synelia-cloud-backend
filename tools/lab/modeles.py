@@ -4,12 +4,17 @@ ensuite recréé : les données doivent être encore là.
 
     uv run python tools/lab/modeles.py [odoo mysql …]     # tout, par défaut
 
-Demande Docker et bash. GitLab a besoin de 8 Go de mémoire libre."""
+Demande Docker et bash. GitLab a besoin de 8 Go de mémoire libre. Avec `SYNELIA_MINIO_URL`,
+`SYNELIA_MINIO_URL_HOTES` et le compte racine d'un MinIO ou d'un RustFS joignable des conteneurs, les
+copies des bases font aussi l'aller-retour par le stockage objet."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import html
 import json
+import os
 import re
 import subprocess
 import sys
@@ -19,12 +24,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from synelia.modules.modeles.service import FICHES
+from synelia.modules.projets import copies_base as cb
 from synelia.modules.projets import installation as inst
 from synelia.modules.projets import service as s
 from synelia_contract import modeles as m
 from synelia_kernel.dates import maintenant
+from synelia_kernel.erreurs import AppError
+from synelia_openstack.minio import MinioReel
 
 HOTE, EMAIL, MDP = "essai.example.com", "admin@example.com", "Essai-9f3K2pQxA1"
 TEMOIN = "synelia-temoin"
@@ -119,6 +129,22 @@ def _odoo(p: Pile):
     return code == 200 and '"uid": 2' in corps
 
 
+def _gitlab(p: Pile):
+    """Le formulaire du site : l'octroi par mot de passe n'existe plus dans GitLab 19."""
+    _, page = p.http("/users/sign_in")
+    jeton = re.search(r'name="authenticity_token" value="([^"]+)"', page)
+    if not jeton:
+        return False
+    champs = {
+        "authenticity_token": html.unescape(jeton[1]),
+        "user[login]": "root",
+        "user[password]": MDP,
+    }
+    temoins = "; ".join(re.findall(r"(?im)^set-cookie: ([^;]+)", page))
+    code, corps = p.http("/users/sign_in", formulaire(**champs), Cookie=temoins)
+    return code == 302 and "/users/sign_in" not in corps
+
+
 CONNEXIONS = {
     "wordpress": lambda p: (
         (r := p.http("/wp-login.php", formulaire(log="admin", pwd=MDP)))[0] == 302
@@ -130,12 +156,7 @@ CONNEXIONS = {
         p.http("/rest/login", {"emailOrLdapLoginId": EMAIL, "password": MDP})[0] == 200
     ),
     "metabase": lambda p: p.http("/api/session", {"username": EMAIL, "password": MDP})[0] == 200,
-    "gitlab": lambda p: (
-        "access_token"
-        in p.http("/oauth/token", {"grant_type": "password", "username": "root", "password": MDP})[
-            1
-        ]
-    ),
+    "gitlab": _gitlab,
     "nextcloud": lambda p: (
         "<id>admin</id>"
         in p.http("/ocs/v1.php/cloud/user", basique=f"admin:{MDP}", **{"OCS-APIRequest": "true"})[1]
@@ -169,8 +190,122 @@ SQL = {
 }
 
 
+VIDER = {
+    "postgresql": f"{SQL['postgresql']} 'drop table t; create table apres (v int)'",
+    "mysql": f"{SQL['mysql']} 'drop table t; create table apres (v int)'",
+    "mariadb": f"{SQL['mariadb']} 'drop table t; create table apres (v int)'",
+    "mongodb": f"mongosh --quiet 'mongodb://app:{MDP}@127.0.0.1/app?authSource=admin' "
+    "--eval 'db.t.drop(); db.apres.insertOne({v: 1})'",
+}
+TABLES = {
+    "postgresql": f"{SQL['postgresql']} '\\dt'",
+    "mysql": f"{SQL['mysql']} 'show tables'",
+    "mariadb": f"{SQL['mariadb']} 'show tables'",
+    "mongodb": f"mongosh --quiet 'mongodb://app:{MDP}@127.0.0.1/app?authSource=admin' "
+    "--eval 'db.getCollectionNames()'",
+}
+
+
+def essayer_copie(pile: Pile, sv: m.ServiceProjet, lire: str) -> None:
+    """Copie, dégâts, restauration ; puis une copie illisible, qui ne doit rien changer."""
+    projet = m.Projet.model_construct(id="p", cible="vm")
+    secrets = {"motDePasse": MDP, "utilisateur": "app", "base": "app"}
+    dossier = f"{cb.DOSSIER}/{sv.id}"
+
+    def geste(quoi: str, fichier: str = "a.copie") -> str:
+        env = {"F": fichier, **cb._acces(sv, projet, secrets)}
+        sortie = sh(cb.script_hote(sv, "synelia", s.image_service(sv) or "", env, quoi))
+        assert cb._FAIT in sortie
+        return sortie
+
+    try:
+        assert "TAILLE " in geste(cb._COPIER) and "PRESENTE" in geste(cb._VERIFIER)
+        pile.exec(VIDER[sv.moteur])
+        geste(cb._RESTAURER)
+        assert TEMOIN in pile.exec(lire), "restauration sans les données"
+        assert "apres" not in pile.exec(TABLES[sv.moteur]), "la base n'a pas été vidée"
+
+        sh(f"cd {dossier} && echo abc >b.copie && sha256sum b.copie >b.copie.sha256")
+        try:
+            geste(cb._RESTAURER, "b.copie")
+        except RuntimeError as exc:
+            assert "retrouvé son état" in str(exc), exc
+        else:
+            raise AssertionError("copie illisible acceptée")
+        assert TEMOIN in pile.exec(lire), "état d'avant perdu"
+        sh(f"echo x >>{dossier}/a.copie")
+        assert "PRESENTE" not in geste(cb._VERIFIER)
+        geste(cb._SUPPRIMER)
+        assert not sh(f"ls {dossier} | grep a.copie || true")
+    finally:
+        sh(f"rm -rf {dossier}")
+
+
+async def essayer_objet(pile: Pile, sv: m.ServiceProjet, lire: str) -> None:
+    """Aller-retour par un vrai stockage objet, en tranches de 4 Mo, puis une copie modifiée là-bas."""
+    sv.statut = "running"
+    projet = m.Projet.model_construct(id="p", cible="vm")
+    secrets = {"motDePasse": MDP, "utilisateur": "app", "base": "app"}
+    ctx, s3 = SimpleNamespace(org_id="Org_1"), MinioReel()
+    dossier, bucket = f"{cb.DOSSIER}/{sv.id}", "sauvegardes-org-1"
+
+    async def hote(_ctx, _projet, script: str) -> str:
+        return sh(script)
+
+    depot_service = SimpleNamespace(secrets=AsyncMock(return_value=secrets))
+    with (
+        patch.object(cb, "TRANCHE", 4 * 1024**2),
+        patch.object(cb, "_ligne", AsyncMock(side_effect=[(sv, secrets, True)] * 2)),
+        patch.object(cb.hote_pve, "pilote_zone", AsyncMock(return_value=None)),
+        patch.object(s, "depot_projet", SimpleNamespace(obtenir=AsyncMock(return_value=projet))),
+        patch.object(s, "depot_service", depot_service),
+        patch.object(s, "image_courante", AsyncMock(return_value=s.image_service(sv))),
+        patch.object(s, "executer_sur_hote", hote),
+    ):
+        s3.supprimer_objets(bucket, f"{sv.id}/")  # restes d'un essai interrompu
+        dump = await cb.envoyer(ctx, sv, await cb.copier(ctx, sv))
+        tailles = s3.tailles_objets(bucket, f"{sv.id}/")
+        assert len(tailles) >= 3 and sum(tailles.values()) == dump["octets"], tailles
+        assert not sh(f"ls {dossier}"), "la copie est restée sur l'hôte"
+        assert await cb.presente(ctx, sv.id, dump)
+        cle = min(tailles)
+        contenu = s3.recuperer_objet(bucket, cle) or b""
+        assert TEMOIN.encode() not in contenu and contenu[:5] not in (b"PGDMP", b"\x1f\x8b\x08")
+
+        pile.exec(VIDER[sv.moteur])
+        await cb.restaurer(ctx, sv.id, dump)
+        assert TEMOIN in pile.exec(lire), "restauration sans les données"
+        assert not sh(f"ls {dossier}"), "la copie rapatriée est restée sur l'hôte"
+
+        s3.deposer_objet(bucket, cle, contenu[:-1] + b"?", "application/octet-stream")
+        try:
+            await cb.restaurer(ctx, sv.id, dump)
+        except (RuntimeError, AppError) as exc:
+            assert "abîmée" in str(exc), exc
+        else:
+            raise AssertionError("copie modifiée acceptée")
+        assert TEMOIN in pile.exec(lire), "la base a changé"
+        await cb.supprimer(ctx, sv.id, dump)
+        assert not s3.tailles_objets(bucket, f"{sv.id}/")
+        assert not await cb.presente(ctx, sv.id, dump)
+
+
+# De quoi remplir plusieurs tranches : du texte que la compression ne réduit pas.
+REMPLIR = {
+    "postgresql": f'{SQL["postgresql"]} "create table gros as select md5(random()::text) v '
+    'from generate_series(1, 700000)"',
+    "mysql": f"{SQL['mysql']} 'create table gros as with recursive n(i) as (select 1 union all "
+    "select i+1 from n where i<1000) select sha2(rand(),512) v from n a, n b limit 250000'",
+    "mariadb": f"{SQL['mariadb']} 'create table gros as select sha2(rand(),512) v "
+    "from seq_1_to_250000'",
+    "mongodb": f"mongosh --quiet 'mongodb://app:{MDP}@127.0.0.1/app?authSource=admin' --eval "
+    '\'const c = require("crypto"); for (let i = 0; i < 12; i++) '
+    "db.gros.insertOne({v: c.randomBytes(1000000)})'",
+}
+
+
 def essayer_base(moteur: str) -> str:
-    pile, _ = base(moteur, inst.VERSIONS[moteur])
+    pile, sv = base(moteur, inst.VERSIONS[moteur])
     try:
         duree = pile.lancer()
         if moteur == "redis":
@@ -188,6 +323,11 @@ def essayer_base(moteur: str) -> str:
         pile.exec(ecrire)
         pile.lancer()
         assert TEMOIN in pile.exec(lire), "données perdues à la recréation"
+        if moteur in cb.MOTEURS:
+            essayer_copie(pile, sv, lire)
+            if os.environ.get("SYNELIA_MINIO_URL_HOTES"):
+                pile.exec(REMPLIR[moteur])
+                asyncio.run(essayer_objet(pile, sv, lire))
         return f"{duree:.0f} s"
     finally:
         pile.retirer()

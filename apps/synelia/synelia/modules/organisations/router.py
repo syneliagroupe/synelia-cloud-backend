@@ -12,10 +12,17 @@ from synelia_kernel import erreurs
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
+from synelia.deps.rbac import traverser_organisations
+from synelia.modules.admin.service import prevenir_admins
 from synelia.modules.auth import service as auth
 from synelia.modules.organisations import service
 
-router = APIRouter(prefix="/organisations", tags=["Organisations"])
+router = APIRouter(
+    prefix="/organisations",
+    tags=["Organisations"],
+    dependencies=[Depends(traverser_organisations)],
+)
+ACCES_MAX_MIN = 8 * 60
 router_utilisateurs = APIRouter(prefix="/utilisateurs", tags=["Compte & organisation active"])
 
 
@@ -170,7 +177,11 @@ async def emprunter_identite_organisation(
         raise erreurs.interdit("Une clé d'API ne peut pas emprunter une identité.", code="cle_api")
     u = await ctx.session.get(Utilisateur, p.utilisateur_id)
     assert u is not None
-    duree = (corps.dureeMin or 30) * 60
+    if corps.dureeMin is not None and not 1 <= corps.dureeMin <= ACCES_MAX_MIN:
+        raise erreurs.validation(
+            "Un accès temporaire dure 8 heures au plus.", {"dureeMin": f"1 à {ACCES_MAX_MIN}"}
+        )
+    duree = corps.dureeMin * 60 if corps.dureeMin else ctx.reglages.emprunt_duree_s
     rep = await auth.ouvrir_session(
         ctx.session,
         u,
@@ -178,6 +189,7 @@ async def emprunter_identite_organisation(
         user_agent=ctx.entete("user-agent"),
         org_id=o.id,
         emprunt=True,
+        role=None if corps.ecriture else "read_only",
         duree_s=duree,
     )
     await journaliser(
@@ -193,6 +205,16 @@ async def emprunter_identite_organisation(
             "ecriture": bool(corps.ecriture),
             "dureeS": duree,
         },
+    )
+    await prevenir_admins(
+        ctx,
+        o.id,
+        "Un membre de l'équipe Synelia accède à votre organisation",
+        [
+            f"{u.nom} a ouvert un accès à {o.nom} pour {duree // 60} minutes.",
+            f"Motif : {corps.motif}",
+            "Cet accès est inscrit dans votre journal d'audit.",
+        ],
     )
     return rep
 
@@ -219,6 +241,17 @@ async def suspendre_organisation(
         org_id=o.id,
         details={"motif": corps.motif, "notifier": bool(corps.notifier)},
     )
+    if corps.notifier:
+        await prevenir_admins(
+            ctx,
+            o.id,
+            "L'accès à votre organisation est suspendu",
+            [
+                f"L'accès des membres de {o.nom} à Synelia Cloud est suspendu.",
+                f"Motif : {corps.motif}",
+                "Vos ressources continuent de tourner. Contactez le support Synelia pour rétablir l'accès.",
+            ],
+        )
     return await service.vers_contrat(ctx, o)
 
 

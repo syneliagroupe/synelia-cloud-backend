@@ -29,6 +29,8 @@ from typing import Any
 from synelia_kernel import erreurs
 from synelia_kernel.ids import jeton_opaque
 
+from synelia_openstack import courriel_dns
+
 ENV_HOTE = "SYNELIA_RELAIS_SMTP_HOTE"
 ENV_PORT = "SYNELIA_RELAIS_SMTP_PORT"
 
@@ -49,6 +51,10 @@ class RelaisSmtpSimule:
         mot_de_passe: str | None = None,
     ) -> dict[str, Any]:
         return {"envoye": True, "code": "250", "detail": "Message d'essai remis (simulé)."}
+
+    def verifier_domaine(self, domaine: str) -> dict[str, str]:
+        """SPF, DKIM et DMARC du domaine expéditeur."""
+        return {"spf": "valide", "dkim": "valide", "dmarc": "p=none"}
 
 
 class RelaisSmtpReel(RelaisSmtpSimule):
@@ -115,6 +121,9 @@ class RelaisSmtpReel(RelaisSmtpSimule):
             raise erreurs.amont_indisponible(
                 "relais_smtp", f"{self.hote}:{self.port} indisponible : {exc}"
             ) from exc
+
+    def verifier_domaine(self, domaine: str) -> dict[str, str]:
+        return courriel_dns.verifier(domaine)
 
 
 def choisir_relais_smtp() -> RelaisSmtpSimule:

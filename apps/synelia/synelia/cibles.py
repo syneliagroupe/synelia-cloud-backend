@@ -54,6 +54,14 @@ _CONNEXION = {
 _CATALOGUE = tuple(Gabarit(g["id"], g["nom"], g["vcpu"], g["ramGo"], g["diskGo"]) for g in GABARITS)
 
 
+async def exiger_espace(ctx: Contexte, espace_id: str) -> m.EspaceCloud:
+    """L'Espace où créer une ressource, à demander avant tout appel au socle : `cible_espace`
+    tolère un Espace introuvable (ressource orpheline à nettoyer) et suit son placement."""
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    return await depot_espaces.obtenir(ctx, espace_id)
+
+
 async def backend_de_l_espace(ctx: Contexte, espace_id: str) -> m.Backend | None:
     placements = await depot_placement.tous(ctx, filtre=lambda p: p.espaceId == espace_id)
     if not placements:
@@ -276,6 +284,10 @@ async def purger_travail(ctx: Contexte, travail: Travail, marque: str) -> None:
     """Supprime les serveurs marqués sur le socle où ce travail crée les siens : celui de son
     Espace, ou de la zone d'hébergement pour ce qui ne vit dans aucun Espace client."""
     ligne = await ctx.session.get(Ressource, travail.cible_id) if travail.cible_id else None
+    if espaces := (travail.contexte or {}).get("espacesEssai"):  # exercice de reprise
+        for e in espaces:
+            await supprimer_serveurs_marques(ctx, e, marque)
+        return
     espace_id = (travail.entree or {}).get("espaceId")
     if ligne is not None and not espace_id:
         espace_id = ligne.id if ligne.type == "espace" else (ligne.donnees or {}).get("espaceId")

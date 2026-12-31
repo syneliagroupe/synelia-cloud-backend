@@ -18,6 +18,7 @@ from synelia.cibles import pilote_espace
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import exiger_site, verifier_quota
 from synelia.modules.observabilite.mesures import series_ressource
+from synelia.modules.reseau.service import exiger_reseau
 from synelia.modules.vms import service
 from synelia.modules.vms.service import depot, instantane_depot, pilote_vm, reconcilier_statut
 from synelia.travaux import demarrer_travail
@@ -145,6 +146,8 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         ctx, corps.espaceId, corps.vcpu or 0, corps.ramGo or 0, corps.diskGo or 0
     )
     exiger_site(espace, corps.site)
+    if corps.reseauId:
+        await exiger_reseau(ctx, corps.espaceId, corps.reseauId)
     flavor, vcpu, ram_go, disk_go = await _specs(ctx, corps)
     image = await _image_par_id(ctx, corps.espaceId, corps.imageId)
     await depot.exiger_nom_libre(ctx, corps.nom, parent_id=corps.espaceId)
@@ -473,12 +476,27 @@ async def redimensionner_vm(
 async def creer_vms_en_lot(
     corps: m.VmLotCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
+    if corps.antiAffinite:
+        raise erreurs.non_porte(
+            "La répartition sur des hôtes distincts n'est pas proposée : retirez `antiAffinite`."
+        )
+    if any(mac.logicielsPreinstalles for mac in corps.machines):
+        raise erreurs.non_porte(
+            "Aucun logiciel n'est préinstallé : passez par un script d'amorçage (`cloudInit`)."
+        )
     total_vcpu = sum((mac.vcpu or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_ram = sum((mac.ramGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     total_disk = sum((mac.diskGo or 0) * (mac.quantite or 1) for mac in corps.machines)
     exiger_site(
         await verifier_quota(ctx, corps.espaceId, total_vcpu, total_ram, total_disk), corps.site
     )
+    if corps.reseauId:
+        await exiger_reseau(ctx, corps.espaceId, corps.reseauId)
+    noms = [n for mac in corps.machines for n in service.noms_lot(mac.nom, mac.quantite)]
+    if len(set(noms)) < len(noms):
+        raise erreurs.validation("Deux machines du lot portent le même nom.", {"machines": "Nom."})
+    for nom in noms:
+        await depot.exiger_nom_libre(ctx, nom, parent_id=corps.espaceId)
     p = await pilote_vm(ctx, corps.espaceId)
     images = {i.id for i in await p.images()}
     flore = {g.id: g for g in await p.gabarits()}

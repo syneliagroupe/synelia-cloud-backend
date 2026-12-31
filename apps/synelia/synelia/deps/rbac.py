@@ -35,12 +35,14 @@ def exige(
     Une clé d'API ne peut jamais dépasser sa portée déclarée."""
 
     async def _dep(ctx: Contexte = Depends(contexte)) -> Contexte:
-        if action is None:
-            return ctx
         p = ctx.principal
         assert p is not None
-        if p.cle_api_id and p.portee and action not in p.portee:
-            await _refuser(ctx, action, "Cette clé d'API n'a pas cette action dans sa portée.")
+        # Une lecture ouverte à tous les rôles reste une lecture : la clé doit la porter.
+        requise = action or "org.dashboard.view"
+        if p.cle_api_id and p.portee and requise not in p.portee:
+            await _refuser(ctx, requise, "Cette clé d'API n'a pas cette action dans sa portée.")
+        if action is None:
+            return ctx
         if p.est_admin_plateforme and p.org_id:
             return ctx
         if not rbac.autorise(p.role, action, lecture=lecture):
@@ -62,11 +64,17 @@ def exige_admin(action: str | None = None) -> Callable[..., Coroutine[Any, Any, 
             await _refuser(ctx, action, "Ce jeton n'a pas cette action dans sa portée.")
         if action and not rbac.autorise(p.role_equipe or p.role, action, lecture=True):
             await _refuser(ctx, action, rbac.message_refus(action))
-        # `/admin/**` traverse les organisations : scellée sur celle de la session, la RLS
-        # Postgres cachait à l'équipe les tickets, travaux et audits de tous les clients.
-        # Le ContextVar couvre les transactions suivantes de la requête, `poser` celle-ci.
-        rls.org_id_transaction.set(None)
-        await rls.poser(ctx.session, None)
+        await traverser_organisations(ctx)
         return ctx
 
     return _dep
+
+
+async def traverser_organisations(ctx: Contexte = Depends(contexte)) -> None:
+    """L'équipe Synelia traverse les organisations (`/admin/**`, `/organisations/**`) : scellée
+    sur celle de la session, la RLS Postgres lui cachait les lignes des autres clients et
+    refusait d'y écrire. Sans effet pour les membres d'une organisation cliente."""
+    if ctx.principal is not None and ctx.principal.est_admin_plateforme:
+        # Le ContextVar couvre les transactions suivantes de la requête, `poser` celle-ci.
+        rls.org_id_transaction.set(None)
+        await rls.poser(ctx.session, None)

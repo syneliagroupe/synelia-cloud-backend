@@ -91,10 +91,11 @@ async def etape(ctx: Contexte, travail: Travail, installation: str, index: int) 
     if type_ == "web_drive":
         hote = (await drive.depot.obtenir(ctx, id_)).hote
         hebergement_id = (await drive.depot.secrets(ctx, id_))["hebergement_id"]
+        await web.attendre_reponse(ctx, hebergement_id, hote)
     else:
         site = await web.depot_sites.obtenir(ctx, id_)
-        hote, hebergement_id = site.hote, site.hebergementId
-    await web.attendre_reponse(ctx, hebergement_id, hote)
+        hote = site.hote
+        await web.attendre_site(ctx, site)
     # Ici et non dans `terminer` : une publication ratée doit être défaite comme le reste.
     await _deleguer(ctx, travail, id_, installer.terminer)
     return f"{hote} répond"
@@ -112,19 +113,13 @@ async def retirer(ctx: Contexte, travail: Travail, installation: str) -> None:
 
 async def identifiants(ctx: Contexte, installe: m.SiteWeb | m.Drive) -> dict[str, str] | None:
     """Le compte administrateur né de l'installation, si l'application en crée un."""
-    if isinstance(installe, m.Drive):
-        s = await drive.depot.secrets(ctx, installe.id)
-        mdp, utilisateur, chemin = s.get("admin_mdp"), s.get("admin_utilisateur", "admin"), ""
-    elif installe.type == "prestashop":
-        mdp = (await web.depot_sites.secrets(ctx, installe.id)).get("mot_de_passe")
-        utilisateur = f"admin@{installe.hote}"
-        chemin = f"{web.dossier_admin_prestashop(installe.id)}/"
-    else:
-        return None
-    if not mdp:
+    if isinstance(installe, m.SiteWeb):
+        return await web.compte_admin_site(ctx, installe)
+    s = await drive.depot.secrets(ctx, installe.id)
+    if not s.get("admin_mdp"):
         return None
     return {
-        "utilisateur": utilisateur,
-        "motDePasse": mdp,
-        "url": f"https://{installe.hote}/{chemin}",
+        "utilisateur": s.get("admin_utilisateur", "admin"),
+        "motDePasse": s["admin_mdp"],
+        "url": f"https://{installe.hote}/",
     }

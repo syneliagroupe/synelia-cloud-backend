@@ -9,7 +9,7 @@ import re
 import shlex
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -25,10 +25,12 @@ from synelia_kernel.ids import nouvel_id, slug_court
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
+from synelia_openstack.k8s_workload import ETIQUETTE_ORG, ETIQUETTE_RESSOURCE
 from synelia_openstack.k8s_workload import obtenir as k8s
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 from synelia_openstack.ssh import SshReel, SshSimule
 
+from synelia import cron
 from synelia.cibles import purger_essai_precedent
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -132,6 +134,30 @@ async def besoin_projet(ctx: Contexte, projet: m.Projet) -> tuple[int, int, int]
         max(RAM_MINI_GO, math.ceil(sum(x.ramMo for x in r) / 1024 + 0.5)),
         max(20, 15 + sum(x.diskGo for x in r)),
     )
+
+
+async def machine_projet(ctx: Contexte, projet: m.Projet) -> tuple[int, int, int] | None:
+    """Taille facturée de la VM dédiée : celle de sa création ; `None` tant qu'elle n'existe pas."""
+    if projet.cible != "vm":
+        return None
+    sec = await depot_projet.secrets(ctx, projet.id)
+    if not (sec.get("vm_serveur_id") or sec.get("pve_hote_id")):
+        return None
+    # Les VM d'avant ces deux tailles : ce que leurs services demandent.
+    vcpu, _, disque = await besoin_projet(ctx, projet)
+    return (
+        int(sec.get("hote_vcpu") or vcpu),
+        int(sec.get("hote_ram_go") or RAM_MINI_GO),
+        int(sec.get("hote_disque_go") or disque),
+    )
+
+
+def taille_hote(vcpu: int, ram_go: int, disque_go: int) -> dict[str, str]:
+    return {
+        "hote_vcpu": str(vcpu),
+        "hote_ram_go": str(ram_go),
+        "hote_disque_go": str(disque_go),
+    }
 
 
 async def exiger_place(ctx: Contexte, projet: m.Projet, ajout: m.Ressources) -> None:
@@ -276,6 +302,7 @@ def construire_service_stack_vm(
     """`docker-compose.yml` (+ route Traefik si `hote`) pour un service de plus sur une VM de
     projet déjà en service — même patron que `web_hebergement.construire_site_stack`. Les
     volumes viennent de la `recette` d'un modèle ou d'une base ; un autre conteneur n'en a pas.
+    Une tâche planifiée ne redémarre pas d'elle-même : `commande_pose` lui donne son horaire.
 
     La mémoire est plafonnée ; le CPU est une part relative : un plafond supérieur aux cœurs de
     l'hôte ferait refuser le conteneur par Docker."""
@@ -289,7 +316,7 @@ def construire_service_stack_vm(
   {nom}:
     container_name: {nom}
     image: {_yaml(image)}
-    restart: unless-stopped
+    restart: {'"no"' if service.type == "cron" else "unless-stopped"}
     mem_limit: {service.ressources.ramMo}m
     cpu_shares: {min(max(2, int(service.ressources.cpu * 1024)), 262144)}
 {entree if recette.lancement else ""}{"    volumes:\n" + montages if montages else ""}\
@@ -327,6 +354,37 @@ networks:
           - url: "http://{nom}:{port}"
 """
     return compose, routage
+
+
+def horaire(service: m.ServiceProjet) -> str | None:
+    if service.type != "cron" or not service.cron or not service.cron.expression:
+        return None
+    return cron.normaliser(service.cron.expression)
+
+
+def fichier_cron(service_id: str) -> str:
+    return f"/etc/cron.d/synelia-{service_id}"
+
+
+def commande_pose(service: m.ServiceProjet) -> str:
+    (
+        """Met la pile en service, depuis son dossier. Une tâche planifiée est créée sans démarrer,
+    puis relancée par le `cron` de l'hôte : `docker start` ne fait rien si l'exécution d'avant
+    dure encore, et garde les journaux de toutes."""
+        ""
+    )
+    fichier = fichier_cron(service.id)
+    quand = horaire(service)
+    if not quand:
+        return f"rm -f {fichier}; docker compose up -d"
+    ligne = f"{quand} root docker start"
+    return (
+        "docker compose up --no-start && "
+        "{ command -v cron >/dev/null || "
+        "{ apt-get update -qq && apt-get install -y -qq cron; } >/dev/null; } && "
+        f"printf 'PATH=/usr/local/bin:/usr/bin:/bin\\n%s %s >/dev/null\\n' '{ligne}' "
+        f"{nom_conteneur_service_vm(service.id)} >{fichier}"
+    )
 
 
 async def _defaire_vm_projet_partielle(
@@ -450,7 +508,7 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # systématique sur les appels amont). Mêmes gardes ici.
     # Résolus hors de la boucle eux aussi : ce sont deux appels Nova (`images`, `gabarits`).
     image_id = await asyncio.to_thread(web_heb.image_ubuntu)
-    cpu, ram_go, _ = await besoin_projet(ctx, projet)
+    cpu, ram_go, disque_go = await besoin_projet(ctx, projet)
     gabarit_id = await asyncio.to_thread(gabarit_vm_projet, cpu, ram_go)
     srv = await asyncio.to_thread(
         amont_compute().creer_serveur,
@@ -470,7 +528,7 @@ async def _assurer_vm_projet(ctx: Contexte, projet: m.Projet) -> dict[str, Any]:
     # orpheline Nova invisible du projet (constaté en direct : Octavia immutable a fait
     # échouer `creer_pool` après une VM déjà créée, secrets jamais posés, VM jamais nettoyée).
     await depot_projet.definir_secrets(
-        ctx, projet.id, {"vm_serveur_id": srv["id"], "hote_ram_go": str(ram_go)}
+        ctx, projet.id, {"vm_serveur_id": srv["id"], **taille_hote(cpu, ram_go, disque_go)}
     )
     await ctx.session.commit()  # au-delà d'un échec : un arrêt du processus aussi
     ip_privee = (
@@ -636,7 +694,9 @@ async def _installer_service_vm(
             routage,
         )
     await asyncio.to_thread(_attendre_docker_pret, ssh, ip, cle_privee)
-    await asyncio.to_thread(ssh.executer, ip, cle_privee, f"cd {racine} && docker compose up -d")
+    await asyncio.to_thread(
+        ssh.executer, ip, cle_privee, f"cd {racine} && {commande_pose(service)}"
+    )
     if expose:
         # Idempotent : `projet_service.create` sert aussi démarrage/redémarrage (cf. router),
         # qui repasse ici à chaque fois — une règle L7 déjà posée ne doit pas en reposer une
@@ -680,13 +740,16 @@ async def _installer_service_pve(
         (route, routage) if routage else None,
         service.id,
         hote,
+        commande_pose(service),
     )
 
 
 async def _arreter_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
     if await hote_pve.pilote_zone(ctx, PiloteHote):
         racine = dossier_service_vm(service.id)
-        await hote_pve.executer(ctx, projet, f"cd {racine} && docker compose stop")
+        await hote_pve.executer(
+            ctx, projet, f"rm -f {fichier_cron(service.id)}; cd {racine} && docker compose stop"
+        )
         return
     secrets_projet = await depot_projet.secrets(ctx, projet.id)
     ip = secrets_projet.get("vm_ssh_ip")
@@ -698,7 +761,10 @@ async def _arreter_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m
         return
     racine = dossier_service_vm(service.id)
     await asyncio.to_thread(
-        amont_ssh().executer, ip, cle_privee, f"cd {racine} && docker compose stop"
+        amont_ssh().executer,
+        ip,
+        cle_privee,
+        f"rm -f {fichier_cron(service.id)}; cd {racine} && docker compose stop",
     )
 
 
@@ -751,6 +817,84 @@ async def journaux_service(
     return [x for x in lues if x]
 
 
+# ─────────────── Tâches planifiées ───────────────
+
+ATTENTE_EXECUTION_S = 1500  # sous la limite d'un script sur l'hôte ; au-delà la tâche continue
+
+
+def _date_docker(texte: str) -> datetime | None:
+    d = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", texte))
+    return d if d.year > 1 else None  # l'an 1 : jamais démarré, ou jamais fini
+
+
+async def etat_cron(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> m.Cron | None:
+    """Ce que l'hôte ou le cluster sait de la tâche : l'horaire réellement posé (celui de la
+    fiche n'y arrive qu'à la mise en service) et la dernière exécution."""
+    fiche = service.cron or m.Cron()
+    if fiche.expression:
+        fiche = fiche.model_copy(update={"lisible": web_heb.traduire_cron(fiche.expression)})
+    if not await image_courante(ctx, service):
+        return fiche
+    pose: str | None = None
+    debut = fin = code = None
+    if projet.cible in CIBLES_DOCKER:
+        conteneur = nom_conteneur_service_vm(service.id)
+        sortie = await executer_sur_hote(
+            ctx,
+            projet,
+            f'echo "h $(tail -n1 {fichier_cron(service.id)} 2>/dev/null)"\n'
+            "docker inspect -f 'e {{.State.StartedAt}} {{.State.FinishedAt}} {{.State.ExitCode}}' "
+            f"{conteneur} 2>/dev/null || true",
+        )
+        for ligne in sortie.splitlines():
+            genre, *mots = ligne.split()
+            if genre == "h" and len(mots) > 5:
+                pose = " ".join(mots[:5])
+            elif genre == "e" and len(mots) == 3:
+                debut, fin, code = _date_docker(mots[0]), _date_docker(mots[1]), int(mots[2])
+    else:
+        etat = await asyncio.to_thread(
+            k8s().etat_cron, namespace_projet(projet), nom_k8s_service(service)
+        )
+        pose, debut, fin, code = etat["horaire"], etat["debut"], etat["fin"], etat["code"]
+    finie = debut is not None and fin is not None and fin >= debut
+    return fiche.model_copy(
+        update={
+            "derniereExecution": debut,
+            "dureeS": round((fin - debut).total_seconds()) if finie and fin and debut else None,
+            "statut": ("ok" if code == 0 else "echec") if finie else None,
+            "prochaine": cron.prochaine(pose, maintenant()) if pose else None,
+        }
+    )
+
+
+@executeur("projet_service.execution")
+class ExecuteurServiceExecution(Executeur):
+    """Lance maintenant une tâche planifiée déjà en service et attend sa fin."""
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        service = await depot_service.obtenir(ctx, travail.cible_id or "")
+        projet = await depot_projet.obtenir(ctx, service.projetId)
+        if projet.cible in CIBLES_DOCKER:
+            conteneur = nom_conteneur_service_vm(service.id)
+            await executer_sur_hote(
+                ctx,
+                projet,
+                f"docker start {conteneur} >/dev/null || exit 1\n"
+                f"code=$(timeout {ATTENTE_EXECUTION_S} docker wait {conteneur}) || exit 0\n"
+                f'[ "$code" = 0 ] && exit 0\n'
+                'echo "La commande a rendu le code $code." >&2\n'
+                f"docker logs --tail 5 {conteneur} 2>&1 | cut -c1-200 >&2; exit 1",
+            )
+        else:
+            await asyncio.to_thread(
+                k8s().executer_cron,
+                namespace_projet(projet),
+                nom_k8s_service(service),
+                ATTENTE_EXECUTION_S,
+            )
+
+
 async def _supprimer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
     if await hote_pve.pilote_zone(ctx, PiloteHote):
         await hote_pve.retirer_route(ctx, service.id)
@@ -759,6 +903,7 @@ async def _supprimer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet:
             await hote_pve.executer(
                 ctx,
                 projet,
+                f"rm -f {fichier_cron(service.id)}; "
                 f"cd {racine} 2>/dev/null && docker compose down -v; "
                 f"{commande_retirer_images(service.id)}; rm -rf {racine} "
                 f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/service-{service.id}.yml",
@@ -786,7 +931,7 @@ async def _supprimer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet:
                 amont_ssh().executer,
                 ip,
                 cle_privee,
-                f"cd {racine} && docker compose down -v; "
+                f"rm -f {fichier_cron(service.id)}; cd {racine} && docker compose down -v; "
                 f"{commande_retirer_images(service.id)}; rm -rf {racine} "
                 f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/service-{service.id}.yml",
             )
@@ -955,7 +1100,10 @@ def utilisateur_base(nom_service: str) -> str:
 
 
 async def recette_service(ctx: Contexte, service: m.ServiceProjet) -> Recette:
-    return Recette.lire((await depot_service.secrets(ctx, service.id)).get("recette"))
+    recette = Recette.lire((await depot_service.secrets(ctx, service.id)).get("recette"))
+    if service.type == "cron" and service.cron and service.cron.commande:
+        recette = replace(recette, lancement=("/bin/sh", "-c", service.cron.commande))
+    return recette
 
 
 async def variables_service(ctx: Contexte, service_id: str) -> list[m.VariableEnvironnement]:
@@ -994,6 +1142,12 @@ async def env_service(
             env[v.cle] = v.valeur
     if portee == "runtime" and service.type == "base" and service.moteur:
         env |= env_base(service, await depot_service.secrets(ctx, service.id))
+    if portee == "runtime" and service.type == "worker" and service.file:
+        # Seul le code du client sait lire une file à plusieurs : on lui dit ce qui est réglé.
+        if service.file.nom:
+            env.setdefault("WORKER_QUEUE", service.file.nom)
+        if service.file.concurrence:
+            env.setdefault("WORKER_CONCURRENCY", str(service.file.concurrence))
     return env
 
 
@@ -1084,6 +1238,11 @@ async def _appliquer_service_k8s(
         disque_go=service.ressources.diskGo,
         lancement=list(recette.lancement),
         gid=recette.gid,
+        planification=horaire(service),
+        # Même réserve que la sonde pour une base sans volume.
+        etiquettes={ETIQUETTE_ORG: ctx.org_id, ETIQUETTE_RESSOURCE: service.id}
+        if service.type != "base" or recette.volumes
+        else None,
     )
     if service.type == "cron":  # une commande planifiée se termine, c'est normal
         return image
@@ -1183,6 +1342,43 @@ def valider_chemin(chemin: str | None) -> None:
         raise erreurs.validation("Chemin invalide : il commence par « / ».", {"chemin": chemin})
 
 
+def redirections(
+    projet: m.Projet, hote: str, demandees: list[m.Redirection1] | None
+) -> list[m.Redirection] | None:
+    """D'un chemin de ce domaine vers un autre chemin ou une adresse complète. Un autre nom
+    d'hôte n'arrive ici que s'il est lui-même déclaré comme domaine."""
+    if not demandees:
+        return demandees if demandees is None else []
+    if projet.cible not in CIBLES_DOCKER:
+        raise erreurs.non_porte(
+            "Les redirections n'existent pas encore pour un projet sur Kubernetes : "
+            "faites-les dans l'application.",
+            "redirections",
+        )
+    lues = [m.Redirection(de=r.de or "", vers=r.vers or "", code=r.code or 301) for r in demandees]
+    for r in lues:
+        externe = re.fullmatch(r"https?://[A-Za-z0-9.-]+(:\d+)?(/[^\s\"'`$<>\\]*)?", r.vers)
+        if not r.de.startswith("/") or not (r.vers.startswith("/") or externe):
+            raise erreurs.validation(
+                "Une redirection part d'un chemin de ce domaine (« /ancien ») vers un chemin ou "
+                "une adresse complète.",
+                {"redirections": f"{r.de} → {r.vers}"},
+            )
+        valider_chemin(r.de)
+        if not externe:
+            valider_chemin(r.vers)
+        cible = r.vers.split("://", 1)[-1] if externe else hote + r.vers
+        if cible.rstrip("/").lower() == (hote + r.de).rstrip("/").lower():
+            raise erreurs.validation(
+                "Cette redirection tournerait en rond.", {"redirections": r.de}
+            )
+    if len({r.de.rstrip("/") for r in lues}) < len(lues):
+        raise erreurs.validation(
+            "Un même chemin est redirigé deux fois.", {"redirections": "doublon"}
+        )
+    return lues
+
+
 def _route_domaine(d: m.DomaineApplicatif) -> str:
     return f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/domaine-{d.id}.yml"
 
@@ -1205,6 +1401,22 @@ async def _brancher_domaine_docker(
         routeur["middlewares"] = [ident]
         en_tete = {"customRequestHeaders": {"X-Forwarded-Proto": "https"}}
         route["middlewares"] = {ident: {"headers": en_tete}}
+    for i, r in enumerate(d.redirections or []):
+        if not r.de.startswith("/"):
+            continue  # fiche d'avant la vérification
+        de = r.de.rstrip("/")
+        vers = r.vers if "://" in r.vers else f"http{'s' if d.https else ''}://{d.hote}{r.vers}"
+        # Un routeur à part : le chemin quitté peut être hors de celui que sert le domaine.
+        route["routers"][f"{ident}-r{i}"] = {
+            "rule": f"Host(`{d.hote}`) && (Path(`{de}/`)" + (f" || Path(`{de}`))" if de else ")"),
+            "entryPoints": ["web"],
+            "service": ident,
+            "priority": 10000,
+            "middlewares": [f"{ident}-r{i}"],
+        }
+        route.setdefault("middlewares", {})[f"{ident}-r{i}"] = {
+            "redirectRegex": {"regex": ".*", "replacement": vers, "permanent": r.code == 301}
+        }
     # Traefik lit le YAML, dont le JSON est un sous-ensemble : rien à citer à la main.
     contenu = shlex.quote(json.dumps({"http": route}))
     await executer_sur_hote(ctx, projet, f"printf %s {contenu} > {_route_domaine(d)}")
@@ -1415,6 +1627,7 @@ async def arreter_service(ctx: Contexte, service: m.ServiceProjet, projet: m.Pro
             nom_k8s_service(service),
             image,
             replicas=0,
+            planification=horaire(service),
         )
     await depot_service.definir_statut(ctx, service.id, "stopped")
 

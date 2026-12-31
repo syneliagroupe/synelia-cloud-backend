@@ -969,12 +969,24 @@ async def publier_hote(ctx: Contexte, hebergement_id: str, hote: str) -> None:
     await asyncio.to_thread(entree_dev01.publier_site_web, hote, ip)
 
 
-async def attendre_reponse(ctx: Contexte, hebergement_id: str, hote: str) -> None:
+async def attendre_site(ctx: Contexte, site: m.SiteWeb) -> None:
+    """PrestaShop peut servir son accueil après une installation interrompue, sans compte
+    administrateur : son administration doit répondre aussi."""
+    chemins = [""]
+    if application_pour_site(site.type, site.hote) == "prestashop":
+        chemins.append(f"{dossier_admin_prestashop(site.id)}/")
+    await attendre_reponse(ctx, site.hebergementId, site.hote, *chemins)
+
+
+async def attendre_reponse(ctx: Contexte, hebergement_id: str, hote: str, *chemins: str) -> None:
     """Attend que l'application réponde vraiment sur son VPS, à travers sa route Traefik. Dix
     minutes : PrestaShop et Nextcloud s'installent au premier démarrage. Une page 4xx/5xx est
     un échec : `docker compose up` réussit aussi quand l'application, elle, ne marche pas."""
     vps = await acces_vps(ctx, hebergement_id)
-    commande = f"curl -fsS -o /dev/null -m 20 -H {shlex.quote(f'Host: {hote}')} http://127.0.0.1/"
+    commande = " && ".join(
+        f"curl -fsS -o /dev/null -m 20 -H {shlex.quote(f'Host: {hote}')} http://127.0.0.1/{chemin}"
+        for chemin in chemins or ("",)
+    )
     for _ in range(60):
         try:
             await vps.executer(commande)
@@ -1934,6 +1946,24 @@ def dossier_admin_prestashop(site_id: str) -> str:
     return f"admin-{_slug_site(site_id)}"
 
 
+async def compte_admin_site(ctx: Contexte, site: m.SiteWeb) -> dict[str, str] | None:
+    """Le compte administrateur né de l'installation (voir `construire_site_stack`). `None` quand
+    l'application fait créer ce compte à la première visite."""
+    utilisateur, chemin = {
+        "prestashop": (f"admin@{site.hote}", f"{dossier_admin_prestashop(site.id)}/"),
+        "dolibarr": ("admin", ""),
+        "moodle": ("admin", "login/index.php"),
+    }.get(application_pour_site(site.type, site.hote), (None, ""))
+    mdp = (await depot_sites.secrets(ctx, site.id)).get("mot_de_passe")
+    if not utilisateur or not mdp:
+        return None
+    return {
+        "utilisateur": utilisateur,
+        "motDePasse": mdp,
+        "url": f"https://{site.hote}/{chemin}",
+    }
+
+
 def _bookstack_app_key(secret: str) -> str:
     import base64
     import hashlib
@@ -2745,7 +2775,12 @@ class ExecuteurSiteInstaller(Executeur):
         if index == 0:
             hebergement = await depot.obtenir(ctx, site.hebergementId)
             application = application_pour_site(site.type, site.hote)
-            mdp = jeton_opaque(16)
+            # Gardé avant de poser : une reprise qui en tirerait un autre laisserait la base et le
+            # compte administrateur avec un mot de passe que personne ne connaît.
+            mdp = (await depot_sites.secrets(ctx, site.id)).get("mot_de_passe") or jeton_opaque(16)
+            await depot_sites.definir_secrets(
+                ctx, site.id, {"application": application, "mot_de_passe": mdp}
+            )
             compose, routage, fichiers = construire_site_stack(
                 application, site.hote, site.phpVersion, mdp, site.id
             )
@@ -2760,9 +2795,6 @@ class ExecuteurSiteInstaller(Executeur):
                 await vps.executer(
                     f"chown -R 1000:1000 {_RACINE_SITES}/{site.id}/www 2>/dev/null || true"
                 )
-            await depot_sites.definir_secrets(
-                ctx, site.id, {"application": application, "mot_de_passe": mdp}
-            )
             c = dict(travail.contexte)
             c["application"] = application
             travail.contexte = c
@@ -2772,6 +2804,9 @@ class ExecuteurSiteInstaller(Executeur):
             await depot_sites.definir_secrets(ctx, site.id, {"lb_policy_id": policy_id})
             travail.contexte = {**travail.contexte, "lb_policy_id": policy_id}
             return f"Domaine {site.hote} routé sur le load balancer partagé"
+        if index == 3:
+            await attendre_site(ctx, site)
+            return f"{site.hote} répond"
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
@@ -2846,25 +2881,12 @@ class ExecuteurBaseImport(Executeur):
 @executeur("tache.execution")
 class ExecuteurTacheExecution(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        from synelia.modules.web_hebergement import taches
+
+        # La commande qui échoue n'est pas une panne : la tâche passe en « échec », le travail
+        # aboutit. Un serveur injoignable, lui, fait échouer le travail.
         t = await depot_taches.obtenir(ctx, travail.cible_id or "")
-        debut = maintenant()
-        statut = "ok"
-        try:
-            # Avant ce correctif : `t.commande` n'était jamais exécutée, la tâche se
-            # marquait `ok` sans que rien ne tourne réellement sur le VPS — faux succès
-            # silencieux. `executer_commande_vps` garde la même discipline que partout
-            # ailleurs (no-op simulé, 424 franc en réel si le VPS n'est pas joignable).
-            await executer_commande_vps(ctx, t.hebergementId, t.commande)
-        except Exception:  # noqa: BLE001 — une tâche cron qui échoue n'est pas une panne API
-            statut = "echec"
-        duree_s = max(1, int((maintenant() - debut).total_seconds()))
-        await depot_taches.remplacer(
-            ctx,
-            t.id,
-            t.model_copy(
-                update={"derniereExecution": maintenant(), "statut": statut, "dureeS": duree_s}
-            ),
-        )
+        await depot_taches.remplacer(ctx, t.id, await taches.executer(ctx, t))
 
 
 async def depot_enfants(ctx: Contexte, hebergement_id: str) -> None:

@@ -112,7 +112,7 @@ async def essai(app: Any) -> None:
     }
     serveurs = 3 if HA else 1
     t = await faire("POST", "/kubernetes", json=corps)
-    dire("étapes :", [(e["nom"], e.get("detail") or e.get("message")) for e in t["etapes"]])
+    dire("étapes :", [(e["nom"], e.get("detail") or e.get("message")) for e in t["taches"]])
     cl = await cluster()
     fiche = f"/kubernetes/{cl['id']}"
     assert cl["statut"] == "running" and cl["version"] == DEPART, cl

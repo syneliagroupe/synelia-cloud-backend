@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -381,6 +382,25 @@ async def test_releves_conserves_pour_l_historique(client_org, cpu, monkeypatch)
     )
 
 
+async def test_courbes_completees_par_le_point_du_moment():
+    """Un répartiteur Proxmox : trafic historisé par le socle, requêtes lues à l'instant."""
+    from synelia_fournisseurs import SpecMesure
+
+    class Pilote:
+        portees = {"lb": frozenset({"reseau_entrant", "rps"})}
+
+        async def historique(self, spec, fenetre):
+            return {"reseau_entrant": [(0.0, 1.0), (3600.0, 2.0)]}
+
+        async def releve(self, spec):
+            return {"reseau_entrant": 9.0, "rps": 12.5}
+
+    c = mesures.Mesurable("lb", "load_balancer", "lb", SpecMesure("lb", "pve/1"), Pilote())
+    points = {s.metrique: [p.valeur for p in s.points] for s in await mesures.series(c, "24h")}
+    assert points["reseau_entrant"] == [1.0, 2.0] and points["rps"] == [12.5]
+    assert points["latence_p95"] == []
+
+
 # ── événements, journaux, métriques ──────────────────────────────────────────
 async def test_evenements_supervision(client_org):
     await _vm(client_org)
@@ -399,7 +419,31 @@ async def test_journaux(client_org):
     assert r.status_code == 200, r.text
     corps = r.json()
     assert isinstance(corps["lignes"], list)
-    assert "lienVictoriaLogs" in corps
+    assert corps.get("lienVictoriaLogs") is None  # la console montre toute la plateforme
+
+    r = await client_org.get("/v1/observabilite/journaux", params={"ressourceId": "vm-demo-web"})
+    assert r.status_code == 404, r.text
+    r = await client_org.get("/v1/observabilite/journaux", params={"niveau": "ERROR or *"})
+    assert r.status_code == 422, r.text
+
+
+async def test_journaux_bornes_a_l_organisation(client_org, monkeypatch):
+    envois = []
+
+    class Journaux:
+        def lien_logs(self, _):
+            return "x"
+
+        def extrait_logs(self, org_id, *_):
+            envois.append(org_id)
+            return [
+                {"ts": "2026-12-31T10:00:00Z", "niveau": "ERROR", "source": "s", "message": "m"}
+            ] * 21
+
+    monkeypatch.setattr(sys.modules["synelia.modules.observabilite.router"], "_victoria", Journaux)
+    r = await client_org.get("/v1/observabilite/journaux")
+    assert r.status_code == 200 and r.json()["tronque"] and len(r.json()["lignes"]) == 20
+    assert envois == [client_org.headers["X-Organisation-Id"]]
 
 
 async def test_metriques_sans_ressource_ni_tuile_a_zero(client_org):

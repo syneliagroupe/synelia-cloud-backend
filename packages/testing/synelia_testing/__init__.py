@@ -241,6 +241,16 @@ class ClientApi(httpx.AsyncClient):
         return corps
 
 
+async def ouvrir_acces(client, org_id: str, *, ecriture: bool = True) -> dict[str, Any]:
+    """L'équipe Synelia ouvre un accès temporaire à une organisation dont elle n'est pas membre."""
+    r = await client.post(
+        f"/v1/organisations/{org_id}/emprunt-identite",
+        json={"motif": "test", "ecriture": ecriture},
+    )
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
 CODE_VERIFICATION_TEST = "123456"
 
 

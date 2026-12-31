@@ -227,6 +227,99 @@ async def test_cycle_facture_une_fois_le_mois_precedent(auto, courriels):
     assert c["statut"] == "termine" and c["facturesEmises"] == len(factures)
 
 
+@pytest.mark.parametrize("espace_supprime", [False, True])
+async def test_avance_deduite_des_factures(auto, courriels, monkeypatch, espace_supprime):
+    """Premier mois partiel couvert, reste reporté sur la facture suivante, même si l'Espace payé
+    d'avance n'existe plus. Chaque franc ne sert qu'une fois."""
+    from types import SimpleNamespace
+
+    from synelia.modules.facturation import avance, paystack, service
+
+    usage = {"2026-12": 10_000, "2027-01": 50_000}
+    vraie = metrologie.consommation
+
+    async def _consommation(ctx, periode, *a, **k):
+        cons = await vraie(ctx, periode, *a, **k)
+        ht = usage[periode] if ctx.org_id in (org, autre) else 0
+        return {**cons, "total": ht, "postes": [dict.fromkeys(metrologie.FAMILLES, 1)]}
+
+    monkeypatch.setattr(metrologie, "consommation", _consommation)
+    org = await _org("Avance", tenant_plan=None, cree_le=_le(2026, 12, 20))
+    autre = await _org("Sans avance", tenant_plan=None)
+    espace = nouvel_id()
+    async with fabrique()() as s:
+        ctx = SimpleNamespace(session=s)
+        await service.crediter(ctx, org, "Prépaiement Paystack", 53_100)
+        await service.crediter(
+            ctx, org, "Paiement facture SYN-1", 999
+        )  # un règlement, pas un solde
+        s.add(Ressource(id=espace, org_id=org, type="espace", nom="EC-ABJ-01", donnees={}))
+        retenue = service.Ecriture(
+            id=nouvel_id(), orgId=org, libelle="Avance", type=avance.RETENUE, montant=53_100
+        ).model_dump()
+        s.add(
+            Ressource(
+                id=retenue["id"], org_id=org, type="ecriture", parent_id=espace, donnees=retenue
+            )
+        )
+        await s.commit()
+
+    async def etat() -> tuple[int, int]:
+        """(solde, part encore réservée à l'Espace)"""
+        async with fabrique()() as s:
+            ctx = paystack._ContexteService(session=s, reglages=reglages(), org_id_force=org)
+            reserve = (await s.get(Ressource, retenue["id"])).donnees["montant"]
+            return await service.solde_credit(ctx), reserve
+
+    await _passer(_le(2026, 12, 31, 14))
+    [t] = [t for t in await _passer(_le(2027, 1, 1, 2)) if t.type == "facturation.cycle"]
+    f = {f["orgId"]: f for f in await _factures("2026-12")}
+    assert (f[org]["sousTotal"], f[org]["total"], f[org]["avanceDeduite"]) == (
+        10_000,
+        11_800,
+        11_800,
+    )
+    assert (f[org]["statut"], f[org]["moyen"]) == ("payee", "prepaye")
+    assert cycle._annonce(f[org]).endswith("Vous n'avez rien à payer.")
+    assert "avanceDeduite" not in f[autre] and f[autre]["statut"] == "emise"
+    assert await etat() == (41_300, 41_300)
+
+    # Rejouer le cycle ne déduit pas une seconde fois.
+    async with fabrique()() as s:
+        await s.execute(update(Travail).where(Travail.id == t.id).values(statut="running"))
+        if espace_supprime:
+            await s.execute(
+                update(Ressource).where(Ressource.id == espace).values(supprime_le=maintenant())
+            )
+        await s.commit()
+    await local.executer_un(t.id)
+    assert await etat() == (41_300, 41_300)
+
+    await _passer(_le(2027, 2, 1, 2))
+    f = {f["orgId"]: f for f in await _factures("2027-01")}[org]
+    # L'horloge simulée a pu dépasser l'échéance : due, relancée ou non.
+    assert (f["total"], f["avanceDeduite"]) == (59_000, 41_300) and f["statut"] != "payee"
+    assert "Net à payer : 17700 XOF." in cycle._annonce(f)
+    assert await etat() == (0, 41_300 if espace_supprime else 0)
+
+    async with fabrique()() as s:
+        ctx = paystack._ContexteService(session=s, reglages=reglages(), org_id_force=org)
+        contenu = (await service.pdf_facture(ctx, f["id"]))[1]
+        assert b"-41 300 FCFA" in contenu and b"17 700 FCFA" in contenu
+
+    # Seul le net solde la facture.
+    async def payer(montant: int) -> bool:
+        ref = paystack.generer_reference(org, f["id"])
+        return await paystack.enregistrer_paiement(
+            org, f["id"], montant, moyen="carte", reference=ref
+        )
+
+    assert not await payer(59_000)
+    assert await payer(17_700)
+    assert {f["orgId"]: f for f in await _factures("2027-01")}[org]["statut"] == "payee"
+    assert (await etat())[0] == 0
+
+
 async def test_cycle_rattrape_un_mois_manque(auto, courriels):
     a = await _org("Alpha")
     await _passer(_le(2026, 9, 20))
@@ -494,6 +587,71 @@ async def test_releve_trafic_sans_le_facturer_et_bases_facturees(client, monkeyp
     assert par_jour["2026-09-10"]["egressGo"] == 3 and "egressGo" not in par_jour["2026-09-12"]
     apercu = await planification.apercu(_le(2026, 9, 20))
     assert any(x.endswith(" : 3.5 Go") for x in apercu)
+
+
+async def test_projet_sur_sa_machine_drive_et_gabarits(client):
+    """La machine d'un projet se paie à sa taille de création, sans ses services ; un Drive au
+    siège souscrit ; un gabarit s'affiche au prix facturé."""
+    from synelia.modules.projets.service import depot_projet, depot_service, taille_hote
+    from synelia.modules.web_drive.service import construire_drive
+    from synelia.modules.web_drive.service import depot as depot_drive
+
+    async with fabrique()() as s:
+        ctx = contexte_travail(s, Travail(id="x", type="x", org_id=client.org_id, contexte={}))
+
+        async def cout() -> int:
+            return sum(p[f] for p in await metrologie.postes(ctx) for f in metrologie.FAMILLES)
+
+        depart = await cout()
+        projet = m.Projet.model_validate(
+            {
+                "id": nouvel_id(),
+                "nom": "Dédié",
+                "description": "",
+                "icone": "",
+                "espaceId": "espace-test",
+                "cree": maintenant(),
+                "environnements": ["production"],
+                "etiquettes": [],
+                "clusterId": "",
+                "variables": [],
+                "cible": "vm",
+            }
+        )
+        await depot_projet.creer(ctx, projet)
+        assert await cout() == depart  # pas encore de machine
+        await depot_projet.definir_secrets(
+            ctx, projet.id, {"pve_hote_id": "h1", **taille_hote(4, 8, 60)}
+        )
+        service = m.ServiceProjet(
+            id=nouvel_id(),
+            projetId=projet.id,
+            nom="web",
+            type="application",
+            environnement="production",
+            statut="running",
+            ressources=m.Ressources(cpu=2, ramMo=4096, diskGo=30),
+            emplacement=m.Emplacement1(site="ABJ", backend="openstack-abj"),
+            derniereMaj=maintenant(),
+            coutMensuel=0,
+            sieges=m.Sieges(attribues=0, souscrits=0),
+            portConteneur=80,
+        )
+        await depot_service.creer(ctx, service, parent_id=projet.id)
+        machine = metrologie.mensuel(4, 8, 60)
+        assert await cout() - depart == pytest.approx(machine, abs=2)
+
+        drive = construire_drive("facture.test", "pro", 12)
+        await depot_drive.creer(ctx, drive)
+        assert await cout() - depart == pytest.approx(machine, abs=2)  # pas encore livré
+        await depot_drive.modifier(ctx, drive.id, {"actif": True})
+        assert await cout() - depart == pytest.approx(machine + 12 * 1000, abs=2)
+        await s.commit()
+
+    r = await client.get("/v1/projets/synthese")
+    assert r.json()["coutMensuel"] >= machine
+    for g in (await client.get("/v1/catalogue/gabarits")).json():
+        assert g["prixMensuel"] == metrologie.mensuel(g["vcpu"], g["ramGo"], g["diskGo"])
 
 
 async def test_ventilation_suit_l_usage_releve(client):

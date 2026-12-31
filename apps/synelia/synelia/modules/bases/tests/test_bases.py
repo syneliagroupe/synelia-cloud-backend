@@ -566,3 +566,15 @@ def test_reglages_sans_injection_et_etat_relu():
     assert e == inst.Etat(2, "a", "echec", True, 5, "Plus de place.")
     assert inst.recule("16.4", "15") and not inst.recule("16.4", "16")
     assert inst.est_majeure("mysql", "8.0", "8.4") and not inst.est_majeure("redis", "7.2", "7.4")
+
+
+async def test_creation_refuse_une_version_mal_ecrite(client_org):
+    corps = {
+        "espaceId": await _espace(client_org),
+        "nom": "version-libre",
+        "moteur": "postgresql",
+        "version": "16 --privileged",
+        "palier": "s1",
+    }
+    r = await client_org.post("/v1/bases", json=corps)
+    assert r.status_code == 422 and "version" in r.json()["champs"], r.text

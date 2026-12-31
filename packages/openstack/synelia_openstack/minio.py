@@ -23,13 +23,16 @@ import os
 import secrets
 import subprocess
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from synelia_kernel import erreurs
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
 ENV_URL = "SYNELIA_MINIO_URL"
+# L'adresse du même stockage vue des hôtes de projets et des clusters, qui ne sont pas sur le réseau
+# de l'API. Sans elle, les copies des bases de projet restent sur l'hébergement du projet.
+ENV_URL_HOTES = "SYNELIA_MINIO_URL_HOTES"
 ENV_ROOT_USER = "SYNELIA_MINIO_ROOT_USER"
 ENV_ROOT_PASSWORD = "SYNELIA_MINIO_ROOT_PASSWORD"
 # Second site : une autre instance S3, joignable depuis la première.
@@ -48,7 +51,7 @@ _ACTIONS_PAR_DROITS = {
 }
 
 
-def _client_s3(url: str, utilisateur: str, mot_de_passe: str):
+def _client_s3(url: str, utilisateur: str, mot_de_passe: str, region: str | None = None):
     from minio import Minio  # import paresseux : dépendance non nécessaire en simulé
 
     return Minio(
@@ -56,6 +59,7 @@ def _client_s3(url: str, utilisateur: str, mot_de_passe: str):
         access_key=utilisateur,
         secret_key=mot_de_passe,
         secure=url.startswith("https://"),
+        region=region,
     )
 
 
@@ -100,6 +104,8 @@ def _premiere_retention(client, nom: str, versions: list) -> datetime | None:
 
 
 class MinioSimule:
+    est_reel = False
+
     # Stockage en mémoire du processus, partagé entre toutes les instances (chaque appelant
     # recrée un `MinioSimule()` via `choisir_minio()`) : suffisant pour qu'un job simulé écrive
     # un objet et qu'une route de téléchargement le relise ensuite dans le même processus.
@@ -139,6 +145,16 @@ class MinioSimule:
     def recuperer_objet(self, bucket: str, cle: str) -> bytes | None:
         return MinioSimule._OBJETS.get((bucket, cle))
 
+    def adresse_signee(self, methode: str, bucket: str, cle: str) -> str:
+        """Une adresse qui permet, deux heures durant, `GET` ou `PUT` sur ce seul objet."""
+        return f"https://obj.synelia.cloud/{bucket}/{cle}"
+
+    def tailles_objets(self, bucket: str, prefixe: str) -> dict[str, int]:
+        return {}
+
+    def supprimer_objets(self, bucket: str, prefixe: str) -> None:
+        return None
+
     def usage(self, nom: str) -> dict[str, Any]:
         return {"taille_go": 0.0, "objets": 0, "requetes": 0, "egress_go": 0.0}
 
@@ -154,6 +170,8 @@ class MinioSimule:
 
 
 class MinioReel(MinioSimule):
+    est_reel = True
+
     def __init__(self) -> None:
         self.url = os.environ[ENV_URL].rstrip("/")
         self.root_user = os.environ.get(ENV_ROOT_USER, "")
@@ -359,6 +377,34 @@ class MinioReel(MinioSimule):
         finally:
             reponse.close()
             reponse.release_conn()
+
+    def adresse_signee(self, methode: str, bucket: str, cle: str) -> str:
+        """Signée hors ligne : l'hôte fait partie de la signature, et l'API ne joint pas forcément
+        cette adresse. ponytail: région par défaut de MinIO et RustFS, un réglage si elle change."""
+        client = _client_s3(
+            os.environ[ENV_URL_HOTES].rstrip("/"), self.root_user, self.root_password, "us-east-1"
+        )
+        return client.get_presigned_url(methode, bucket, cle, expires=timedelta(hours=2))
+
+    def tailles_objets(self, bucket: str, prefixe: str) -> dict[str, int]:
+        c = self._client()
+        try:
+            if not c.bucket_exists(bucket):
+                return {}
+            return {
+                o.object_name: o.size or 0
+                for o in c.list_objects(bucket, prefix=prefixe, recursive=True)
+            }
+        except Exception as exc:  # noqa: BLE001
+            raise erreurs.amont_indisponible("minio", str(exc)) from exc
+
+    def supprimer_objets(self, bucket: str, prefixe: str) -> None:
+        c = self._client()
+        for cle in self.tailles_objets(bucket, prefixe):
+            try:
+                c.remove_object(bucket, cle)
+            except Exception as exc:  # noqa: BLE001
+                raise erreurs.amont_indisponible("minio", str(exc)) from exc
 
     # ── IAM (utilisateurs, policies) via `mc admin` ou RustFS `rc` (symlink `mc`) ──
     def _config_dir(self) -> str:

@@ -17,6 +17,8 @@ import httpx
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 
+from synelia_openstack import courriel_dns
+
 ENV_URL = "SYNELIA_ZIMBRA_URL"
 ENV_USER = "SYNELIA_ZIMBRA_ADMIN_USER"
 ENV_PASSWORD = "SYNELIA_ZIMBRA_ADMIN_PASSWORD"
@@ -62,10 +64,7 @@ class ZimbraSimule:
             "spf": "valide",
             "dkim": "valide",
             "dmarc": "v=DMARC1; p=none; rua=mailto:dmarc@synelia.cloud",
-            "enregistrements": [
-                {"type": "TXT", "nom": f"_dmarc.{domaine}", "valeur": "v=DMARC1; p=none"},
-                {"type": "TXT", "nom": domaine, "valeur": "v=spf1 include:_spf.synelia.cloud ~all"},
-            ],
+            "enregistrements": courriel_dns.a_publier(domaine),
         }
 
     def ouvrir_webmail(self, adresse: str | None) -> str:
@@ -228,20 +227,14 @@ class ZimbraReel(ZimbraSimule):
         return None
 
     def verifier_authentification(self, domaine: str) -> dict[str, Any]:
-        if not self._domaine_id(domaine):
-            return super().verifier_authentification(domaine)
-        # Zimbra OSE ne calcule pas SPF/DKIM/DMARC automatiquement à la création du domaine
-        # (nécessite `zmprov generateDomainSignature` + publication DNS manuelle) : on renvoie
-        # les enregistrements attendus à créer plutôt qu'un statut inventé.
-        return {
-            "spf": "absent",
-            "dkim": "absent",
-            "dmarc": "",
-            "enregistrements": [
-                {"type": "TXT", "nom": f"_dmarc.{domaine}", "valeur": "v=DMARC1; p=none"},
-                {"type": "TXT", "nom": domaine, "valeur": "v=spf1 include:_spf.synelia.cloud ~all"},
-            ],
-        }
+        # Zimbra OSE ne publie rien à la création du domaine : seul le DNS dit ce qui est en place.
+        try:
+            etat = courriel_dns.verifier(domaine)
+        except courriel_dns.DNSException as e:
+            raise erreurs.amont_indisponible(
+                "dns", "Le DNS ne répond pas : réessayez dans un instant."
+            ) from e
+        return {**etat, "enregistrements": courriel_dns.a_publier(domaine)}
 
     def ouvrir_webmail(self, adresse: str | None) -> str:
         if not adresse:

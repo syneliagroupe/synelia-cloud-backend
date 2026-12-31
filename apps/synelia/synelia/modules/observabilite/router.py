@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
+from synelia_kernel import erreurs
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
@@ -152,25 +154,33 @@ async def lister_evenements_supervision(  # noqa: PLR0913
 @router.get("/journaux", response_model=m.ExtraitLogs, response_model_exclude_none=True)
 async def obtenir_journaux(
     ressourceId: str | None = None,
-    niveau: str | None = None,
+    niveau: Literal["INFO", "WARN", "ERROR", "DEBUG"] | None = None,
     depuis: datetime | None = None,
     recherche: str | None = None,
     ctx: Contexte = Depends(exige(None)),
 ) -> Any:  # noqa: N803
+    if ressourceId:
+        await service.exiger_ressource(ctx, ressourceId)
     # `extrait_logs` (httpx synchrone) est déchargé via `asyncio.to_thread` : même garde que
     # `bases.service.gabarit_pour_palier`, sans quoi un VictoriaLogs injoignable gèlerait la
     # boucle asyncio le temps du délai d'expiration — donc l'API entière, tous tenants confondus.
-    lignes = await asyncio.to_thread(
-        _victoria().extrait_logs,
-        ressourceId,
-        niveau,
-        depuis.isoformat() if depuis else None,
-        recherche,
-    )
+    try:
+        lignes = await asyncio.to_thread(
+            _victoria().extrait_logs,
+            ctx.org_id,
+            ressourceId,
+            niveau,
+            depuis.isoformat() if depuis else None,
+            recherche,
+        )
+    except (httpx.HTTPError, ValueError) as exc:
+        raise erreurs.amont_indisponible("journaux") from exc
+    # La console VictoriaLogs montre toute la plateforme : le lien reste à l'équipe.
+    equipe = ctx.principal is not None and ctx.principal.est_admin_plateforme
     return {
         "lignes": [m.LigneLog(**ligne) for ligne in lignes][:20],
         "tronque": len(lignes) > 20,
-        "lienVictoriaLogs": _victoria().lien_logs(recherche or ressourceId),
+        "lienVictoriaLogs": _victoria().lien_logs(recherche or ressourceId) if equipe else None,
     }
 
 

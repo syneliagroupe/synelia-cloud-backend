@@ -126,9 +126,19 @@ class Depot[T: BaseModel]:
         return int((await ctx.session.execute(q)).scalar_one())
 
     async def ligne(
-        self, ctx: Contexte, id_: str, *, org_id: str | None = None, inclure_supprimes: bool = False
+        self,
+        ctx: Contexte,
+        id_: str,
+        *,
+        org_id: str | None = None,
+        inclure_supprimes: bool = False,
+        verrou: bool = False,
     ) -> Ressource | None:
+        """`verrou` : relue en base et tenue jusqu'au commit, avant d'en fusionner une partie. La
+        copie gardée par la session effacerait ce qu'un autre travail a écrit entre-temps."""
         q = self._requete(ctx, org_id, inclure_supprimes).where(Ressource.id == id_)
+        if verrou:
+            q = q.with_for_update().execution_options(populate_existing=True)
         return (await ctx.session.execute(q)).scalar_one_or_none()
 
     async def trouver(self, ctx: Contexte, id_: str, *, org_id: str | None = None) -> T | None:
@@ -213,7 +223,7 @@ class Depot[T: BaseModel]:
         org_id: str | None = None,
     ) -> T:
         """Fusion superficielle des champs non nuls d'un `Patch` du contrat, puis revalidation."""
-        r = await self.ligne(ctx, id_, org_id=org_id)
+        r = await self.ligne(ctx, id_, org_id=org_id, verrou=True)
         if r is None:
             raise erreurs.introuvable(self.libelle, id_)
         patch = (
@@ -221,6 +231,11 @@ class Depot[T: BaseModel]:
             if isinstance(changements, BaseModel)
             else changements
         )
+        # Le socle, le réseau et les identifiants d'une ressource viennent de son Espace.
+        if (avant := r.donnees.get("espaceId")) and patch.get("espaceId") not in (None, avant):
+            raise erreurs.validation(
+                "Une ressource ne change pas d'Espace Cloud.", {"espaceId": "non modifiable"}
+            )
         donnees = {**r.donnees, **{k: v for k, v in patch.items() if v is not None}}
         modele = self.modele.model_validate(donnees)
         return await self.remplacer(ctx, id_, modele, org_id=org_id)
@@ -263,7 +278,7 @@ class Depot[T: BaseModel]:
     async def definir_secrets(
         self, ctx: Contexte, id_: str, secrets: dict[str, str], *, org_id: str | None = None
     ) -> None:
-        r = await self.ligne(ctx, id_, org_id=org_id)
+        r = await self.ligne(ctx, id_, org_id=org_id, verrou=True)
         if r is None:
             raise erreurs.introuvable(self.libelle, id_)
         r.secrets = {**(r.secrets or {}), **{k: chiffrer(v) for k, v in secrets.items()}}
