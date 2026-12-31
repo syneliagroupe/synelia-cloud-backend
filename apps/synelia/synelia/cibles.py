@@ -54,6 +54,14 @@ _CONNEXION = {
 _CATALOGUE = tuple(Gabarit(g["id"], g["nom"], g["vcpu"], g["ramGo"], g["diskGo"]) for g in GABARITS)
 
 
+async def exiger_espace(ctx: Contexte, espace_id: str) -> m.EspaceCloud:
+    """L'Espace où créer une ressource, à demander avant tout appel au socle : `cible_espace`
+    tolère un Espace introuvable (ressource orpheline à nettoyer) et suit son placement."""
+    from synelia.modules.espaces.service import depot as depot_espaces
+
+    return await depot_espaces.obtenir(ctx, espace_id)
+
+
 async def backend_de_l_espace(ctx: Contexte, espace_id: str) -> m.Backend | None:
     placements = await depot_placement.tous(ctx, filtre=lambda p: p.espaceId == espace_id)
     if not placements:

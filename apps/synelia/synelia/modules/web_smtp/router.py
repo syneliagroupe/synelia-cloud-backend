@@ -59,6 +59,7 @@ async def activer_relais_smtp(
         raise erreurs.conflit(
             "Un relais SMTP est déjà actif pour cette organisation.", code="relais_deja_actif"
         )
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises) or []
     relais = m.RelaisSmtp(
         id=nouvel_id(),
         orgId=ctx.org_id,
@@ -102,6 +103,7 @@ async def modifier_relais_smtp(
     relais = await _relais(ctx)
     if relais.actif is False and corps.actif is not False:
         raise erreurs.introuvable("Relais SMTP", relais.id)
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises)
     modifs = {
         k: v for k, v in corps.model_dump(mode="json", exclude_unset=True).items() if v is not None
     }
@@ -144,6 +146,7 @@ async def lister_cles_smtp(statut: str | None = None, ctx: Contexte = Depends(ex
 async def creer_cle_smtp(
     corps: m.CleSmtpCreation, ctx: Contexte = Depends(exige("secrets.update"))
 ) -> Any:
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises)
     cle = m.CleSmtp(
         id=nouvel_id(),
         nom=corps.nom,
@@ -170,6 +173,7 @@ async def modifier_cle_smtp(
     ctx: Contexte = Depends(exige("secrets.update")),
 ) -> Any:  # noqa: N803
     await depot_cle.obtenir(ctx, cleSmtpId)
+    corps.domainesAutorises = await service.exiger_domaines(ctx, corps.domainesAutorises)
     modifs = {
         k: v for k, v in corps.model_dump(mode="json", exclude_unset=True).items() if v is not None
     }
@@ -255,13 +259,14 @@ async def tester_relais_smtp(
     # `ExecuteurSmtpActivate` — mêmes identifiant/secret que ceux relus par le daemon.
     relais = await _relais(ctx)
     identifiant = mot_de_passe = None
+    de = corps.de or next((f"essai@{d}" for d in relais.domainesAutorises), "")
     if relais.actif and relais.identifiant:
         secrets = await depot.secrets(ctx, relais.id)
         identifiant = relais.identifiant
         mot_de_passe = secrets.get("mot_de_passe")
     resultat = await asyncio.to_thread(
         service.amont().envoyer_test,
-        corps.de or "",
+        de,
         corps.destinataire,
         identifiant=identifiant,
         mot_de_passe=mot_de_passe,

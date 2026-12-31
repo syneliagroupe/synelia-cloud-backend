@@ -10,6 +10,7 @@ from sqlalchemy import select
 from synelia_contract import modeles as m
 from synelia_db.modeles import Ressource, Travail
 from synelia_fournisseurs.metriques import FENETRES
+from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 
 from synelia.deps.contexte import Contexte
@@ -85,6 +86,11 @@ _TUILES = {
     "ram": ("ram.utilisation", "RAM utilisée"),
     "disque": ("disque.occupation", "Disque occupé"),
 }
+
+
+async def exiger_ressource(ctx: Contexte, ressource_id: str) -> None:
+    if not await mesures.lignes(ctx, Ressource.id == ressource_id):
+        raise erreurs.introuvable("Ressource", ressource_id)
 
 
 async def metriques(

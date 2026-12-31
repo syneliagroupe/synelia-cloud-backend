@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -20,7 +20,6 @@ from synelia.depot import Depot
 from synelia.deps import Page, exige
 from synelia.deps.contexte import Contexte
 from synelia.modules.facturation import metrologie, paystack, service, tarification
-from synelia.modules.facturation.service import crediter
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/facturation", tags=["Facturation"])
@@ -371,13 +370,19 @@ async def obtenir_sla(ctx: Contexte = Depends(exige("invoice.view", lecture=True
     response_model_exclude_none=True,
 )
 async def reclamer_credit_sla(
-    corps: m.ReclamationCredit, ctx: Contexte = Depends(exige("invoice.view", lecture=True))
+    corps: m.ReclamationCredit, ctx: Contexte = Depends(exige("invoice.view"))
 ) -> Any:
     # Avant ce correctif : aucune vérification, n'importe quel utilisateur authentifié
     # (portée `invoice.view` en lecture) déclenchait un crédit de 5000 FCFA sans qu'aucun
     # manquement SLA ne soit constaté — fraude interne triviale. On exige maintenant une
     # dispo réellement mesurée (30 derniers jours, `sla_engagements`) en dessous de
     # l'engagement pour ce composant avant de créditer quoi que ce soit.
+    # La mesure porte sur les 30 derniers jours : elle ne dit rien d'un mois plus ancien.
+    jour = maintenant()
+    if corps.periode not in {f"{jour:%Y-%m}", f"{jour - timedelta(days=30):%Y-%m}"}:
+        raise erreurs.validation(
+            "Seuls les 30 derniers jours se réclament.", {"periode": "Mois en cours, AAAA-MM"}
+        )
     engagements = (await service.sla_engagements(ctx))["engagements"]
     engagement = next((e for e in engagements if e["composant"] == corps.composant), None)
     if engagement is None:
@@ -394,8 +399,7 @@ async def reclamer_credit_sla(
             "rien à créditer.",
             code="sla_non_manque",
         )
-    await crediter(ctx, ctx.org_id, f"Crédit SLA {corps.composant} {corps.periode}", 5000)
-    ref = nouvel_id()
+    ref = await service.crediter_sla(ctx, corps.periode, engagement)
     await journaliser(
         ctx,
         action="sla.reclamation",

@@ -221,6 +221,11 @@ class Depot[T: BaseModel]:
             if isinstance(changements, BaseModel)
             else changements
         )
+        # Le socle, le réseau et les identifiants d'une ressource viennent de son Espace.
+        if (avant := r.donnees.get("espaceId")) and patch.get("espaceId") not in (None, avant):
+            raise erreurs.validation(
+                "Une ressource ne change pas d'Espace Cloud.", {"espaceId": "non modifiable"}
+            )
         donnees = {**r.donnees, **{k: v for k, v in patch.items() if v is not None}}
         modele = self.modele.model_validate(donnees)
         return await self.remplacer(ctx, id_, modele, org_id=org_id)

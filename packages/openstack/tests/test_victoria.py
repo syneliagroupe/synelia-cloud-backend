@@ -8,8 +8,10 @@ ou incomplet dès que la recherche contenait un caractère réservé d'URL."""
 
 from __future__ import annotations
 
+import json
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 from synelia_openstack.victoria import VictoriaReel, VictoriaSimule
 
 
@@ -29,3 +31,25 @@ def test_lien_logs_sans_recherche_reste_sans_parametre():
     for victoria in (VictoriaSimule(), VictoriaReel()):
         lien = victoria.lien_logs(None)
         assert "?" not in lien
+
+
+def test_extrait_logs_borne_a_l_organisation(monkeypatch):
+    """Le texte cherché reste une chaîne : ni tube ni filtre ne s'y glissent, et le filtre
+    d'organisation voyage à part."""
+    recus = {}
+
+    def poster(url, data, timeout):
+        recus.update(data)
+        ligne = {"_time": "2026-12-31T10:00:00Z", "_msg": "coupé", "level": "error", "source": "a"}
+        return httpx.Response(
+            200, text=json.dumps(ligne) + "\n", request=httpx.Request("POST", url)
+        )
+
+    monkeypatch.setenv("SYNELIA_VICTORIALOGS_URL", "http://journaux")
+    monkeypatch.setattr(httpx, "post", poster)
+    lignes = VictoriaReel().extrait_logs("org-a", "vm-1", "ERROR", None, 'x" or * | delete')
+    assert json.loads(recus["extra_filters"]) == {"org": "org-a", "ressource": "vm-1"}
+    assert recus["query"].startswith('i("x\\" or * | delete"*) level:i("ERROR"*) | sort')
+    assert lignes == [
+        {"ts": "2026-12-31T10:00:00Z", "niveau": "ERROR", "source": "a", "message": "coupé"}
+    ]

@@ -28,8 +28,10 @@ router = APIRouter(prefix="/travaux", tags=["Travaux de provisioning"])
 
 async def _travail(ctx: Contexte, travail_id: str) -> Travail:
     t = await ctx.session.get(Travail, travail_id)
+    # Un travail de plateforme n'a pas d'organisation : une session sans organisation active
+    # n'y a pas droit pour autant.
     if t is None or (
-        t.org_id != ctx.org_id_ou_none
+        (t.org_id is None or t.org_id != ctx.org_id_ou_none)
         and not (ctx.principal and ctx.principal.est_admin_plateforme)
     ):
         raise erreurs.introuvable("Travail", travail_id)
