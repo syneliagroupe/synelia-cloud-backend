@@ -459,6 +459,21 @@ async def test_paiement_de_facture_simule(client, monkeypatch):
     assert facture["statut"] == "payee"
 
 
+async def test_pdf_de_facture_complet(client):
+    """Le PDF porte ce qui fait une facture : client, dates, lignes, HT, TVA et TTC."""
+    r = await client.get("/v1/facturation/factures/facture-demo/pdf")
+    assert r.status_code == 200 and r.content.startswith(b"%PDF-")
+    assert "SYN-2026-000001.pdf" in r.headers["content-disposition"]
+    texte = r.content.decode("cp1252").replace("\\(", "(").replace("\\)", ")")
+    org = (await client.get(f"/v1/organisations/{client.org_id}")).json()["nom"]
+    for attendu in (org, "2026-08", "15/09/2026", "Consommation Espace Pro", "À régler"):
+        assert attendu in texte, attendu
+    for libelle, montant in (("Total HT", "45 000"), ("TVA 18 %", "8 100"), ("TTC", "53 100")):
+        [ligne] = [x for x in texte.splitlines() if libelle in x and "Désignation" not in x]
+        assert f"{montant} FCFA" in ligne
+    assert (await client.get("/v1/facturation/factures/inconnue/pdf")).status_code == 404
+
+
 async def test_paiement_verifie_aupres_de_paystack(client, monkeypatch):
     """Une transaction ne compte qu'une fois, pour son montant exact et en FCFA."""
     from synelia.modules.facturation import paystack
