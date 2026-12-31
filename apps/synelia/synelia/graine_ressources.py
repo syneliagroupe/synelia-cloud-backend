@@ -154,7 +154,7 @@ async def infrastructure(c: Client, p: Profil, espace: dict, vm: dict) -> None:
             {
                 "espaceId": eid,
                 "nom": f"{n}-k8s",
-                "version": "1.33",
+                "version": "1.33.0",
                 "site": site,
                 "controlPlane": {"mode": "single"},
                 "pools": [
@@ -266,13 +266,14 @@ async def applications(c: Client, p: Profil, espace: dict) -> None:
         },
         "PUT",
     )
-    env = await poser(c, "/environnements", {"nom": f"{p.prefixe}-production"})
+    # Créer le service l'a déjà déployé une fois, dans l'environnement qui lui appartient.
+    service = await trouver(c, f"/projets/{pid}/services", nom="web")
+    premier = await trouver(c, "/deploiements", appId=service["id"])
     await poser(
         c,
         "/deploiements",
-        {"envId": env["id"], "image": "nginx:1.29", "message": "Mise en ligne initiale"},
+        {"envId": premier["envId"], "image": "nginx:1.29.1", "message": "Mise à jour"},
     )
-    service = await trouver(c, f"/projets/{pid}/services", nom="web")
     await poser(
         c, "/domaines-applicatifs", {"hote": f"app.{p.domaine}", "serviceId": service["id"]}
     )
