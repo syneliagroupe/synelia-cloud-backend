@@ -122,7 +122,7 @@ async def infrastructure(c: Client, p: Profil, espace: dict, vm: dict) -> None:
         {
             "espaceId": eid,
             "nom": f"{n}-documents",
-            "region": site,
+            "region": "ABJ",  # le seul site où le stockage objet existe
             "classe": "chaud",
             "versioning": True,
         },
