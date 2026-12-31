@@ -29,6 +29,8 @@ else
     crudini --set $f DEFAULT ram_allocation_ratio 4
     crudini --set $f DEFAULT disk_allocation_ratio 4
   done
+  # Une machine de 4 Gio (palier s2) ne tient pas sur un nœud de 4 Gio moins la réserve du noyau.
+  sed -i "s/'max_unit': memory_mb,/'max_unit': memory_mb * 2,/" /opt/stack/nova/nova/virt/libvirt/driver.py
   until curl -fs -o /dev/null http://172.16.0.10/identity; do sleep 5; done
 fi
 systemctl restart 'devstack@*'
