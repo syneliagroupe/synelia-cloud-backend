@@ -131,7 +131,10 @@ async def commander_domaine(
         cible_type="web_domaine",
         cible_id=domaine.id,
         entree=corps.model_dump(mode="json"),
-        etapes=service.ETAPES_COMMANDE,
+        etapes=[
+            *service.ETAPES_COMMANDE,
+            *([service.ETAPE_ZONE_DNS] if corps.creerZoneDns else []),
+        ],
     )
 
 

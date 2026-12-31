@@ -132,6 +132,7 @@ ETAPES_COMMANDE = [
     {"nom": "Passer la commande au registrar", "dureeS": 20},
     {"nom": "Attendre la confirmation du registre", "dureeS": 600},
 ]
+ETAPE_ZONE_DNS = {"nom": "Créer la zone DNS", "dureeS": 10}
 ETAPES_TRANSFERT = [*ETAPES_COMMANDE[:2], {**ETAPES_COMMANDE[2], "dureeS": 5 * 86400}]
 DELAI_SUIVI = timedelta(minutes=5)
 
@@ -205,7 +206,30 @@ class ExecuteurEnregistrement(Executeur):
             return await self._passer_commande(ctx, travail, d)
         if index == 2:
             await self._attendre_registre(ctx, travail, d)
+        if index == 3:  # `ETAPE_ZONE_DNS`, présente seulement si la commande la demande
+            await self._creer_zone(ctx, d)
         return None
+
+    async def _creer_zone(self, ctx: Contexte, d: m.Domaine) -> None:
+        """Une étape à part : le domaine est déjà acheté, un DNS en panne se reprend seul.
+        Une zone du même nom est réutilisée ; une neuve porte l'entrée web de la plateforme."""
+        from synelia.modules.web_dns import service as web_dns
+
+        zone = await web_dns.depot.par_nom(ctx, d.nom)
+        if zone is None:
+            zone = await web_dns.creer_zone(ctx, d.nom)
+            ip = ctx.reglages.domaine_dns_entree_a
+            cname = ctx.reglages.domaine_dns_entree_wildcard_cname
+            if ip and cname:
+                await web_dns.appliquer_enregistrements(
+                    ctx,
+                    zone.id,
+                    [
+                        m.EnregistrementDnsCreation(type="A", nom="@", valeur=ip, ttl=3600),
+                        m.EnregistrementDnsCreation(type="CNAME", nom="*", valeur=cname, ttl=3600),
+                    ],
+                )
+        await depot.modifier(ctx, d.id, {"zoneId": zone.id})
 
     async def _remettre(self, ctx: Contexte, travail: Travail) -> None:
         """Relance d'une commande refusée : le domaine retiré revient, si son nom est libre."""
