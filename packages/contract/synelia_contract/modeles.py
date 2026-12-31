@@ -288,6 +288,16 @@ class BaseManagee(BaseModel):
     statut: Literal["running", "degraded", "maintenance"]
     pitr: bool
     host: str
+    adressesReplicas: Annotated[
+        list[str] | None,
+        Field(description="Adresses privées des réplicas de lecture, dans leur ordre de création."),
+    ] = None
+    restaurableDepuis: Annotated[
+        AwareDatetime | None,
+        Field(
+            description="Début de la fenêtre de restauration ; absent tant qu’aucune sauvegarde n’est prise."
+        ),
+    ] = None
 
 
 class BaseManageeCreation(BaseModel):
@@ -2087,6 +2097,12 @@ class Invitation(BaseModel):
     invitePar: str | None = None
     expire: AwareDatetime
     statut: Literal["en_attente", "acceptee", "expiree", "revoquee"]
+    courrielEnvoye: Annotated[
+        bool | None,
+        Field(
+            description="Rendu à la création et à la relance : faux quand le message n’a pas pu partir."
+        ),
+    ] = None
 
 
 class InvitationCreation(BaseModel):
@@ -3721,6 +3737,16 @@ class Cron1(BaseModel):
 class File1(BaseModel):
     nom: str | None = None
     concurrence: int | None = None
+
+
+class EnrolementMfa(BaseModel):
+    """
+    Présent quand l’organisation impose un second facteur que le compte n’a pas : le premier code valide envoyé à `/auth/mfa` l’active.
+    """
+
+    secret: str
+    urlOtpauth: str
+    codesSecours: list[str]
 
 
 class SessionActive(BaseModel):
@@ -6715,6 +6741,12 @@ class Session(BaseModel):
     ] = None
     defiMfa: Annotated[
         str | None, Field(description="Identifiant du défi à renvoyer à `/auth/mfa`.")
+    ] = None
+    enrolementMfa: Annotated[
+        EnrolementMfa | None,
+        Field(
+            description="Présent quand l’organisation impose un second facteur que le compte n’a pas : le premier code valide envoyé à `/auth/mfa` l’active."
+        ),
     ] = None
 
 

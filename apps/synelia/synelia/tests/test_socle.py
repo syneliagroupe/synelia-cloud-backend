@@ -70,8 +70,7 @@ async def test_rafraichissement_rotatif(client):
     refresh = r.json()["refreshToken"]
     r2 = await client.post("/v1/auth/rafraichir", json={"refreshToken": refresh})
     assert r2.status_code == 200 and r2.json()["accessToken"]
-    r3 = await client.post("/v1/auth/rafraichir", json={"refreshToken": refresh})
-    assert r3.status_code == 401  # réutilisation détectée
+    assert r2.json()["refreshToken"] != refresh  # la suite : `modules/auth/tests/test_sessions.py`
 
 
 async def test_validation_422_avec_champs(client):

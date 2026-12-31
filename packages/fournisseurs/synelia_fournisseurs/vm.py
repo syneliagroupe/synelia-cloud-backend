@@ -118,12 +118,18 @@ class PiloteHote(Protocol):
     capacites: frozenset[str]
 
     def creer(
-        self, nom: str, gabarit: Gabarit, reseau_id: str | None, etiquettes: dict[str, str]
+        self,
+        nom: str,
+        gabarit: Gabarit,
+        reseau_id: str | None,
+        etiquettes: dict[str, str],
+        source: str | None = None,  # hôte à copier, disque compris
     ) -> dict[str, str]: ...  # hote_id, ip_privee
     def executer(
         self, hote_id: str, script: str, delai_s: float = ...
     ) -> str: ...  # sortie ; échec = AppError
     def ecrire(self, hote_id: str, fichiers: dict[str, str]) -> None: ...  # chemin → contenu
+    def redimensionner(self, hote_id: str, gabarit: Gabarit) -> None: ...  # redémarre
     def mesurer(self, hote_id: str) -> dict[str, float] | None: ...  # cpu et ram, en %
     def ouvrir(self, hote_id: str, source: str, port: int) -> None: ...
     def supprimer(self, hote_id: str) -> None: ...  # idempotent
