@@ -208,7 +208,7 @@ class MetriquesProxmox(_Pve):
             res["disque"] = d
         if spec.genre == "lb":
             try:
-                res |= traefik_vers_valeurs(self.executer(spec.id, _LIRE_TRAEFIK, 20))
+                res |= traefik_vers_valeurs(self.executer(spec.id, _LIRE_TRAEFIK, 10))
             except erreurs.AppError:  # agent muet : il reste le trafic
                 pass
         return res
@@ -235,7 +235,9 @@ class MetriquesProxmox(_Pve):
             if exc.statut == 404:
                 return {}
             raise
-        res: dict[str, Points] = {k: [] for k in self.portees[spec.genre] - {"disque"}}
+        res: dict[str, Points] = {
+            k: [] for k in self.portees[spec.genre] & {"cpu", "ram", "reseau_entrant"}
+        }
         for x in sorted(lignes, key=lambda x: x["time"]):
             valeurs = {
                 "cpu": x["cpu"] * 100 if x.get("cpu") is not None else None,

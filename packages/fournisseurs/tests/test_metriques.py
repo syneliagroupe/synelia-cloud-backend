@@ -7,8 +7,14 @@ import time
 import httpx
 import pytest
 from synelia_fournisseurs import PiloteMetriques, SpecMesure, metriques
-from synelia_fournisseurs.metriques import MetriquesOpenStack, MetriquesProxmox, MetriquesSimulees
+from synelia_fournisseurs.metriques import (
+    MetriquesOpenStack,
+    MetriquesProxmox,
+    MetriquesSimulees,
+    traefik_vers_valeurs,
+)
 from synelia_fournisseurs.proxmox import ConfigProxmox
+from synelia_kernel import erreurs
 from synelia_openstack.compute import ComputeOpenStack
 
 
@@ -18,7 +24,7 @@ def _proxmox(repondre) -> MetriquesProxmox:
     return MetriquesProxmox(cfg, client)
 
 
-def test_proxmox_historique_et_releve() -> None:
+def test_proxmox_historique_et_releve(monkeypatch) -> None:
     t = time.time() // 3600 * 3600
 
     def pve(req: httpx.Request) -> httpx.Response:
@@ -51,7 +57,12 @@ def test_proxmox_historique_et_releve() -> None:
     assert h["ram"] == [(t - 3600, 25)] and h["reseau_entrant"] == [(t - 3600, 2)]
     r = p.releve(spec)
     assert r["disque"] == 30 and r["cpu"] == pytest.approx(70)
+
     # Un répartiteur dont l'agent ne répond pas garde son trafic, vu de Proxmox.
+    def muet(*_):
+        raise erreurs.amont_indisponible("proxmox", "agent QEMU muet")
+
+    monkeypatch.setattr(p, "executer", muet)
     assert set(p.releve(SpecMesure("lb", "pve/104"))) == {"reseau_entrant"}
     assert p.releve(SpecMesure("vm", "pve/104", actif=False)) == {}
 
