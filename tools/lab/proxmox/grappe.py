@@ -253,6 +253,8 @@ def panne(t: Essai) -> None:
         temoin, "curl -sS -m 20 -o /dev/null -w '%{http_code}' https://deb.debian.org/debian/"
     )
     exiger("200" in code, "les autres VM ont toujours Internet")
+    alertes = SocleProxmox(BASE).incidents()
+    exiger(f"noeud:{noeud}" in alertes, f"le portail prévient : {list(alertes.values())}")
     t.vm(a, "apres")
     dire("une VM se crée encore, à deux nœuds")
     dire(f"Rallumer {noeud} avant de rejouer `essai`.")
