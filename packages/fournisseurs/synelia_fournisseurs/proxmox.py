@@ -226,6 +226,21 @@ class _Pve:
             "proxmox", "Aucun gabarit Linux (ubuntu, debian) sur ce socle pour les appliances."
         )
 
+    def _redemarrer(self, vm_id: str) -> None:
+        """La tâche de redémarrage finit à l'extinction ; l'hôte rallume ensuite, à part. Rendre
+        la main plus tôt laisse l'opération suivante trouver la VM éteinte et bloquer l'allumage."""
+        self._tache("POST", self._qemu(vm_id) + "/status/reboot")
+        fin = time.monotonic() + _ATTENTE_TACHE_S
+        while True:
+            etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+            if etat.get("status") == "running":
+                return
+            if time.monotonic() > fin:
+                raise erreurs.amont_indisponible(
+                    "proxmox", "La machine virtuelle ne s'est pas rallumée après le redémarrage."
+                )
+            time.sleep(1)
+
     def _attendre_ip(self, vm_id: str, delai_s: float = 300) -> str:
         fin = time.monotonic() + delai_s
         while time.monotonic() < fin:
@@ -340,7 +355,9 @@ class VmProxmox(_Pve):
         return None
 
     def action(self, vm_id: str, action: v.Action) -> None:
-        cible = {"demarrage": "start", "arret": "shutdown", "redemarrage": "reboot"}[action]
+        if action == "redemarrage":
+            return self._redemarrer(vm_id)
+        cible = {"demarrage": "start", "arret": "shutdown"}[action]
         params = {"forceStop": 1, "timeout": 120} if cible == "shutdown" else {}
         self._tache("POST", self._qemu(vm_id) + f"/status/{cible}", **params)
 
@@ -613,7 +630,7 @@ class ReseauProxmox(_Pve):
     def _redemarrer_si_allumee(self, vm_id: str) -> None:
         etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
         if etat.get("status") == "running":
-            self._tache("POST", self._qemu(vm_id) + "/status/reboot")
+            self._redemarrer(vm_id)
 
     def creer_reseau(self, espace: dict[str, str], nom: str, cidr: str) -> dict[str, str]:
         vnet = _nom_vnet(f"{espace.get('proxmox_pool')}/{nom}")

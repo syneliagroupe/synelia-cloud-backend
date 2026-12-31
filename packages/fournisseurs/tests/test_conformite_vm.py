@@ -174,9 +174,13 @@ class FauxPve:
             vm.setdefault("config", {}).update(corps)
             return tache() if reste == ["resize"] else ok()
         if reste == ["status", "current"]:
-            return ok({"status": vm["status"], "cpu": 0.25, "mem": 1, "maxmem": 4})
+            etat = vm["status"]
+            if vm.pop("rallumage", False):  # l'hôte rallume après la fin de la tâche
+                vm["status"] = "running"
+            return ok({"status": etat, "cpu": 0.25, "mem": 1, "maxmem": 4})
         if reste[:1] == ["status"]:
-            vm["status"] = "running" if reste[1] in ("start", "reboot") else "stopped"
+            vm["status"] = "running" if reste[1] == "start" else "stopped"
+            vm["rallumage"] = reste[1] == "reboot"
             return tache()
         if reste == ["agent", "exec"]:
             assert multi["command"][:2] == ["/bin/sh", "-c"]
@@ -590,7 +594,8 @@ def test_proxmox_cartes_reseau_et_instantane_avec_memoire() -> None:
     conf = faux.vms[vmid]["config"]
     assert conf["net2"] == conf["net3"] == "virtio,bridge=vnet1,firewall=1"
     assert conf["ipconfig2"] == "ip=dhcp" and "net4" not in conf
-    assert faux.appels[-2][1].endswith("/status/reboot")  # cloud-init relit au démarrage
+    assert any(a[1].endswith("/status/reboot") for a in faux.appels)  # cloud-init relit alors
+    assert pve.statut(vm) == v.StatutVm.en_marche  # attend le rallumage, pas la seule extinction
     pve.cartes_reseau(vm, 1)
     retrait = [c for m_, ch, c in faux.appels if ch.endswith("/config") and "delete" in c]
     assert retrait == [{"delete": "net2,ipconfig2,net3,ipconfig3"}]
