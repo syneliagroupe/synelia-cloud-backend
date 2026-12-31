@@ -56,12 +56,15 @@ _ATTENTE_DEMARRAGE_S = 60  # au-delà, un invité muet n'a pas d'agent : on ne l
 # Sauvegarder ou restaurer lit tout le disque (40 Go : 3 min au labo). Abandonner une restauration
 # en cours laisserait la VM éteinte.
 _ATTENTE_ARCHIVE_S = 4 * 3600
+_MIGRATION_IMMOBILE = 20  # relevés de 2 s ; la haute disponibilité en met jusqu'à 10 à partir
+_MIGRATION_DEMANDES = 20
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
 _MORCEAU = 45_000  # octets par `file-write` : 60 000 caractères une fois en base64
 _MARQUE = "synelia:travail:"  # en tête de la description d'une VM, cf. `synelia_kernel.marque`
 # Copie des disques sur les autres nœuds (stockage ZFS) : ce qu'une panne peut faire perdre.
+_RETARD_COPIE_S = 15 * 60  # trois passages manqués
 _REPLICATION = "*/5"
 _ATTENTE_REPLICATION_S = 180  # le planificateur de Proxmox passe chaque minute
 _CHEMIN_VM = re.compile(r"/nodes/([^/]+)/qemu/(\d+)(?=/|$)")
@@ -336,6 +339,22 @@ class _Pve:
                     schedule=_REPLICATION,
                 )
         self._api("POST", "/cluster/ha/resources", sid=f"vm:{vmid}", state="started")
+
+    def _vmid_libre(self) -> int:
+        """Proxmox propose le premier numéro sans VM. Mais une VM repartie ailleurs après une panne
+        laisse des disques sur son ancien nœud : reprendre son numéro y ferait échouer le clone.
+
+        ponytail: ces restes sont évités, pas effacés ; quelques Mo, à la main (cf. le guide)."""
+        vmid = int(self._api("GET", "/cluster/nextid"))
+        if not self.grappe or self._stockage.get("plugintype") != "zfspool":
+            return vmid
+        pris = {int(x["vmid"]) for x in self._ressources("vm")}
+        for n in self._noeuds():
+            volumes = self._api("GET", f"/nodes/{n['node']}/storage/{self.cfg.stockage}/content")
+            pris |= {int(x["vmid"]) for x in volumes or [] if x.get("vmid")}
+        while vmid in pris:
+            vmid += 1
+        return vmid
 
     def _deproteger(self, vm_id: str) -> None:
         """Avant de détruire : sans cela la haute disponibilité rallume ce qu'on éteint, et les
@@ -712,6 +731,46 @@ class SocleProxmox(_Pve):
             dit.append("Stockage de sauvegarde local : les copies partent avec leur nœud.")
         return " ".join(dit)
 
+    def incidents(self) -> dict[str, str]:
+        """Ce qui ferait perdre des données ou des machines sans que rien ne le montre : un nœud
+        éteint, une copie ZFS qui échoue ou prend du retard. Par sujet, une phrase stable : elle ne
+        change pas à chaque relevé, celui qui prévient ne se répète donc pas."""
+        if not self.grappe:
+            return {}
+        vus: dict[str, str] = {}
+        allumes = []
+        for n in self._ressources("node"):
+            if n.get("status") == "online":
+                allumes.append(n["node"])
+            else:
+                vus[f"noeud:{n['node']}"] = (
+                    f"Le serveur {n['node']} ne répond plus. Tant qu'il est absent, un second arrêt "
+                    "peut bloquer tout le socle."
+                )
+        if self._stockage.get("shared") or self._stockage.get("plugintype") != "zfspool":
+            return vus
+        quand = time.time()
+        en_defaut: dict[tuple[str, str], list[dict]] = {}
+        for source in allumes:
+            for j in self._api("GET", f"/nodes/{source}/replication") or []:
+                if j.get("target") not in allumes or j.get("disable"):
+                    continue  # vers un nœud éteint, l'échec va de soi : c'est lui le sujet
+                attendue = int(j.get("last_sync") or 0) or int(j.get("next_sync") or 0)
+                retard = attendue and quand - attendue > _RETARD_COPIE_S
+                # Un premier échec se reprend seul cinq minutes après.
+                if int(j.get("fail_count") or 0) >= 2 or retard:
+                    en_defaut.setdefault((source, j["target"]), []).append(j)
+        for (source, cible), jobs in en_defaut.items():
+            vmids = sorted(int(j["guest"]) for j in jobs)
+            erreur = next((str(j["error"]).strip() for j in jobs if j.get("error")), "")
+            vus[f"copie:{source}:{cible}"] = (
+                f"Les copies de {source} vers {cible} ne se font plus (VM "
+                f"{', '.join(map(str, vmids[:10]))}{'…' if len(vmids) > 10 else ''}). Si {source} "
+                "tombe, ce qui a été écrit depuis la dernière copie est perdu."
+                + (f" Proxmox dit : {erreur.splitlines()[-1][:200]}" if erreur else "")
+            )
+        return vus
+
 
 class VmProxmox(_Pve):
     # `MIGRER` : seulement sur une grappe, cf. `cibles._absentes`.
@@ -741,7 +800,7 @@ class VmProxmox(_Pve):
         k8s = spec.etiquettes.get("k8s")
         cible = self._placer(f"k8s-{k8s}" if k8s else None)
         n, source = self._origine(spec.image_id, cible)
-        vmid = int(self._api("GET", "/cluster/nextid"))
+        vmid = self._vmid_libre()
         vm_id = f"{n}/{vmid}"
         pont = spec.reseau_id or self.cfg.pont
         sous_reseau = self._sous_reseau(pont)
@@ -1043,7 +1102,7 @@ class VmProxmox(_Pve):
                 "Sur un stockage ZFS, un instantané ne se copie pas : l'exercice de reprise demande "
                 "un stockage de sauvegarde."
             )
-        vmid = int(self._api("GET", "/cluster/nextid"))
+        vmid = self._vmid_libre()
         essai = f"{n}/{vmid}"
         nom = f"essai-reprise-{vmid}"
         marque = marque_courante.get()
@@ -1160,24 +1219,44 @@ class VmProxmox(_Pve):
         vmid = vm_id.partition("/")[2]
         cible = self._placer(sauf=self._noeud_de(vm_id))
         en_marche = self.statut(vm_id) == v.StatutVm.en_marche
-        self._tache(
-            "POST",
-            self._qemu(vm_id) + "/migrate",
-            _ATTENTE_ARCHIVE_S,
-            target=cible,
-            online=1 if en_marche else None,
-            **{"with-local-disks": 1 if en_marche and not self._stockage.get("shared") else None},
-        )
+
+        def demander() -> None:
+            local = en_marche and not self._stockage.get("shared")
+            self._tache(
+                "POST",
+                self._qemu(vm_id) + "/migrate",
+                _ATTENTE_ARCHIVE_S,
+                target=cible,
+                online=1 if en_marche else None,
+                **{"with-local-disks": 1 if local else None},
+            )
+
+        demander()
         # Sous haute disponibilité, la tâche ne fait que demander : seul le nœud d'arrivée prouve.
+        # Arrivée, elle reste verrouillée le temps de ranger l'ancien nœud : attendre aussi cela,
+        # sinon l'opération suivante (instantané, extinction) est refusée.
         fin = time.monotonic() + _ATTENTE_ARCHIVE_S
-        while self._position(vmid) != cible:
+        immobile = demandes = 0
+        while True:
+            arrivee = self._position(vmid) == cible  # avant l'état, lu sinon sur l'ancien nœud
             etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
-            if (etat.get("ha") or {}).get("state") == "error" or time.monotonic() > fin:
+            if arrivee and not etat.get("lock"):
+                return cible
+            ha = (etat.get("ha") or {}).get("state")
+            # Une copie ZFS en cours tient le verrou : la migration échoue sans un mot, et la
+            # haute disponibilité ne la retente pas. La redemander, la première copie est longue.
+            immobile = 0 if arrivee or ha == "migrate" or etat.get("lock") else immobile + 1
+            if immobile >= _MIGRATION_IMMOBILE:
+                if demandes < _MIGRATION_DEMANDES:
+                    demander()
+                    immobile, demandes = 0, demandes + 1
+                    continue
+                ha = "error"
+            if ha == "error" or time.monotonic() > fin:
                 raise erreurs.amont_indisponible(
                     "proxmox", "La migration n'a pas abouti : la machine est restée sur son nœud."
                 )
             time.sleep(2)
-        return cible
 
 
 class EspaceProxmox(_Pve):

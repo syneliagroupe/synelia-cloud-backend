@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 from synelia_fournisseurs import vm as v
@@ -78,8 +79,9 @@ class Essai:
         return x.id, ip
 
     def nettoyer(self) -> None:
-        for pil, i in reversed(self.vms):
-            pil.supprimer(i)
+        # Ensemble : chacune attend une minute que Proxmox retire ses copies ZFS.
+        with ThreadPoolExecutor() as ex:
+            list(ex.map(lambda x: x[0].supprimer(x[1]), self.vms))
         for _, sec in self.espaces:
             EspaceProxmox(BASE).supprimer(sec)
         dire("tout est supprimé")
@@ -91,6 +93,27 @@ def joint(cfg: ConfigProxmox, depuis: str, ip: str) -> bool:
         depuis, f"curl -s -m 10 -o /dev/null -w '%{{size_download}}' http://{ip}:8000/gros || true"
     )
     return lu.strip() == "3000000"
+
+
+def copies(pil: VmProxmox, i: str) -> list[dict]:
+    vmid = i.partition("/")[2]
+    return pil._api("GET", f"/nodes/{pil._noeud_de(i)}/replication", guest=vmid) or []
+
+
+def copier(pil: VmProxmox, i: str) -> None:
+    """Demande la réplication maintenant et l'attend, sur les deux autres nœuds."""
+    avant, fin = int(time.time()), time.monotonic() + 420
+    while tard := [j for j in copies(pil, i) if int(j.get("last_sync") or 0) < avant - 1]:
+        if time.monotonic() > fin:
+            raise SystemExit(f"ÉCHEC : copies de {i} : {tard}")
+        for j in tard:  # refusé tant qu'une copie de cette VM tourne
+            subprocess.run(  # noqa: S603, S607 — au portail, seule l'horloge de Proxmox la lance
+                ["ssh", f"root@{pil._noeud_de(i)}", f"pvesr schedule-now {j['id']}"],
+                check=False,
+                capture_output=True,
+            )
+        time.sleep(3)
+    exiger(len(copies(pil, i)) == 2, f"{i} copiée sur les deux autres nœuds")
 
 
 def essai(t: Essai) -> None:
@@ -110,14 +133,33 @@ def essai(t: Essai) -> None:
         exiger("200" in code, f"{i} joint Internet")
     exiger(not joint(a, vms[0][0], etranger[1]), "un Espace ne joint pas l'autre")
     exiger(not joint(b, etranger[0], vms[0][1]), "ni l'inverse")
+
+
+def disque(t: Essai) -> None:
+    a = t.espace("d", "10.75.0.0/24")
+    vms = [t.vm(a, f"d{i}") for i in range(2)]
+    pil = VmProxmox(a)
     boot = pil.executer(vms[0][0], "cat /proc/sys/kernel/random/boot_id")
-    cible = pil.migrer(vms[0][0])
+    cible = pil.migrer(vms[0][0])  # pendant sa première copie : elle attend
     exiger(pil._noeud_de(vms[0][0]) == cible, f"migrée à chaud vers {cible}")
     exiger(
         pil.executer(vms[0][0], "cat /proc/sys/kernel/random/boot_id") == boot, "sans redémarrer"
     )
     exiger(all(joint(a, vms[0][0], ip) for _, ip in vms), "le réseau l'a suivie")
-    copie = pil.sauvegarder(vms[0][0], "essai")
+    v0 = vms[0][0]
+    un, deux = pil.instantane(v0, "un"), pil.instantane(v0, "deux")
+    try:
+        pil.restaurer(v0, un)
+        raise SystemExit("ÉCHEC : un instantané ancien s'est restauré sur ZFS")
+    except erreurs.AppError as exc:
+        exiger(exc.statut == 409, f"instantané ancien refusé : {exc}")
+    pil.executer(v0, "echo apres >/srv/temoin && sync")
+    pil.restaurer(v0, deux)
+    pil._attendre_ip(v0)
+    exiger("non" in pil.executer(v0, "test -e /srv/temoin || echo non"), "le dernier se restaure")
+    pil.supprimer_instantane(v0, un)
+    copier(pil, v0)
+    copie = pil.sauvegarder(v0, "essai")
     exiger(pil.essayer_copie(vms[0][0], copie), "sa sauvegarde démarre")
     pil.supprimer_instantane(vms[0][0], copie)
 
@@ -179,8 +221,25 @@ def panne(t: Essai) -> None:
     perdue, ip = next(x for x in vms if pil._noeud_de(x[0]) != BASE.noeud)
     temoin = next(i for i, _ in vms if pil._noeud_de(i) == BASE.noeud)
     noeud = pil._noeud_de(perdue)
+    # Un témoin par seconde, forcé sur le disque : ce qui manquera au réveil est la perte.
+    pil.executer(
+        perdue,
+        "(setsid nohup sh -c 'while :; do date +%s >>/srv/temoin; sync; sleep 1; done' "
+        ">/dev/null 2>&1 </dev/null &)",
+    )
+    time.sleep(5)
+    copier(pil, perdue)
+    time.sleep(90)
+    mort = int(pil.executer(perdue, "tail -n1 /srv/temoin"))
     subprocess.run(  # noqa: S603, S607 — l'arrêt brutal, comme une coupure de courant
-        ["ssh", f"root@{noeud}", "echo o >/proc/sysrq-trigger"], timeout=15, check=False
+        # iximiuz rallume la machine aussitôt : sans corosync, elle reste morte pour la grappe.
+        [
+            "ssh",
+            f"root@{noeud}",
+            "systemctl mask -q corosync && sync && echo o >/proc/sysrq-trigger",
+        ],
+        timeout=15,
+        check=False,
     )
     dire(f"{noeud} éteint, il portait {perdue}")
     debut, fin = time.monotonic(), time.monotonic() + 600
@@ -196,20 +255,39 @@ def panne(t: Essai) -> None:
         time.sleep(5)
     exiger(pil._position(perdue.partition("/")[2]) != noeud, "la VM est repartie ailleurs")
     dire(f"coupure : {time.monotonic() - debut:.0f} s")
+    reste = pil.executer(perdue, "tail -n1 /srv/temoin").strip()
+    dire(f"perdu : {mort - int(reste)} s d'écritures, copie faite 90 s avant")
     exiger(pil.ip_privee(perdue) == ip, "avec la même adresse")
     code = pil.executer(
         temoin, "curl -sS -m 20 -o /dev/null -w '%{http_code}' https://deb.debian.org/debian/"
     )
     exiger("200" in code, "les autres VM ont toujours Internet")
+    alertes = SocleProxmox(BASE).incidents()
+    exiger(f"noeud:{noeud}" in alertes, f"le portail prévient : {list(alertes.values())}")
     t.vm(a, "apres")
     dire("une VM se crée encore, à deux nœuds")
-    dire(f"Rallumer {noeud} avant de rejouer `essai`.")
+    subprocess.run(  # noqa: S603, S607 — le retour du nœud
+        [
+            "ssh",
+            f"root@{noeud}",
+            "systemctl unmask -q corosync && systemctl start corosync && systemctl restart pve-cluster",
+        ],
+        check=True,
+    )
+    fin = time.monotonic() + 180
+    while SocleProxmox(BASE).incidents():
+        if time.monotonic() > fin:
+            raise SystemExit(f"ÉCHEC : {SocleProxmox(BASE).incidents()}")
+        time.sleep(5)
+    dire(f"{noeud} est revenu, plus d'alerte")
+    copier(pil, perdue)
+    exiger(pil._position(perdue.partition("/")[2]) != noeud, "la VM reste où elle est repartie")
 
 
 if __name__ == "__main__":
     t = Essai()
     try:
-        {"essai": essai, "relance": relance, "panne": panne}[
+        {"essai": essai, "disque": disque, "relance": relance, "panne": panne}[
             sys.argv[1] if len(sys.argv) > 1 else "essai"
         ](t)
     finally:

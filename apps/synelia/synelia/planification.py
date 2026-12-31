@@ -110,6 +110,13 @@ PLANIFICATIONS = [
         retention=timedelta(days=1),
     ),
     Planification(
+        "supervision-socles",
+        "supervision.socles",
+        "Relevé des serveurs et des copies entre serveurs",
+        pas_min=5,
+        retention=timedelta(days=1),
+    ),
+    Planification(
         "sauvegardes-planifiees",
         "backup.planifier",
         "Lancement des sauvegardes échues",
