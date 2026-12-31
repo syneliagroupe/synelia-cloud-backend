@@ -1,0 +1,311 @@
+"""Hébergement web, Drive et projets Docker de bout en bout sur ce Proxmox, par l'API en HTTP :
+chaque étape vérifie ce qu'un visiteur obtient de l'entrée publique, pas seulement le statut du
+travail. Lancé par `web.sh`, étape par étape ; l'état (identifiants) tient dans `etat.json`."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+BASE = Path(os.environ["BASE"])
+ETAT = BASE / "etat.json"
+etat: dict = json.loads(ETAT.read_text()) if ETAT.exists() else {}
+DOMAINE = "essai-lab.ci"
+c = httpx.Client(base_url="http://127.0.0.1:4000/v1", timeout=120)
+
+
+def garder(**kw: object) -> None:
+    etat.update(kw)
+    ETAT.write_text(json.dumps(etat, indent=1))
+
+
+def connexion() -> dict:
+    corps = {"email": "admin@synelia.cloud", "motDePasse": "Synelia!2026"}
+    r = c.post("/auth/connexion", json=corps)
+    r.raise_for_status()
+    c.headers["Authorization"] = f"Bearer {r.json()['accessToken']}"
+    return r.json()
+
+
+def appel(methode: str, chemin: str, **kw: object) -> httpx.Response:
+    r = c.request(methode, chemin, **kw)
+    if r.status_code == 401:  # le jeton vit 15 min, un travail peut durer plus
+        connexion()
+        r = c.request(methode, chemin, **kw)
+    return r
+
+
+def api(methode: str, chemin: str, **kw: object):
+    r = appel(methode, chemin, **kw)
+    assert r.status_code < 400, f"{methode} {chemin} → {r.status_code} {r.text[:600]}"
+    corps = r.json() if r.content else {}
+    if r.status_code != 202:
+        return corps
+    t0 = time.time()
+    while corps["statut"] in ("queued", "running"):
+        assert time.time() - t0 < 2400, corps
+        time.sleep(2)
+        corps = appel("GET", f"/travaux/{corps['id']}").json()
+    print(f"  {methode} {chemin} : {corps['statut']} en {time.time() - t0:.0f} s", flush=True)
+    assert corps["statut"] == "done", json.dumps(corps, ensure_ascii=False)[:1500]
+    return corps
+
+
+def liste(chemin: str) -> list[dict]:
+    d = api("GET", chemin)
+    return d if isinstance(d, list) else d["donnees"]
+
+
+def visite(hote: str, attendu: str = "", chemin: str = "/", delai: float = 180) -> httpx.Response:
+    """Ce que rend l'entrée publique pour ce nom : elle relit ses routes toutes les 5 s, et une
+    application met quelques secondes à écouter."""
+    fin, vu = time.time() + delai, None
+    while time.time() < fin:
+        try:
+            vu = httpx.get(f"http://{etat['vip']}{chemin}", headers={"Host": hote}, timeout=30)
+            if vu.status_code < 400 and attendu.lower() in vu.text.lower():
+                print(f"  http://{hote}{chemin} : {vu.status_code}, « {attendu} » vu", flush=True)
+                return vu
+        except httpx.HTTPError as exc:
+            vu = exc  # type: ignore[assignment]
+        time.sleep(3)
+    raise AssertionError(f"{hote}{chemin} : {getattr(vu, 'status_code', vu)} {getattr(vu, 'text', '')[:300]}")
+
+
+def absent(hote: str) -> None:
+    for _ in range(10):
+        if httpx.get(f"http://{etat['vip']}/", headers={"Host": hote}, timeout=30).status_code == 404:
+            print(f"  http://{hote} : plus servi", flush=True)
+            return
+        time.sleep(2)
+    raise AssertionError(f"{hote} répond encore")
+
+
+def heb() -> str:
+    return f"/web/hebergements/{etat['heb']}"
+
+
+# ── étapes ──
+def socle() -> None:
+    e = os.environ
+    b = api(
+        "POST",
+        "/admin/backends",
+        json={
+            "code": "pve-lab",
+            "type": "proxmox",
+            "site": "GBM",
+            "connexion": {
+                "url": e["PVE_URL"],
+                "jetonId": e["PVE_JETON_ID"],
+                "jetonSecret": e["PVE_JETON_SECRET"],
+                "noeud": e["PVE_NOEUD"],
+                "stockage": e["PVE_STOCKAGE"],
+                "stockageSauvegarde": e["PVE_STOCKAGE_SAUVEGARDE"],
+                "pontPublic": e["PVE_PONT_PUBLIC"],
+                "verifierTls": False,
+            },
+            "affectation": {"mode": "toutes"},
+        },
+    )
+    api("POST", f"/admin/backends/{b['id']}/plages-ip", json={"cidr": e["PVE_PLAGE"]})
+    org = connexion()["organisationActive"]
+    garder(backend=b["id"], org=org)
+    (BASE / "zone.env").write_text(
+        f"SYNELIA_VPS_ZONE_BACKEND_ID={b['id']}\nSYNELIA_VPS_ZONE_ORG_ID={org}\n"
+    )
+
+
+def hebergement() -> None:
+    titulaire = {"nom": "Labo", "email": "labo@example.com", "telephone": "+22500000000"}
+    titulaire |= {"adresse": "x", "ville": "Abidjan", "pays": "CI"}
+    if not any(d["nom"] == DOMAINE for d in liste("/web/domaines")):
+        corps = {"nom": DOMAINE, "dureeAnnees": 1, "titulaire": titulaire}
+        api("POST", "/web/domaines", json=corps)
+    corps = {"palier": "starter", "site": "GBM", "domaine": DOMAINE}
+    api("POST", "/web/hebergements", json=corps)
+    h = next(h for h in liste("/web/hebergements") if h.get("domaine") == DOMAINE)
+    garder(heb=h["id"], provisoire=h["domaineProvisoire"], vip=h["acces"]["hoteTransfert"])
+    visite(h["domaineProvisoire"], "PHP 8.2")
+    visite(DOMAINE, "")
+    h = api("GET", heb())
+    print("  charge :", h["serveur"].get("chargeCpuPct"), h["serveur"].get("ramUtiliseePct"))
+    assert h["serveur"].get("ramUtiliseePct"), h["serveur"]
+
+
+def php() -> None:
+    api("PUT", heb() + "/php", json={"versionDefaut": "8.3"})
+    visite(etat["provisoire"], "PHP 8.3")
+
+
+def site(type_: str, nom: str, attendu: str, chemin: str = "/") -> None:
+    hote = f"{nom}.{DOMAINE}"
+    corps = {"hote": hote, "type": type_, "ssl": True}
+    api("POST", "/web/sites", json={"hebergementId": etat["heb"], "site": corps})
+    visite(hote, attendu, chemin, 300)
+
+
+def statique() -> None:
+    site("statique", "vitrine", "site statique")
+
+
+def wordpress() -> None:
+    site("wordpress", "blog", "wordpress", "/wp-admin/install.php")
+
+
+def bases() -> None:
+    for s in liste("/web/bases"):
+        if s["hebergementId"] != etat["heb"] or s["moteur"] == "redis":
+            continue
+        u = {"nom": "appli", "motDePasse": "Essai-lab-1", "droits": "tous"}
+        api("POST", f"/web/bases/{s['id']}/bases", json={"nom": "essai", "utilisateur": u})
+        chemin = f"/web/bases/{s['id']}/bases/essai"
+        api("POST", chemin + "/export", json={"format": "sql"})
+        print("  base et export :", s["moteur"], flush=True)
+
+
+def imports() -> None:
+    """L'archive vient de l'export ; son identifiant est rendu dans l'étape du travail."""
+    for s in liste("/web/bases"):
+        if s["hebergementId"] != etat["heb"] or s["moteur"] == "redis":
+            continue
+        chemin = f"/web/bases/{s['id']}/bases/essai"
+        t = api("POST", chemin + "/export", json={"format": "sql"})
+        detail = json.dumps(t, ensure_ascii=False)
+        archive = detail.split("Archive déposée : ")[1].split('"')[0]
+        api("POST", chemin + "/import", json={"archiveId": archive}, params={"confirmation": "essai"})
+        print("  import :", s["moteur"], flush=True)
+
+
+def sftp() -> None:
+    h = api("GET", heb())
+    corps = {"utilisateur": "labo", "motDePasse": "Essai-lab-1", "protocoles": ["sftp"], "racine": "/"}
+    api("POST", heb() + "/comptes-fichiers", json=corps)
+    a = h["acces"]
+    import paramiko
+
+    for _ in range(20):
+        try:
+            t = paramiko.Transport((a["hoteTransfert"], a["portSftp"]))
+            t.connect(username="labo", password="Essai-lab-1")  # noqa: S106
+            break
+        except Exception as exc:  # noqa: BLE001 — conteneur qui démarre
+            derniere = exc
+            time.sleep(3)
+    else:
+        raise AssertionError(derniere)
+    f = paramiko.SFTPClient.from_transport(t)
+    assert f is not None
+    print("  sftp :", f.listdir("."), f.listdir("www"), flush=True)
+    with f.open("www/essai.txt", "w") as d:
+        d.write("depuis le sftp")
+    visite(etat["provisoire"], "depuis le sftp", "/essai.txt")
+
+
+def drive() -> None:
+    api("POST", "/web/drive", json={"domaine": DOMAINE, "palier": "starter", "sieges": 1})
+    d = next(d for d in liste("/web/drive") if d["domaine"] == DOMAINE)
+    garder(drive=d["id"], drive_hote=d["hote"])
+    visite(d["hote"], '"installed":true', "/status.php", 420)
+
+
+def sauvegarde() -> None:
+    plan = next(p for p in liste(f"/web/backup?hebergementId={etat['heb']}"))
+    p = f"/web/backup/{plan['id']}"
+    api("POST", p + "/execution")
+    api("POST", p + "/test-restauration")
+    execution = api("GET", p)["executions"][-1]["id"]
+    api("POST", p + "/restauration", json={"executionId": execution, "granularite": "complete"})
+    visite(etat["provisoire"], "PHP", delai=300)
+
+
+def redemarrage() -> None:
+    api("POST", heb() + "/redemarrage", json={"services": ["web"]})
+    visite(etat["provisoire"], "PHP", delai=300)
+
+
+def palier() -> None:
+    api("PATCH", heb(), json={"palier": "pro", "site": "GBM"})
+    visite(etat["provisoire"], "PHP", delai=300)
+
+
+def projet(cible: str) -> None:
+    esp = liste("/espaces")[0]["id"]
+    zone = api("GET", "/zone-applicative")
+    assert cible in zone["ciblesDisponibles"], zone
+    p = api("POST", "/projets", json={"nom": f"lab-{cible.replace('_', '-')}", "espaceId": esp, "cible": cible})
+    v = {"cle": "WHOAMI_NAME", "valeur": f"projet {cible}", "portee": "runtime"}
+    v |= {"environnements": ["production"], "secret": False}
+    api("PUT", f"/projets/{p['id']}/variables", json={"variables": [v]})
+    s = f"/projets/{p['id']}/services"
+    corps = {"type": "application", "environnement": "production", "portConteneur": 80}
+    source = {"type": "image", "ref": "traefik/whoami:v1.11"}
+    api("POST", s, json={**corps, "nom": "web", "source": source})
+    pg = {"nom": "pg", "type": "base", "environnement": "production"}
+    api("POST", s, json={**pg, "moteur": "postgresql", "version": "17"})
+    web = next(x for x in liste(s) if x["nom"] == "web")
+    assert {x["statut"] for x in liste(s)} == {"running"}, liste(s)
+    from synelia.modules.projets.service import domaine_service_vm
+
+    hote = domaine_service_vm(web["id"])
+    if "vip" not in etat:
+        garder(vip=os.environ["PVE_VIP"])
+    visite(hote, f"Name: projet {cible}")
+    j = api("GET", f"{s}/{web['id']}/journaux")
+    print("  journaux :", str(j)[:200], flush=True)
+    api("POST", f"{s}/{web['id']}/arret")
+    r = httpx.get(f"http://{etat['vip']}/", headers={"Host": hote}, timeout=30)
+    assert r.status_code >= 500, r.status_code
+    api("POST", f"{s}/{web['id']}/demarrage")
+    visite(hote, "Name:")
+    garder(**{f"projet_{cible}": [p["id"], p["nom"], hote]})
+
+
+def projet_dedie() -> None:
+    projet("vm")
+
+
+def projet_partage() -> None:
+    projet("vm_partagee")
+
+
+def _supprimer_projet(cible: str) -> None:
+    pid, nom, hote = etat[f"projet_{cible}"]
+    for s in liste(f"/projets/{pid}/services"):
+        api("DELETE", f"/projets/{pid}/services/{s['id']}", params={"confirmation": s["nom"]})
+    absent(hote)
+    api("DELETE", f"/projets/{pid}", params={"confirmation": nom})
+
+
+def supprimer_projets() -> None:
+    for cible in ("vm", "vm_partagee"):
+        if f"projet_{cible}" in etat:
+            _supprimer_projet(cible)
+
+
+def supprimer_drive() -> None:
+    api("DELETE", f"/web/drive/{etat['drive']}", params={"confirmation": DOMAINE})
+    absent(etat["drive_hote"])
+
+
+def supprimer_hebergement() -> None:
+    api("DELETE", heb(), params={"confirmation": etat["provisoire"]})
+    absent(etat["provisoire"])
+
+
+def vms() -> None:
+    """Ce qui tourne vraiment sur le nœud, vu du nœud."""
+    print(subprocess.run(["qm", "list"], capture_output=True, text=True, check=False).stdout)  # noqa: S607
+
+
+connexion()
+for nom in sys.argv[1:]:
+    print(f"── {nom}", flush=True)
+    globals()[nom]()
+    print(f"OK {nom}", flush=True)
