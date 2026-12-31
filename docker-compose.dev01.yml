@@ -62,6 +62,9 @@ x-env-backend: &env-backend
   # optionnelle, l'utilisateur décide de l'adresse — pas de valeur inventée ici. Sans elle,
   # seul le journal structuré (`audit.ancrage`, logs Docker du worker) sert d'ancrage.
   SYNELIA_AUDIT_ANCRAGE_EMAIL: ${SYNELIA_AUDIT_ANCRAGE_EMAIL:-}
+  # Cycle mensuel et relances lancés par le worker : de vraies factures et de vrais courriels.
+  # Vérifier d'abord avec `docker compose exec worker synelia planification`.
+  SYNELIA_FACTURATION_AUTO: ${SYNELIA_FACTURATION_AUTO:-false}
   # Paystack (sandbox) — voir modules/facturation/paystack.py. Vide tant que non configuré :
   # l'API répond alors `clePublique: ""` plutôt que de planter au démarrage.
   PAYSTACK_PUBLIC_KEY: ${PAYSTACK_PUBLIC_KEY:-}

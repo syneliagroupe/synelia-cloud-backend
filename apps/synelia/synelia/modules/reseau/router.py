@@ -15,6 +15,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
+from synelia.modules.observabilite.mesures import releve_ressource, series_ressource
 from synelia.modules.reseau import service, traefik, tunnels
 from synelia.modules.reseau.service import (
     ajouter_regle_amont,
@@ -650,7 +651,18 @@ async def creer_load_balancer(
 async def obtenir_load_balancer(
     lbId: str, ctx: Contexte = Depends(exige(_rbac_lecture, lecture=True))
 ) -> Any:  # noqa: N803
-    return await reconcilier_lb(ctx, await depot_lb.obtenir(ctx, lbId))
+    lb = await reconcilier_lb(ctx, await depot_lb.obtenir(ctx, lbId))
+    r = await releve_ressource(ctx, lbId)
+    lb.metriques = m.Metriques(
+        rps=round(r.get("rps", 0), 2),
+        p50=round(r.get("latence_p50", 0), 1),
+        p95=round(r.get("latence_p95", 0), 1),
+        p99=round(r.get("latence_p99", 0), 1),
+        taux4xx=round(r.get("taux_4xx", 0), 2),
+        taux5xx=round(r.get("taux_5xx", 0), 2),
+        connexions=int(r.get("connexions", 0)),
+    )
+    return lb
 
 
 @router_lb.patch("/{lbId}", response_model=m.LoadBalancer, response_model_exclude_none=True)
@@ -728,7 +740,7 @@ async def obtenir_metriques_load_balancer(
     lbId: str, fenetre: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     await depot_lb.obtenir(ctx, lbId)
-    return {"series": [], "liens": None}
+    return {"series": await series_ressource(ctx, lbId, fenetre, "load_balancer")}
 
 
 @router_lb.put("/{lbId}/pool", response_model=m.LoadBalancer, response_model_exclude_none=True)

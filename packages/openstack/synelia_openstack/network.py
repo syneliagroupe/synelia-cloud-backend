@@ -160,6 +160,9 @@ class NetworkSimule:
     def details_groupe(self, groupe_id: str) -> dict[str, Any] | None:
         return None
 
+    def connexions_lb(self, lb_id: str) -> int | None:
+        return None
+
     def details_lb(self, lb_id: str) -> dict[str, Any] | None:
         return None
 
@@ -185,6 +188,15 @@ class NetworkOpenStack(NetworkSimule):
         if sg is None:
             return None
         return {"id": sg.id}
+
+    def connexions_lb(self, lb_id: str) -> int | None:
+        """Connexions ouvertes selon Octavia ; `None` si le LB a disparu ou ne répond pas."""
+        try:
+            return int(
+                self._c().load_balancer.get_load_balancer_statistics(lb_id).active_connections
+            )
+        except Exception:  # noqa: BLE001 — une mesure manquante, pas une panne
+            return None
 
     def details_lb(self, lb_id: str) -> dict[str, Any] | None:
         """Load balancer Octavia réel (statuts de provisioning/exploitation + VIP) —

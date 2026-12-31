@@ -181,6 +181,7 @@ async def ancrage_quotidien(arret: asyncio.Event) -> None:
 async def demarrer() -> None:
     """Point d'entrée : `synelia worker` sans `SYNELIA_TEMPORAL_ADRESSE` (voir `__main__.py`)."""
     from synelia.app import routeurs_modules
+    from synelia.planification import horloge
 
     routeurs_modules()  # importe les modules → enregistre les exécuteurs (_EXECUTEURS)
     await initialiser_schema()  # sûr : verrou pg_advisory_xact_lock (session.py, étape 1.1)
@@ -194,11 +195,15 @@ async def demarrer() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, arret.set)
 
-    tache_ancrage = asyncio.create_task(ancrage_quotidien(arret))
+    compagnes = [
+        asyncio.create_task(ancrage_quotidien(arret)),
+        asyncio.create_task(horloge(arret)),
+    ]
     try:
         await boucle(arret)
     finally:
-        tache_ancrage.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await tache_ancrage
+        for tache in compagnes:
+            tache.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await tache
     await fermer()

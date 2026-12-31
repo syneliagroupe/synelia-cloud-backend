@@ -11,7 +11,7 @@ Sur SQLite (dev, Vercel sans Postgres) seule la couche applicative s'applique.""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 
 from sqlalchemy import event, text
@@ -80,11 +80,20 @@ async def sans_org(session: AsyncSession) -> AsyncIterator[None]:
     aval de `contexte()` : cette fonction lève *volontairement* le filtre pour une portée plus
     large que l'organisation active du principal, ce n'est pas le même besoin."""
     org = org_id_transaction.get() or ""
+    # Le contextvar aussi : un `commit` dans le bloc ouvre une transaction que l'écouteur
+    # `begin` rescellerait sinon sur l'organisation active.
+    jeton = org_id_transaction.set("")
     await poser(session, "")
     try:
         yield
-    finally:
-        await poser(session, org)
+    except BaseException:
+        org_id_transaction.reset(jeton)
+        # Transaction peut-être avortée : la remise en place échouerait et masquerait la cause.
+        with suppress(Exception):
+            await poser(session, org)
+        raise
+    org_id_transaction.reset(jeton)
+    await poser(session, org)
 
 
 def _sql_politique(table: str) -> str:
