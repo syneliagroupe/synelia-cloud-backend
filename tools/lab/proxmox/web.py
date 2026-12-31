@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -400,38 +402,117 @@ def cron_projet() -> None:
     api("DELETE", f"{s}/{sid}", params={"confirmation": "horloge"})
 
 
+def copie(base: dict, dans: Callable[[str], str]) -> None:
+    """Une base de projet copiée, abîmée, restaurée, puis sa copie supprimée. `dans` lance un
+    script dans le conteneur de la base."""
+    sql = 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc '
+    dans(sql + "'CREATE TABLE IF NOT EXISTS t (n INT); INSERT INTO t VALUES (42)'")
+    plan = {"nom": "essai-base", "scope": {"type": "service", "valeur": base["id"]}}
+    plan |= {"frequence": "quotidien", "mode": "complete", "retentionJours": 7}
+    plan |= {"destinations": [{"type": "local"}]}
+    plan = api("POST", "/sauvegarde/plans", json=plan)
+    api("POST", f"/sauvegarde/plans/{plan['id']}/execution")
+    point = next(x for x in liste("/sauvegarde/points") if x["resourceId"] == base["id"])
+    dans(sql + "'DROP TABLE t'")
+    corps = {"pointId": point["id"], "cible": "origine", "granularite": "complete"}
+    api("POST", "/sauvegarde/restaurations", json=corps)
+    assert "42" in dans(sql + "'SELECT n FROM t'")
+    api("DELETE", f"/sauvegarde/points/{point['id']}", params={"confirmation": base["nom"]})
+    print("  base copiée, abîmée, restaurée", flush=True)
+
+
 def copie_base() -> None:
-    """La base du projet dédié : copiée, abîmée, restaurée, puis copie retirée de l'hôte."""
+    """La base du projet dédié, sur son hôte Docker ; la copie doit quitter l'hôte à la fin."""
     pid = etat["projet_vm"][0]
     pg = next(x for x in liste(f"/projets/{pid}/services") if x["nom"] == "pg")
     vms_ = subprocess.run(["qm", "list"], capture_output=True, text=True, check=True).stdout  # noqa: S607
-    hote = f"vm-projet-{pid[-12:]}"
-    vmid = next(x.split()[0] for x in vms_.splitlines() if x.split()[1] == hote)
+    vmid = next(x.split()[0] for x in vms_.splitlines() if x.split()[1] == f"vm-projet-{pid[-12:]}")
 
-    def dans(script: str) -> str:
+    def hote(script: str) -> str:
         commande = ["qm", "guest", "exec", vmid, "--timeout", "60", "--", "bash", "-c", script]
         r = subprocess.run(commande, capture_output=True, text=True, check=True)  # noqa: S603
         d = json.loads(r.stdout)
         assert d.get("exitcode") == 0, d
         return d.get("out-data", "")
 
-    conteneur = f"$(docker ps -qf name=svc-{pg['id'][-12:]})"
-    psql = f"docker exec {conteneur} sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB -Atc \"{{}}\"'"
-    dans(psql.format("CREATE TABLE IF NOT EXISTS t (n INT); INSERT INTO t VALUES (42)"))
-    plan = {"nom": "essai-base", "scope": {"type": "service", "valeur": pg["id"]}}
-    plan |= {"frequence": "quotidien", "mode": "complete", "retentionJours": 7}
-    plan |= {"destinations": [{"type": "local"}]}
-    plan = api("POST", "/sauvegarde/plans", json=plan)
-    api("POST", f"/sauvegarde/plans/{plan['id']}/execution")
-    point = next(x for x in liste("/sauvegarde/points") if x["resourceId"] == pg["id"])
-    print("  sur l'hôte :", dans(f"ls -s /srv/synelia/sauvegardes/{pg['id']}").split(), flush=True)
-    dans(psql.format("DROP TABLE t"))
-    corps = {"pointId": point["id"], "cible": "origine", "granularite": "complete"}
-    api("POST", "/sauvegarde/restaurations", json=corps)
-    assert "42" in dans(psql.format("SELECT n FROM t"))
-    api("DELETE", f"/sauvegarde/points/{point['id']}", params={"confirmation": pg["nom"]})
-    reste = dans(f"ls /srv/synelia/sauvegardes/{pg['id']} 2>/dev/null || true").strip()
+    copie(pg, lambda x: hote(f"docker exec svc-{pg['id'][-12:]} sh -c {shlex.quote(x)}"))
+    reste = hote(f"ls /srv/synelia/sauvegardes/{pg['id']} 2>/dev/null || true").strip()
     assert not reste, reste
+
+
+def projet_k8s() -> None:
+    """La cible `k8s` sur le k3s de `k3s.sh` : n8n et sa base gardent leurs données au redémarrage,
+    une tâche planifiée s'exécute, la base se copie et se restaure."""
+    from kubernetes import client, config
+
+    config.load_kube_config(str(BASE / "k3s.yaml"))
+    esp = liste("/espaces")[0]["id"]
+    p = next((x for x in liste("/projets") if x["nom"] == "lab-k8s"), None)
+    p = p or api("POST", "/projets", json={"nom": "lab-k8s", "espaceId": esp, "cible": "k8s"})
+    ns, s = f"projet-{p['id']}", f"/projets/{p['id']}/services"
+
+    def dans(service: str, script: str) -> str:
+        r = subprocess.run(  # noqa: S603
+            ["kubectl", "exec", "-n", ns, f"deploy/svc-{service}", "--", "sh", "-c", script],  # noqa: S607
+            env={**os.environ, "KUBECONFIG": str(BASE / "k3s.yaml")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    deja = {x["nom"] for x in liste(s)}
+    if "n8n" not in deja:
+        corps = {"nom": "n8n", "type": "application", "environnement": "production"}
+        api("POST", s, json={**corps, "modeleSlug": "n8n"})
+    if "horloge" not in deja:
+        corps = {"nom": "horloge", "type": "cron", "environnement": "production"}
+        corps |= {"source": {"type": "image", "ref": "alpine:3.23"}}  # type: ignore[dict-item]
+        corps |= {"cron": {"expression": "* * * * *", "commande": "echo top; exit 0"}}  # type: ignore[dict-item]
+        api("POST", s, json=corps)
+    assert {x["statut"] for x in liste(s)} == {"running"}, liste(s)
+    n8n = next(x for x in liste(s) if x["nom"] == "n8n")
+    pg = next(x for x in liste(s) if x["type"] == "base")
+    horloge = next(x for x in liste(s) if x["nom"] == "horloge")
+    ident = api("GET", f"{s}/{n8n['id']}/identifiants")
+
+    def connecter() -> None:
+        corps = {"emailOrLdapLoginId": ident["utilisateur"], "password": ident["motDePasse"]}
+        requete = "wget -qO- --header 'Content-Type: application/json' --post-data '"
+        requete += json.dumps(corps) + "' http://127.0.0.1:5678/rest/login"
+        fin = time.time() + 120
+        while True:
+            try:
+                assert ident["utilisateur"] in dans(n8n["id"], requete)
+                break
+            except AssertionError:
+                if time.time() > fin:
+                    raise
+                time.sleep(4)
+        print("  n8n : compte annoncé connecté", flush=True)
+
+    connecter()
+    for x in (n8n, pg):
+        api("POST", f"{s}/{x['id']}/arret")
+    for x in (pg, n8n):
+        api("POST", f"{s}/{x['id']}/demarrage")
+    connecter()
+    print("  journaux :", str(api("GET", f"{s}/{n8n['id']}/journaux"))[:200], flush=True)
+
+    fin = time.time() + 130
+    while not (d := api("GET", f"{s}/{horloge['id']}")["cron"]).get("derniereExecution"):
+        assert time.time() < fin, d
+        time.sleep(5)
+    api("POST", f"{s}/{horloge['id']}/execution")
+    print("  tâche :", api("GET", f"{s}/{horloge['id']}")["cron"], flush=True)
+
+    copie(pg, lambda script: dans(pg["id"], script))
+    for x in sorted(liste(s), key=lambda x: x["type"] == "base"):
+        api("DELETE", f"{s}/{x['id']}", params={"confirmation": x["nom"]})
+    api("DELETE", f"/projets/{p['id']}", params={"confirmation": "lab-k8s"})
+    noms = [n.metadata.name for n in client.CoreV1Api().list_namespace().items]
+    assert ns not in noms, noms
 
 
 def tache() -> None:
