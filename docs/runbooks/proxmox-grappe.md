@@ -11,7 +11,7 @@ fonctions sont prouvées, pas les performances ni la tenue dans la durée.
 | Réseau d'un Espace sur trois nœuds, sortie Internet, isolation entre deux Espaces | oui |
 | Migration à chaud | oui, sans redémarrer, réseau conservé |
 | Nœud redémarré | les VM allumées se rallument, celles éteintes au portail le restent |
-| Nœud coupé net | @@PANNE@@ |
+| Nœud coupé net | les VM repartent ailleurs en deux minutes et demie, même adresse ; perdu : ce qui suit la dernière copie (36 s lors d'un essai, 5 min au plus prévues). Le portail prévient. Au retour du nœud, les copies vers lui reprennent seules |
 | Instantané, puis retour en arrière, puis reprise des copies | oui, le plus récent seulement |
 | Sauvegarde, puis démarrage de cette sauvegarde | oui |
 | Copies entre nœuds | la première de chaque VM : une à trois minutes par nœud ; les suivantes : deux secondes |
@@ -183,13 +183,16 @@ capacité devient celle des trois nœuds.
 
 ## 7. Quand un nœud tombe
 
-1. Pendant une à deux minutes, Proxmox attend d'être sûr. Le portail répond que ces machines sont
+1. Pendant deux à trois minutes, Proxmox attend d'être sûr. Le portail répond que ces machines sont
    injoignables ; il ne les croit jamais supprimées.
 2. Les VM redémarrent sur les deux autres nœuds, avec les mêmes adresses, depuis leur dernière copie. Kubernetes à
    trois serveurs continue ; son troisième serveur attend le retour du nœud, pour ne pas en mettre
    deux au même endroit.
 3. Les créations continuent sur les deux nœuds restants.
 4. Au retour du nœud, les VM ne reviennent pas seules. Répartir par la migration du portail.
+5. L'ancien nœud garde un petit disque `vm-<n>-cloudinit` de chaque VM partie. Le portail évite ce
+   numéro pour ses créations. Pour l'effacer, une fois sûr que la VM n'est plus sur ce nœud :
+   `pvesm free vmdata:vm-<n>-cloudinit` sur lui.
 
 Quand un nœud redémarre, une VM allumée ou créée par le portail se rallume ; éteinte au portail, elle
 reste éteinte. C'est vrai aussi d'un nœud seul. Deux limites :
