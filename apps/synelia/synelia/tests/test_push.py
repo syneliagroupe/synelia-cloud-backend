@@ -63,6 +63,7 @@ async def test_validation_de_flux_pousse_aux_approbateurs(client, envois):
     await _attendre(envois)
     assert envois[0]["to"] == "ExponentPushToken[approbateur]"
     assert envois[0]["title"].startswith("Validation demandée")
+    assert envois[0]["data"]["lien"] == f"/app/ia/orchestration/{fid}"
 
 
 async def _attendre(envois):
