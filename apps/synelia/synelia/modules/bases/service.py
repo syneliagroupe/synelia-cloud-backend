@@ -20,7 +20,6 @@ from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.modules.bases import installation as inst
-from synelia.modules.reseau.service import reseau_amont
 from synelia.travaux import Executeur, demarrer_travail, executeur
 
 depot = Depot("base_managee", m.BaseManagee)
@@ -201,6 +200,7 @@ async def creer_instance(
     """La VM de la base, où `operation` démarre : `{id, ip_privee}`. `image` : ce qu'elle copie
     au lieu d'une VM neuve (VM Proxmox, image Glance). `primaire` : la VM à recopier."""
     from synelia.modules.espaces.service import depot as depot_espaces
+    from synelia.modules.reseau.service import reseau_amont
 
     sec = await depot.secrets(ctx, base.id)
     secrets_espace = await depot_espaces.secrets(ctx, base.espaceId)
@@ -330,8 +330,10 @@ async def exiger_disponible(ctx: Contexte, base: m.BaseManagee) -> None:
 
 
 async def creer(ctx: Contexte, corps: m.BaseManageeCreation) -> tuple[m.BaseManagee, dict]:
+    if corps.version and not inst.version_valide(corps.version):
+        message = "Attendu : un numéro de version, par exemple « 16 » ou « 8.4 »."
+        raise erreurs.validation(message, {"version": message})
     exiger_palier(corps.palier)
-    await reseau_amont(ctx, corps.espaceId, corps.reseauId)
     if await hote(ctx, corps.espaceId) is None:
         await gabarit_pour_palier(corps.palier, corps.tailleGo or 20)
     identifiants = generer_identifiants(corps.moteur)

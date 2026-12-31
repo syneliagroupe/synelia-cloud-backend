@@ -424,7 +424,6 @@ class ExecuteurVmCreate(Executeur):
             from synelia.modules.reseau.service import reseau_amont
             from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
-            reseau_id = await reseau_amont(ctx, vm.espaceId, entre.get("reseauId"))
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             # Clé d'accès admin (même clé de zone que `web_hebergement`/`projets`) ajoutée à
             # celle(s) de l'utilisateur, jamais à la place : sans ça une VM créée sans clé ou
@@ -444,7 +443,7 @@ class ExecuteurVmCreate(Executeur):
                     # compris quand la requête ne donnait que vcpu/ramGo/diskGo : sans lui Nova
                     # aurait reçu un `flavorRef` nul.
                     gabarit=await gabarit_pour(p, vm.flavor, vm.vcpu, vm.ramGo, vm.diskGo),
-                    reseau_id=reseau_id,
+                    reseau_id=await reseau_amont(ctx, vm.espaceId, entre.get("reseauId")),
                     cles_ssh_publiques=_cles(entre, cle_admin),
                     cloud_init=entre.get("cloudInit"),
                     cle_ssh=entre.get("cleSsh"),
@@ -530,7 +529,9 @@ class ExecuteurVmCompose(Executeur):
             from synelia.modules.reseau.service import reseau_amont
             from synelia.modules.web_hebergement.service import assurer_cle_ssh_zone
 
-            reseau_id = await reseau_amont(ctx, espace_id or "", entre.get("reseauId"))
+            reseau_id = (
+                await reseau_amont(ctx, espace_id, entre.get("reseauId")) if espace_id else None
+            )
             gabarits = entre.get("gabarits") or {}
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             cle_admin = await assurer_cle_ssh_zone(ctx)

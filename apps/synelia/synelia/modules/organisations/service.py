@@ -32,6 +32,17 @@ def visible(ctx: Contexte, org_id: str) -> bool:
     return bool(p) and (p.est_admin_plateforme or org_id == ctx.org_id_ou_none)
 
 
+async def exiger_membre(ctx: Contexte, utilisateur_id: str) -> None:
+    """Un siège ne s'attribue qu'à un membre de l'organisation."""
+    q = select(Membership.id).where(
+        Membership.org_id == ctx.org_id, Membership.utilisateur_id == utilisateur_id
+    )
+    if (await ctx.session.execute(q.limit(1))).first() is None:
+        raise erreurs.validation(
+            "Cette personne n'est pas membre de votre organisation.", {"userId": "inconnu"}
+        )
+
+
 async def obtenir(ctx: Contexte, org_id: str) -> Organisation:
     """404 pour toute organisation qui n'est pas la sienne (sauf équipe Synelia)."""
     o = await ctx.session.get(Organisation, org_id) if visible(ctx, org_id) else None
