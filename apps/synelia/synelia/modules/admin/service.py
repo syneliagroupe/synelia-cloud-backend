@@ -6,19 +6,31 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from synelia_contract import modeles as m
 from synelia_db import rls
-from synelia_db.modeles import Audit, Membership, Organisation, Ressource, Travail, Utilisateur
+from synelia_db.modeles import (
+    Audit,
+    CleApi,
+    Membership,
+    Organisation,
+    Ressource,
+    SessionAuth,
+    Travail,
+    Utilisateur,
+)
 from synelia_kernel import courriel, erreurs
-from synelia_kernel.dates import depuis_iso, maintenant
+from synelia_kernel.dates import dans, depuis_iso, maintenant
+from synelia_kernel.ids import jeton_opaque
 from synelia_kernel.journal import journal
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
+from synelia import push
 from synelia.cibles import depot_backend, depot_placement, socle_repond
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.securite import hacher_jeton
 from synelia.travaux import Executeur, executeur
 
 log = journal("admin")
@@ -488,6 +500,55 @@ async def envoyer_courriels(
         return u.id
 
     return {i for i in await asyncio.gather(*(un(u) for u in destinataires)) if i}
+
+
+async def prevenir_admins(ctx: Contexte, org_id: str, sujet: str, paragraphes: list[str]) -> None:
+    """Courriel et notification aux administrateurs du client. Au mieux : une messagerie en
+    panne n'annule pas l'action, le journal d'audit du client en garde la trace."""
+    admins = await membres_a_prevenir(ctx, org_id, ["org_admin"])
+    await envoyer_courriels(admins, sujet, paragraphes)
+    await push.notifier(ctx.session, sujet, paragraphes[0], utilisateur_ids=[u.id for u in admins])
+
+
+async def inviter_membre_equipe(ctx: Contexte, u: Utilisateur) -> None:
+    """Même jeton que « mot de passe oublié », valable trois jours : le premier mot de passe."""
+    brut = jeton_opaque()
+    u.reinit_jeton_hash = hacher_jeton(brut)
+    u.reinit_expire_le = dans(3 * 86400)
+    await envoyer_courriels(
+        [u],
+        "Votre accès à l'équipe Synelia Cloud",
+        ["Un compte vous a été ouvert. Choisissez votre mot de passe : ce lien vaut trois jours."],
+        bouton_texte="Choisir mon mot de passe",
+        bouton_url=f"{ctx.reglages.url_frontend}/reinitialiser-mot-de-passe?jeton={brut}",
+    )
+
+
+async def exiger_autre_super_admin(ctx: Contexte, u: Utilisateur) -> None:
+    """Refuse de retirer ou de rétrograder le dernier super administrateur."""
+    if (u.equipe or {}).get("role") != "super_admin":
+        return
+    if not any(
+        x.id != u.id and (x.equipe or {}).get("role") == "super_admin"
+        for x in await membres_equipe(ctx)
+    ):
+        raise erreurs.conflit(
+            "Impossible de retirer le dernier super administrateur.", code="dernier_super_admin"
+        )
+
+
+async def couper_acces(ctx: Contexte, u: Utilisateur) -> None:
+    """Départ de l'équipe : sessions fermées et jetons plateforme créés par lui révoqués."""
+    for table, filtre in (
+        (SessionAuth, SessionAuth.utilisateur_id == u.id),
+        (CleApi, and_(CleApi.cree_par == u.id, CleApi.org_id.is_(None))),
+    ):
+        await ctx.session.execute(
+            update(table)
+            .where(filtre, table.revoquee_le.is_(None))
+            .values(revoquee_le=maintenant())
+            .execution_options(synchronize_session="fetch")
+        )
 
 
 def _equipe(u: Utilisateur) -> dict[str, Any] | None:
