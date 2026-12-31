@@ -1054,10 +1054,15 @@ class HoteProxmox(_Pve):
         s = self._api("GET", self._qemu(hote_id) + "/status/current") or {}
         if s.get("status") != "running" or not s.get("maxmem"):
             return None
-        return {
-            "cpu": float(s.get("cpu") or 0) * 100,
-            "ram": float(s.get("mem") or 0) / float(s["maxmem"]) * 100,
-        }
+        ram = float(s.get("mem") or 0) / float(s["maxmem"]) * 100
+        try:
+            # `mem` compte le cache disque de Linux comme occupé : ~90 % en permanence sur un hôte
+            # Docker. Seul le noyau de la VM sait ce qui reste disponible.
+            lu = dict(re.findall(r"(\w+):\s+(\d+)", self.lire_fichier(hote_id, "/proc/meminfo")))
+            ram = (1 - int(lu["MemAvailable"]) / int(lu["MemTotal"])) * 100
+        except (erreurs.AppError, KeyError):
+            pass  # agent muet : la mesure de l'hyperviseur vaut mieux que rien
+        return {"cpu": float(s.get("cpu") or 0) * 100, "ram": ram}
 
     def supprimer(self, hote_id: str) -> None:
         VmProxmox(self.cfg, self._http).supprimer(hote_id)
