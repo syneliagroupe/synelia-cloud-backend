@@ -7,6 +7,9 @@ l'agent invité, sans SSH ni cloud-init. La porte publique est un répartiteur T
 zone (même pilote que les load balancers clients), qui relit sur le portail une route
 `Host()` par service exposé et l'envoie au Traefik de l'hôte, qui la sert au conteneur.
 
+L'entrée sert aussi l'hébergement web (`web_hebergement.vps_pve`) : routes `Host()` en HTTP et
+HTTPS (Let's Encrypt), et un port TCP par hébergement pour le SFTP.
+
 Le joker DNS des noms provisoires (`*.cloud.dev01…`) doit pointer sur l'IP publique de ce
 répartiteur (`paas_vip` dans les secrets de la zone).
 
@@ -17,6 +20,7 @@ ponytail: deux premiers services lancés au même instant peuvent créer deux h�
 from __future__ import annotations
 
 import hmac
+import re
 from secrets import token_urlsafe
 from typing import Any
 
@@ -29,8 +33,14 @@ from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 
 RACINE = "/srv/synelia"
+DOMAINE_PROVISOIRE = ".cloud.dev01.ovh.smile.ci"
+PORT_SFTP_VM = 2222  # conteneur `atmoz/sftp` des serveurs d'hébergement
 GABARIT_DEDIE = Gabarit("paas", "paas", 1, 2, 20)
 GABARIT_PARTAGE = Gabarit("paas-partage", "paas-partage", 4, 8, 80)
+PORT_SFTP_MIN, PORT_SFTP_MAX = 49000, 51999  # même plage que `web_hebergement.sftp_dev01`
+# Les points d'entrée de Traefik sont statiques : en ajouter un redémarre l'entrée de tous les
+# clients. On les ouvre donc par lots.
+_LOT_SFTP = 20
 _FIN = "SYNELIA_FIN"  # délimiteur des heredocs : jamais seul sur une ligne de YAML généré
 
 
@@ -109,6 +119,20 @@ cd {RACINE} && docker compose up -d
 """
 
 
+def _spec_entree(ctx: Contexte, zone: dict[str, str], ports_sftp: int) -> SpecLb:
+    r = ctx.reglages
+    sftp = range(PORT_SFTP_MIN, PORT_SFTP_MIN + ports_sftp)
+    return SpecLb(
+        nom="paas",
+        ecouteurs=(("http", 80), ("https", 443), *(("tcp", p) for p in sftp)),
+        url_config=f"{r.url_publique}{r.prefixe_api}/interne/paas/traefik",
+        jeton=zone["paas_jeton"],
+        reseau_id=zone.get("reseau_id") or None,
+        adresse=zone["paas_vip"],
+        etiquettes={"zone": "paas"},
+    )
+
+
 async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     """Le répartiteur Traefik de la zone, créé au premier besoin, sur une adresse publique
     des plages du socle (inscrite comme IP publique plateforme pour ne pas être reprise)."""
@@ -138,21 +162,12 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
     )
     await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": adresse})
     jeton = token_urlsafe(32)
+    zone = {**zone, "paas_jeton": jeton}
     await _ecrire_zone(ctx, {"paas_jeton": jeton, "paas_ip_id": ip.id})
     await ctx.session.commit()  # rend le verrou de `adresse_libre` avant la création, longue
-    r = ctx.reglages
-    res = await p.creer(
-        SpecLb(
-            nom="paas",
-            ecouteurs=(("http", 80),),
-            url_config=f"{r.url_publique}{r.prefixe_api}/interne/paas/traefik",
-            jeton=jeton,
-            reseau_id=zone.get("reseau_id") or None,
-            adresse=adresse,
-            etiquettes={"zone": "paas"},
-        )
-    )
+    res = await p.creer(_spec_entree(ctx, {**zone, "paas_vip": adresse}, _LOT_SFTP))
     maj = {
+        "paas_sftp_ouverts": str(_LOT_SFTP),
         "paas_lb_vm_id": res["lb_vm_id"],
         "paas_lb_ip_privee": res["lb_ip_privee"],
         "paas_vip": res["vip"],
@@ -212,7 +227,7 @@ cd {racine} && docker compose up -d
 """,
     )
     if hote_public:
-        await _ecrire_zone(ctx, {f"paas_route_{service_id}": f"{hote_public} {ip}"})
+        await publier_route(ctx, service_id, hote_public, ip)
 
 
 async def executer(ctx: Contexte, projet: m.Projet, script: str) -> str | None:
@@ -224,8 +239,54 @@ async def executer(ctx: Contexte, projet: m.Projet, script: str) -> str | None:
     return await p.executer(sec["pve_hote_id"], script)
 
 
+async def publier_route(ctx: Contexte, route_id: str, hote: str, ip: str) -> None:
+    """`hote` finit dans une règle Traefik de l'entrée partagée entre organisations : jamais
+    autre chose qu'un nom DNS, et jamais celui d'une route déjà servie pour un autre."""
+    hote = hote.lower()
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", hote) or ".." in hote:
+        raise erreurs.conflit(f"Nom d'hôte invalide : « {hote} ».", code="hote_invalide")
+    cle = f"paas_route_{route_id}"
+    for k, v in (await _zone(ctx)).items():
+        if not v or k == cle or not k.startswith("paas_route_"):
+            continue
+        # Même serveur : un site installé sur le domaine de son hébergement, servi deux fois.
+        if v.split(" ")[0] == hote and v != f"{hote} {ip}":
+            raise erreurs.conflit(f"« {hote} » est déjà servi.", code="hote_deja_route")
+    await _ecrire_zone(ctx, {cle: f"{hote} {ip}"})
+
+
 async def retirer_route(ctx: Contexte, service_id: str) -> None:
     await _ecrire_zone(ctx, {f"paas_route_{service_id}": ""})
+
+
+async def ouvrir_sftp(ctx: Contexte, hebergement_id: str, ip: str) -> tuple[str, int]:
+    """(hôte public, port) du SFTP d'un hébergement : un port TCP de l'entrée lui est réservé."""
+    zone = await assurer_entree(ctx)
+    cle = f"sftp_route_{hebergement_id}"
+    if zone.get(cle):
+        port = int(zone[cle].split(" ")[0])
+    else:
+        pris = {int(v.split(" ")[0]) for k, v in zone.items() if k.startswith("sftp_route_") and v}
+        libres = (p for p in range(PORT_SFTP_MIN, PORT_SFTP_MAX + 1) if p not in pris)
+        port = next(libres, 0)
+        if not port:
+            raise erreurs.conflit("Plus aucun port SFTP libre.", code="ports_epuises")
+    ouverts = int(zone.get("paas_sftp_ouverts") or 0)
+    if port >= PORT_SFTP_MIN + ouverts:
+        ouverts = (port - PORT_SFTP_MIN) // _LOT_SFTP * _LOT_SFTP + _LOT_SFTP
+        p = await pilote_zone(ctx, PiloteLb)
+        await p.ecouteurs({"lb_vm_id": zone["paas_lb_vm_id"]}, _spec_entree(ctx, zone, ouverts))
+    await _ecrire_zone(ctx, {cle: f"{port} {ip}", "paas_sftp_ouverts": str(ouverts)})
+    return zone["paas_vip"], port
+
+
+async def fermer_hebergement(ctx: Contexte, hebergement_id: str, *, sftp_seul: bool = False):
+    """Retire de l'entrée le SFTP d'un hébergement et, sauf `sftp_seul`, toutes ses routes."""
+    maj = {f"sftp_route_{hebergement_id}": ""}
+    if not sftp_seul:
+        prefixe = f"paas_route_{hebergement_id}_"
+        maj |= {k: "" for k in await _zone(ctx) if k.startswith(prefixe)}
+    await _ecrire_zone(ctx, maj)
 
 
 async def supprimer_hote_projet(ctx: Contexte, projet: m.Projet) -> None:
@@ -250,11 +311,36 @@ async def configuration_traefik(ctx: Contexte, autorisation: str | None) -> dict
         raise erreurs.non_authentifie("Jeton de répartiteur invalide.")
     routers: dict[str, Any] = {}
     services: dict[str, Any] = {}
+    tcp: dict[str, Any] = {"routers": {}, "services": {}}
     for cle, valeur in zone.items():
+        if cle.startswith("sftp_route_") and valeur:
+            port, ip = valeur.split(" ", 1)
+            nom = f"sftp-{port}"
+            tcp["routers"][nom] = {
+                "entryPoints": [f"tcp-{port}"],
+                "rule": "HostSNI(`*`)",
+                "service": nom,
+            }
+            tcp["services"][nom] = {
+                "loadBalancer": {"servers": [{"address": f"{ip}:{PORT_SFTP_VM}"}]}
+            }
         if not cle.startswith("paas_route_") or " " not in (valeur or ""):
             continue
         nom = cle.removeprefix("paas_route_")
         hote, ip = valeur.split(" ", 1)
         routers[nom] = {"entryPoints": ["tcp-80"], "rule": f"Host(`{hote}`)", "service": nom}
         services[nom] = {"loadBalancer": {"servers": [{"url": f"http://{ip}:80"}]}}
-    return {"http": {"routers": routers, "services": services}} if routers else {}
+        # Les noms provisoires ont leur TLS au vhost joker de dev01 ; un nom client a le sien
+        # ici. Une entrée d'avant le HTTPS n'a pas ce point d'entrée tant qu'on ne l'a pas relue.
+        if zone.get("paas_sftp_ouverts") and not hote.endswith(DOMAINE_PROVISOIRE):
+            routers[f"{nom}-tls"] = {
+                **routers[nom],
+                "entryPoints": ["tcp-443"],
+                "tls": {"certResolver": "le"},
+            }
+    conf: dict[str, Any] = {}
+    if routers:
+        conf["http"] = {"routers": routers, "services": services}
+    if tcp["routers"]:
+        conf["tcp"] = tcp
+    return conf

@@ -84,13 +84,11 @@ async def activer_drive(
         cible_type="web_drive",
         cible_id=drive.id,
         entree=corps.model_dump(mode="json"),
-        # Libellés alignés sur `ExecuteurDriveActivate.etape` (indices 0 et 1) depuis le
-        # rework « pas de VM dédiée » : l'ancien libellé « Créer le serveur Nextcloud
-        # (OpenStack) » décrivait encore l'ancienne architecture (une VM par Drive) alors que
-        # l'exécuteur installe désormais Nextcloud par SSH sur le VPS déjà en service.
+        # Libellés alignés sur `ExecuteurDriveActivate.etape` (indices 0 et 1), sans nom de
+        # produit amont : le même travail tourne sur OpenStack et sur Proxmox.
         etapes=[
-            {"nom": "Installer Nextcloud sur le VPS de l'hébergement (SSH)", "dureeS": 40},
-            {"nom": "Router le domaine sur le load balancer partagé (Octavia)", "dureeS": 10},
+            {"nom": "Installer Nextcloud sur le VPS de l'hébergement", "dureeS": 40},
+            {"nom": "Router le domaine sur le load balancer partagé", "dureeS": 10},
         ],
     )
 
