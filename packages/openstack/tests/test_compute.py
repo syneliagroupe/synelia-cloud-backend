@@ -176,3 +176,36 @@ def test_migration_jugee_sur_son_etat_pas_sur_la_machine(statut: str) -> None:
     else:
         with pytest.raises(erreurs.AppError, match="n'a pas abouti"):
             compute.migrer("srv")
+
+
+@pytest.mark.parametrize("fin", ["active", "killed"])
+def test_instantane_attend_un_glance_lent_et_ne_laisse_pas_d_image(
+    monkeypatch: pytest.MonkeyPatch, fin: str
+) -> None:
+    pytest.importorskip("openstack")
+    from keystoneauth1.exceptions import ConnectTimeout
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    reponses = iter(["saving", ConnectTimeout("timed out"), fin])
+    supprimees: list[str] = []
+
+    def get_image(_: str) -> SimpleNamespace:
+        if isinstance(r := next(reponses), Exception):
+            raise r
+        return SimpleNamespace(status=r)
+
+    serveur = SimpleNamespace(create_image=lambda *_: "img")
+    c = SimpleNamespace(
+        compute=SimpleNamespace(get_server=lambda _: serveur),
+        image=SimpleNamespace(
+            get_image=get_image, delete_image=lambda i, **_: supprimees.append(i)
+        ),
+    )
+    compute = ComputeOpenStack()
+    compute._connexion_pour = lambda _: c
+    if fin == "active":
+        assert compute.instantane("srv", "nuit") == "img" and not supprimees
+    else:
+        with pytest.raises(erreurs.AppError, match="n'a pas abouti"):
+            compute.instantane("srv", "nuit")
+        assert supprimees == ["img"]

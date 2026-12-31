@@ -532,8 +532,31 @@ class ComputeOpenStack(ComputeSimule):
     ) -> str:
         """L'image appartient au projet de la connexion : avec les `identifiants` de l'Espace,
         un serveur du même Espace peut en naître."""
+        import time
+
+        from keystoneauth1.exceptions import RetriableConnectionFailure
+        from openstack.exceptions import NotFoundException
+        from synelia_kernel import erreurs
+
         c = self._connexion_pour(identifiants)
-        return c.compute.create_server_image(serveur_id, nom, wait=True).id
+        image_id = c.compute.get_server(serveur_id).create_image(c.compute, nom)
+        fin = time.monotonic() + 3600
+        statut = "queued"
+        while statut in ("queued", "saving", "importing") and time.monotonic() < fin:
+            time.sleep(3)
+            try:
+                statut = c.image.get_image(image_id).status
+            except RetriableConnectionFailure:
+                # Glance occupé à recevoir l'image peut tarder à répondre : la copie continue.
+                continue
+            except NotFoundException:  # Nova retire l'image quand la capture échoue
+                statut = "absente"
+        if statut != "active":
+            c.image.delete_image(image_id, ignore_missing=True)
+            raise erreurs.amont_indisponible(
+                "glance", f"L'instantané n'a pas abouti (image « {statut} »)."
+            )
+        return image_id
 
     def taille_image_go(self, image_id: str) -> float:
         """Taille réelle de l'image dans Glance, en Go."""
