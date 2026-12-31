@@ -242,6 +242,36 @@ async def test_migration_campagnes_cycle(client):
     assert mig["statut"] == "planifiee" and mig["migrees"] == 0
 
 
+async def test_migration_campagne_replanifiee(client):
+    corps = {"nom": "Vague 3", "backendSource": "a", "backendCible": "b", "fenetre": "Samedi 22h"}
+    r = await client.post("/v1/admin/migration/campagnes", json=corps)
+    url = f"/v1/admin/migration/campagnes/{r.json()['id']}"
+    assert (await client.post(f"{url}/suspension")).status_code == 202
+
+    r = await client.patch(url, json={"fenetre": "Dimanche 02h", "statut": "planifiee"})
+    assert r.status_code == 200, r.text
+    c = r.json()
+    assert (c["nom"], c["fenetre"], c["statut"]) == ("Vague 3", "Dimanche 02h", "planifiee")
+
+    assert (await client.patch(url, json={"fenetre": " "})).status_code == 422
+    assert (await client.patch(url, json={"statut": "terminee"})).status_code == 422
+    assert (await client.patch(f"{url}x", json={})).status_code == 404
+
+
+async def test_migration_campagne_en_cours_non_replanifiable(client):
+    from synelia_db.modeles import Ressource
+    from synelia_db.session import fabrique
+
+    corps = {"nom": "Vague 4", "backendSource": "a", "backendCible": "b", "fenetre": "Samedi 22h"}
+    cid = (await client.post("/v1/admin/migration/campagnes", json=corps)).json()["id"]
+    async with fabrique()() as s:
+        ligne = await s.get(Ressource, cid)
+        ligne.donnees = {**ligne.donnees, "statut": "en_cours"}
+        await s.commit()
+    r = await client.patch(f"/v1/admin/migration/campagnes/{cid}", json={"fenetre": "Dimanche"})
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "etat_invalide", r.text
+
+
 async def test_conformite(client):
     r = await client.get("/v1/admin/conformite")
     assert r.status_code == 200, r.text
@@ -398,6 +428,34 @@ async def test_tickets_cycle(client):
         f"/v1/admin/tickets/{tid}/messages", json={"contenu": "Nous investiguons."}
     )
     assert r.status_code == 201, r.text
+
+
+async def test_ticket_interne_ou_pour_un_client(client):
+    """Interne : jamais chez un client, même si l'opérateur est en train de le regarder."""
+    synelia = client.org_id
+    r = await client.post("/v1/organisations", json={"nom": "Cliente SA", "pays": "CI"})
+    assert r.status_code == 201, r.text
+    cliente = r.json()["id"]
+    corps = {"sujet": "Travail bloqué", "gravite": "majeure", "contenu": "Étape 3 en échec."}
+
+    vue_cliente = {"X-Organisation-Id": cliente}
+    r = await client.post(
+        "/v1/admin/tickets", json={**corps, "ressourcesLiees": ["job-1"]}, headers=vue_cliente
+    )
+    assert r.status_code == 201, r.text
+    interne = r.json()
+    assert interne["orgId"] == synelia and interne["ressourcesLiees"] == ["job-1"]
+    assert interne["messages"][0]["role"] == "synelia" and interne["slaRestantMin"] > 0
+
+    r = await client.post("/v1/admin/tickets", json={**corps, "orgId": cliente})
+    assert r.status_code == 201 and r.json()["orgId"] == cliente, r.text
+    vus = (await client.get("/v1/support/tickets", headers=vue_cliente)).json()["donnees"]
+    assert [t["id"] for t in vus] == [r.json()["id"]]
+
+    r = await client.post("/v1/admin/tickets", json={**corps, "orgId": "inconnue"})
+    assert r.status_code == 404, r.text
+    r = await client.post("/v1/admin/tickets", json={**corps, "sujet": " "})
+    assert r.status_code == 422, r.text
 
 
 # ── clients ──────────────────────────────────────────────────────────────
