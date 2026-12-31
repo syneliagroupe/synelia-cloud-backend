@@ -14,7 +14,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import func, select, text
 from synelia_db import rls
-from synelia_db.modeles import Membership, Organisation, Ressource, Travail, Utilisateur
+from synelia_db.modeles import Organisation, Ressource, Travail
 from synelia_db.session import CLE_VERROU_FACTURATION
 from synelia_kernel import argent, courriel
 from synelia_kernel.dates import depuis_iso, maintenant
@@ -187,7 +187,10 @@ async def _emettre(ctx: Contexte, org: Organisation, mois: str) -> dict[str, Any
 async def _prevenir(
     ctx: Contexte, org_id: str, facture: dict[str, Any], sujet: str, corps: str
 ) -> None:
-    """Courriel aux org_admin et push : une panne d'envoi ne défait jamais une facture émise."""
+    """Courriel aux administrateurs et responsables facturation, et push : une panne d'envoi ne
+    défait jamais une facture émise."""
+    from synelia.modules.admin import service as admin_service
+
     await push.notifier(
         ctx.session,
         sujet,
@@ -196,24 +199,14 @@ async def _prevenir(
         org_id=org_id,
         action="invoice.view",
     )
-    q = (
-        select(Utilisateur.email, Utilisateur.nom)
-        .join(Membership, Membership.utilisateur_id == Utilisateur.id)
-        .where(Membership.org_id == org_id, Membership.role == "org_admin")
-        .distinct()
+    membres = await admin_service.membres_a_prevenir(ctx, org_id, ["org_admin", "billing_manager"])
+    await admin_service.envoyer_courriels(
+        membres,
+        f"{sujet} — Synelia Cloud",
+        [corps],
+        bouton_texte="Voir la facture",
+        bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{facture['id']}",
     )
-    for email, nom in (await ctx.session.execute(q)).all():
-        try:
-            await courriel.envoyer(
-                email,
-                f"{sujet} — Synelia Cloud",
-                f"Bonjour {nom},",
-                [corps],
-                bouton_texte="Voir la facture",
-                bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{facture['id']}",
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("facturation.courriel_echoue", facture=facture["id"], erreur=str(exc))
 
 
 @executeur("facturation.cycle")
@@ -305,13 +298,38 @@ async def relances_dues(ctx: Contexte, jour: date) -> list[tuple[dict[str, Any],
     return dues
 
 
+async def _marquer_impayees(ctx: Contexte, jour: date) -> None:
+    """Passe en `impayee` les factures échues. Le verrou relit le statut : une facture réglée
+    entre-temps ne redevient pas due."""
+    q = (
+        select(Ressource)
+        .where(
+            Ressource.type == "facture",
+            Ressource.supprime_le.is_(None),
+            Ressource.donnees["statut"].as_string() == "emise",
+            Ressource.donnees["echeance"].as_string() < jour.isoformat(),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for r in (await ctx.session.execute(q)).scalars().all():
+        if r.donnees["total"] > 0:
+            r.statut = "impayee"
+            r.donnees = {**r.donnees, "statut": "impayee"}
+
+
 @executeur("facturation.relances")
 class ExecuteurRelances(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         jour = depuis_iso(travail.contexte["echeance"]).date()
         async with rls.sans_org(ctx.session):
+            await _marquer_impayees(ctx, jour)
+            await ctx.session.commit()
             await _verrouiller(ctx)
             dues = await relances_dues(ctx, jour)
+            if dues and not courriel.configure():
+                # Avant toute écriture : une relance notée sans être partie ne repartirait jamais.
+                raise RuntimeError(f"{len(dues)} relance(s) en attente : aucun compte SMTP.")
             for f, palier in dues:
                 ctx.session.add(
                     Ressource(
