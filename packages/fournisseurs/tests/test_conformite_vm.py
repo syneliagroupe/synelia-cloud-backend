@@ -518,3 +518,18 @@ def test_proxmox_volume_est_un_disque_de_vm() -> None:
     vol.detacher(volid, vm)
     vol.supprimer(volid)
     assert not any(str(x).startswith(volid) for x in conf.values())
+
+
+def test_pannes_simulees_au_nom_de_la_machine() -> None:
+    p = VmSimulee()
+    spec = v.SpecVm("panne-creation-01", "ubuntu-24.04", GABARIT)
+    with pytest.raises(erreurs.AppError):
+        p.creer(spec)
+    assert p.statut(p.creer(spec).id) == v.StatutVm.en_marche  # la reprise aboutit
+
+    vm = p.creer(v.SpecVm("panne-amont-01", "ubuntu-24.04", GABARIT)).id
+    for appel in (p.console, p.journaux, lambda i: p.action(i, "arret")):
+        with pytest.raises(erreurs.AppError) as e:
+            appel(vm)
+        assert e.value.statut == 424 and e.value.integration == "hyperviseur"
+    p.supprimer(vm)  # la suppression reste possible : rien ne traîne après un test
