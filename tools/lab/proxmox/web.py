@@ -459,8 +459,8 @@ def copie_base() -> None:
 
 
 def projet_k8s() -> None:
-    """La cible `k8s` sur le k3s de `k3s.sh` : n8n et sa base gardent leurs données au redémarrage,
-    une tâche planifiée s'exécute, la base se copie et se restaure."""
+    """La cible `k8s` sur le k3s de `k3s.sh` : n8n garde son compte au redémarrage, une
+    tâche planifiée s'exécute, une base se copie et se restaure."""
     from kubernetes import client, config
 
     config.load_kube_config(str(BASE / "k3s.yaml"))
@@ -489,6 +489,9 @@ def projet_k8s() -> None:
         corps |= {"source": {"type": "image", "ref": "alpine:3.23"}}  # type: ignore[dict-item]
         corps |= {"cron": {"expression": "* * * * *", "commande": "echo top; exit 0"}}  # type: ignore[dict-item]
         api("POST", s, json=corps)
+    if "pg" not in deja:
+        corps = {"nom": "pg", "type": "base", "environnement": "production"}
+        api("POST", s, json={**corps, "moteur": "postgresql", "version": "17"})
     assert {x["statut"] for x in liste(s)} == {"running"}, liste(s)
     n8n = next(x for x in liste(s) if x["nom"] == "n8n")
     pg = next(x for x in liste(s) if x["type"] == "base")
@@ -526,9 +529,7 @@ def projet_k8s() -> None:
     print("  tâche :", api("GET", f"{s}/{horloge['id']}")["cron"], flush=True)
 
     copie(pg, lambda script: dans(pg["id"], script))
-    for x in sorted(liste(s), key=lambda x: x["type"] == "base"):
-        api("DELETE", f"{s}/{x['id']}", params={"confirmation": x["nom"]})
-    api("DELETE", f"/projets/{p['id']}", params={"confirmation": "lab-k8s"})
+    _vider("lab-k8s")
     noms = [n.metadata.name for n in client.CoreV1Api().list_namespace().items]
     assert ns not in noms, noms
 
@@ -550,10 +551,20 @@ def tache() -> None:
     api("DELETE", f"{url}/{tid}")
 
 
+def _vider(nom: str) -> None:
+    """Supprime un projet et ses services ; rien s'il n'existe pas (reprise d'une étape coupée)."""
+    for p in [x for x in liste("/projets") if x["nom"] == nom]:
+        s = f"/projets/{p['id']}/services"
+        for x in liste(s):
+            api("DELETE", f"{s}/{x['id']}", params={"confirmation": x["nom"]})
+        api("DELETE", f"/projets/{p['id']}", params={"confirmation": nom})
+
+
 def modele() -> None:
-    """Un modèle avec sa base, dans un projet à lui : servi, connecté, gardé au redémarrage."""
+    """Un modèle dans un projet à lui : servi, connecté, gardé au redémarrage."""
     from synelia.modules.projets.service import domaine_service_vm
 
+    _vider("lab-modele")
     esp = liste("/espaces")[0]["id"]
     p = api("POST", "/projets", json={"nom": "lab-modele", "espaceId": esp, "cible": "vm"})
     s = f"/projets/{p['id']}/services"
@@ -583,9 +594,7 @@ def modele() -> None:
     api("POST", f"{s}/{sv['id']}/demarrage")
     visite(hote, "n8n")
     connecter()
-    for x in sorted(liste(s), key=lambda x: x["type"] == "base"):
-        api("DELETE", f"{s}/{x['id']}", params={"confirmation": x["nom"]})
-    api("DELETE", f"/projets/{p['id']}", params={"confirmation": "lab-modele"})
+    _vider("lab-modele")
 
 
 def _supprimer_projet(cible: str) -> None:
