@@ -202,7 +202,8 @@ class FauxPve:
             etat = vm["status"]
             if vm.pop("rallumage", False):  # l'hôte rallume après la fin de la tâche
                 vm["status"] = "running"
-            return ok({"status": etat, "cpu": 0.25, "mem": 1, "maxmem": 4})
+            extra = {"uptime": vm["uptime"]} if "uptime" in vm else {}
+            return ok({"status": etat, "cpu": 0.25, "mem": 1, "maxmem": 4, **extra})
         if reste[:1] == ["status"]:
             vm["status"] = "running" if reste[1] == "start" else "stopped"
             vm["rallumage"] = reste[1] == "reboot"
@@ -235,6 +236,9 @@ class FauxPve:
         if reste == ["rrddata"]:
             return ok([{"cpu": 0.5, "mem": 1, "maxmem": 4, "netin": 2e6}, {"time": 1}])
         if reste == ["agent", "network-get-interfaces"]:
+            if vm.get("muet"):
+                vm["muet"] -= 1
+                return httpx.Response(500, json={"message": "QEMU guest agent is not running"})
             ips = [{"ip-address-type": "ipv4", "ip-address": f"10.0.0.{vmid}"}]
             return ok({"result": [{"name": "lo"}, {"name": "eth0", "ip-addresses": ips}]})
         if reste == ["snapshot"] and req.method == "POST":
@@ -737,6 +741,20 @@ def test_proxmox_cartes_reseau_et_instantane_avec_memoire() -> None:
 
     ref = pve.instantane(vm, "chaud", memoire=True)
     assert pve.details_instantane(vm, ref) == (5.0, True)
+
+
+def test_proxmox_ne_redemarre_pas_un_invite_qui_demarre_encore(monkeypatch) -> None:
+    """Relevé au labo : la demande d'extinction reçue pendant le démarrage est perdue."""
+    monkeypatch.setattr("synelia_fournisseurs.proxmox.time.sleep", lambda _s: None)
+    pve, faux = _proxmox()
+    vm = pve.creer(v.SpecVm("w", "9000", GABARIT)).id
+    for action in ("redemarrage", "arret"):
+        faux.vms[int(vm.split("/")[1])].update(uptime=5, muet=2)
+        faux.appels.clear()
+        pve.action(vm, action)
+        chemins = [a[1] for a in faux.appels]
+        ordre = next(i for i, ch in enumerate(chemins) if ch.endswith(("/reboot", "/shutdown")))
+        assert sum(ch.endswith("get-interfaces") for ch in chemins[:ordre]) == 3
 
 
 def test_openstack_cartes_reseau(monkeypatch) -> None:

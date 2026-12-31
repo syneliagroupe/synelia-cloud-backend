@@ -46,6 +46,7 @@ from synelia_fournisseurs.reseau import IP_DEDIEE, LB, RegleFlux
 
 _STATUTS = {"running": v.StatutVm.en_marche, "stopped": v.StatutVm.arretee}
 _ATTENTE_TACHE_S = 600  # même borne que `wait_for_server` côté Nova
+_ATTENTE_DEMARRAGE_S = 60  # au-delà, un invité muet n'a pas d'agent : on ne l'attend plus
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
@@ -238,9 +239,24 @@ class _Pve:
             if "hotplug problem" not in str(exc):
                 raise
 
+    def _laisser_demarrer(self, vm_id: str) -> None:
+        """Un invité qui démarre perd la demande d'extinction (ACPI) : Proxmox l'attend trois
+        minutes puis échoue. On la fait une fois l'invité joignable."""
+        vms = VmProxmox(self.cfg, self._http)
+        fin = time.monotonic() + _ATTENTE_DEMARRAGE_S
+        while time.monotonic() < fin:
+            etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
+            allumee_depuis = etat.get("uptime", _ATTENTE_DEMARRAGE_S)
+            if etat.get("status") != "running" or allumee_depuis >= _ATTENTE_DEMARRAGE_S:
+                return
+            if vms.ip_privee(vm_id):
+                return
+            time.sleep(2)
+
     def _redemarrer(self, vm_id: str) -> None:
         """La tâche de redémarrage finit à l'extinction ; l'hôte rallume ensuite, à part. Rendre
         la main plus tôt laisse l'opération suivante trouver la VM éteinte et bloquer l'allumage."""
+        self._laisser_demarrer(vm_id)
         self._tache("POST", self._qemu(vm_id) + "/status/reboot")
         fin = time.monotonic() + _ATTENTE_TACHE_S
         while True:
@@ -370,6 +386,8 @@ class VmProxmox(_Pve):
     def action(self, vm_id: str, action: v.Action) -> None:
         if action == "redemarrage":
             return self._redemarrer(vm_id)
+        if action == "arret":
+            self._laisser_demarrer(vm_id)
         cible = {"demarrage": "start", "arret": "shutdown"}[action]
         params = {"forceStop": 1, "timeout": 120} if cible == "shutdown" else {}
         self._tache("POST", self._qemu(vm_id) + f"/status/{cible}", **params)

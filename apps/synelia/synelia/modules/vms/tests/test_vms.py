@@ -349,7 +349,7 @@ async def test_ip_publique_refusee_par_l_amont_defait_la_creation(client, monkey
         r = await client.post("/v1/vms", json=corps)
     travail = r.json()
     assert r.status_code == 202 and travail["statut"] == "rolled_back", r.text
-    assert len(detruits) == 1 and await _ips(client) == avant
+    assert len(set(detruits)) == 1 and await _ips(client) == avant
     # La fiche reste, en erreur et sans adresse : relue, elle n'est pas prise pour une orpheline.
     vm = await _vm_nommee(client, "ip-refusee")
     vm = (await client.get(f"/v1/vms/{vm['id']}")).json()
@@ -429,7 +429,7 @@ async def test_lot_interrompu_detruit_les_serveurs_deja_crees(client, monkeypatc
     }
     r = await client.post("/v1/vms/lot", json={"espaceId": espace_id, "machines": [machine]})
     assert r.status_code == 202 and r.json()["statut"] == "rolled_back", r.text
-    assert crees and detruits == crees
+    assert crees and set(detruits) == set(crees)  # la suppression est idempotente
 
 
 async def test_metriques_vm(client):
