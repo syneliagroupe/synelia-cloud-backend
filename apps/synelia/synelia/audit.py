@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from synelia_db import rls
 from synelia_db.modeles import Audit
 from synelia_kernel.config import reglages
 from synelia_kernel.dates import iso, maintenant
@@ -68,6 +69,28 @@ async def journaliser(
 ) -> Audit:
     p = ctx.principal
     org = org_id or (p.org_id if p else None)
+    if p and org != p.org_id:
+        # La ligne vise une autre organisation que l'active (changement d'organisation,
+        # emprunt d'identité) : la RLS cacherait sa chaîne et refuserait l'insertion.
+        async with rls.sans_org(ctx.session):
+            return await _ecrire(
+                ctx, org, action, cible_type, cible_id, cible, resultat, details, acteur
+            )
+    return await _ecrire(ctx, org, action, cible_type, cible_id, cible, resultat, details, acteur)
+
+
+async def _ecrire(
+    ctx: Contexte,
+    org: str | None,
+    action: str,
+    cible_type: str | None,
+    cible_id: str | None,
+    cible: str | None,
+    resultat: str,
+    details: dict[str, Any] | None,
+    acteur: tuple[str, str] | None,
+) -> Audit:
+    p = ctx.principal
     precedent = (
         await ctx.session.execute(
             select(Audit.hash).where(Audit.org_id == org).order_by(desc(Audit.date)).limit(1)

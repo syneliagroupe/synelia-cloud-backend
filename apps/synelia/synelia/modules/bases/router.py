@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, status
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
-from synelia_kernel.ids import nouvel_id
-from synelia_openstack.compute import ComputeOpenStack
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
@@ -48,30 +47,7 @@ async def creer_base_managee(
     corps: m.BaseManageeCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:
     await depot.exiger_nom_libre(ctx, corps.nom)
-    identifiants = service.generer_identifiants(corps.moteur)
-    base = m.BaseManagee(
-        id=nouvel_id(),
-        espaceId=corps.espaceId,
-        nom=corps.nom,
-        moteur=corps.moteur,
-        version=corps.version,
-        palier=corps.palier,
-        ha=bool(corps.ha),
-        tailleGo=corps.tailleGo or 20,
-        connexions=m.Connexions(actives=0, max=_max_connexions(corps.palier)),
-        replicas=corps.replicas or 0,
-        statut="maintenance",
-        pitr=bool(corps.pitr),
-        host="",
-    )
-    await depot.creer(
-        ctx,
-        base,
-        secrets={
-            "utilisateur": identifiants["utilisateur"],
-            "mot_de_passe": identifiants["mot_de_passe"],
-        },
-    )
+    base, travail = await service.creer(ctx, corps)
     await journaliser(
         ctx,
         action="base.creation",
@@ -80,23 +56,7 @@ async def creer_base_managee(
         cible=base.nom,
         details=corps.model_dump(mode="json"),
     )
-    return await demarrer_travail(
-        ctx,
-        "base.create",
-        base.nom,
-        cible_type="base_managee",
-        cible_id=base.id,
-        entree=corps.model_dump(mode="json"),
-        etapes=[
-            {"nom": f"Provisionner l'instance {corps.moteur}", "dureeS": 45},
-            {"nom": "Appliquer la configuration", "dureeS": 15},
-            {"nom": "Activer les sauvegardes", "dureeS": 8},
-        ],
-    )
-
-
-def _max_connexions(palier: str) -> int:
-    return {"s1": 25, "s2": 50, "m1": 100, "m2": 200, "l1": 500, "xl1": 1000}.get(palier, 100)
+    return travail
 
 
 @router.get("/{baseId}", response_model=m.BaseManagee, response_model_exclude_none=True)
@@ -110,15 +70,17 @@ async def obtenir_base_managee(
 async def modifier_base_managee(
     baseId: str, corps: m.BaseManageeCreation, ctx: Contexte = Depends(exige("vm.create_delete"))
 ) -> Any:  # noqa: N803
-    await depot.obtenir(ctx, baseId)
-    await depot.modifier(ctx, baseId, corps.model_dump(exclude_none=True))
-    await journaliser(
-        ctx,
-        action="base.modification",
-        cible_type="base_managee",
-        cible_id=baseId,
-        details=corps.model_dump(mode="json", exclude_none=True),
-    )
+    base = await depot.obtenir(ctx, baseId)
+    changements = await service.modifier(ctx, base, corps)
+    if changements:
+        await journaliser(
+            ctx,
+            action="base.modification",
+            cible_type="base_managee",
+            cible_id=baseId,
+            cible=base.nom,
+            details=changements,
+        )
     return await depot.obtenir(ctx, baseId)
 
 
@@ -160,17 +122,17 @@ async def obtenir_identifiants_base(
     base = await depot.obtenir(ctx, baseId)
     secrets = await depot.secrets(ctx, baseId)
     port = PORTS.get(base.moteur, 5432)
-    uri = _uri(base, secrets.get("utilisateur", ""), port)
+    nom = service.nom_sql(base, secrets)
     return m.BasesBaseIdIdentifiantsGetResponse(
         host=base.host,
         port=port,
         utilisateur=secrets.get("utilisateur", ""),
-        base=base.nom,
-        uri=uri,
+        base=nom,
+        uri=_uri(base, nom, secrets.get("utilisateur", ""), port),
     )
 
 
-def _uri(base: m.BaseManagee, utilisateur: str, port: int) -> str:
+def _uri(base: m.BaseManagee, nom: str, utilisateur: str, port: int) -> str:
     scheme = {
         "postgresql": "postgresql",
         "mysql": "mysql",
@@ -178,7 +140,11 @@ def _uri(base: m.BaseManagee, utilisateur: str, port: int) -> str:
         "mongodb": "mongodb",
         "redis": "redis",
     }.get(base.moteur, "postgresql")
-    return f"{scheme}://{utilisateur}:***@{base.host}:{port}/{base.nom}"
+    # Redis numérote ses bases ; MongoDB range le compte dans `admin`.
+    chemin = {"redis": "0", "mongodb": f"{quote(nom)}?authSource=admin"}.get(
+        base.moteur, quote(nom)
+    )
+    return f"{scheme}://{utilisateur}:***@{base.host}:{port}/{chemin}"
 
 
 @router.post(
@@ -200,7 +166,7 @@ async def rotationner_identifiants_base(
     base = await depot.obtenir(ctx, baseId)
     # ponytail: sur Proxmox l'agent invité pourrait appliquer le mot de passe (ALTER USER par
     # moteur) ; refusé comme sur OpenStack tant qu'une rotation n'est pas demandée là-bas.
-    if await service.hote(ctx, base.espaceId) or isinstance(service.amont(), ComputeOpenStack):
+    if await service.reel(ctx, base):
         raise erreurs.amont_indisponible(
             "base (rotation moteur)",
             "Le mot de passe n'a pas été appliqué au moteur en cours d'exécution : aucun canal "
@@ -250,6 +216,7 @@ async def ajouter_replica_base(
     ctx: Contexte = Depends(exige("vm.create_delete")),
 ) -> Any:  # noqa: N803
     base = await depot.obtenir(ctx, baseId)
+    travail = await service.ajouter_replica(ctx, base, corps.site)
     await journaliser(
         ctx,
         action="base.replica",
@@ -258,19 +225,7 @@ async def ajouter_replica_base(
         cible=base.nom,
         details=corps.model_dump(mode="json"),
     )
-    return await demarrer_travail(
-        ctx,
-        "base.replica",
-        base.nom,
-        cible_type="base_managee",
-        cible_id=baseId,
-        entree=corps.model_dump(mode="json"),
-        contexte={"replicas": base.replicas + 1},
-        etapes=[
-            {"nom": "Provisionner le réplica de lecture", "dureeS": 60},
-            {"nom": "Synchroniser les données", "dureeS": 40},
-        ],
-    )
+    return travail
 
 
 @router.post(
@@ -285,11 +240,7 @@ async def restaurer_base_dans_le_temps(
     ctx: Contexte = Depends(exige("backup.restore")),
 ) -> Any:  # noqa: N803
     base = await depot.obtenir(ctx, baseId)
-    if not base.pitr:
-        raise erreurs.conflit(
-            "Le PITR n'est pas activé sur cette base : aucune restauration possible.",
-            code="pitr_desactive",
-        )
+    travail = await service.restaurer(ctx, base, corps.instant, corps.nomCible)
     await journaliser(
         ctx,
         action="base.restauration",
@@ -298,15 +249,4 @@ async def restaurer_base_dans_le_temps(
         cible=base.nom,
         details=corps.model_dump(mode="json"),
     )
-    return await demarrer_travail(
-        ctx,
-        "base.restore",
-        corps.nomCible,
-        cible_type="base_managee",
-        cible_id=baseId,
-        entree=corps.model_dump(mode="json"),
-        etapes=[
-            {"nom": "Restaurer l'instantané", "dureeS": 90},
-            {"nom": "Vérifier l'intégrité", "dureeS": 20},
-        ],
-    )
+    return travail

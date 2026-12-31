@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 from synelia_contract import modeles as m
+from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, Ressource
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
@@ -36,6 +37,11 @@ async def obtenir(ctx: Contexte, org_id: str) -> Organisation:
     o = await ctx.session.get(Organisation, org_id) if visible(ctx, org_id) else None
     if o is None:
         raise erreurs.introuvable("Organisation", org_id)
+    if org_id != ctx.org_id_ou_none:
+        # L'équipe ouvre une autre organisation que celle de sa session : la RLS Postgres,
+        # scellée sur cette dernière, en cacherait les membres, les ressources et l'audit.
+        rls.org_id_transaction.set(None)
+        await rls.poser(ctx.session, None)
     return o
 
 
@@ -49,6 +55,12 @@ async def nb_utilisateurs(ctx: Contexte, org_id: str) -> int:
 
 
 async def vers_contrat(ctx: Contexte, o: Organisation) -> dict[str, Any]:
+    """Traverse les organisations : la liste en rend plusieurs, une seule est active."""
+    async with rls.sans_org(ctx.session):
+        return await _vers_contrat(ctx, o)
+
+
+async def _vers_contrat(ctx: Contexte, o: Organisation) -> dict[str, Any]:
     from synelia.modules.facturation.service import revenu_mensuel
 
     ca, vcpu = await revenu_mensuel(ctx, o.id)
