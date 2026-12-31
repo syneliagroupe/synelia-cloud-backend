@@ -14,6 +14,7 @@ from synelia_kernel.journal import journal
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.deps.contexte import exiger_membre
 from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.modules.auth import service as auth
 from synelia.securite import hacher_jeton
@@ -39,6 +40,11 @@ def _verifier_attribution(role: str | None, scope_type: str | None) -> None:
             "ou un service n'est pas encore possible.",
             {"scopeType": "Seule la portée « org » est disponible."},
         )
+
+
+async def _refuser_equipe(ctx: Contexte, u: Utilisateur | None) -> None:
+    if u is not None and u.equipe:
+        await exiger_membre(ctx, "Ajouter une personne de l'équipe Synelia")
 
 
 def membre_contrat(ctx: Contexte, mem: Membership, u: Utilisateur | None) -> dict[str, Any]:
@@ -186,6 +192,7 @@ async def ajouter_appartenance(
     u = await ctx.session.get(Utilisateur, corps.userId)
     if u is None:
         raise erreurs.introuvable("Utilisateur", corps.userId)
+    await _refuser_equipe(ctx, u)
     existant = (
         await ctx.session.execute(
             select(Membership).where(
@@ -349,6 +356,8 @@ async def inviter_membre(
 ) -> Any:
     _verifier_attribution(corps.role, corps.scopeType)
     email = corps.email.lower()
+    invite = select(Utilisateur).where(func.lower(Utilisateur.email) == email)
+    await _refuser_equipe(ctx, (await ctx.session.execute(invite)).scalars().first())
     if (
         await ctx.session.execute(
             select(Membership.id)

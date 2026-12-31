@@ -25,7 +25,7 @@ services:
       minio: { condition: service_healthy }
     environment:
       SYNELIA_ENV: local
-      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia:synelia@postgres:5432/synelia
+      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia_app:${SYNELIA_APP_DB_PASSWORD:-synelia_app}@postgres:5432/synelia
       SYNELIA_TEMPORAL_ADRESSE: temporal:7233
       SYNELIA_VALKEY_URL: redis://valkey:6379/0
       SYNELIA_CORS_ORIGINES: '["https://app.cloud.dev01.ovh.smile.ci","http://192.168.121.138:3000","http://localhost:3000"]'
@@ -51,7 +51,7 @@ services:
       temporal: { condition: service_started }
       minio: { condition: service_healthy }
     environment:
-      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia:synelia@postgres:5432/synelia
+      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia_app:${SYNELIA_APP_DB_PASSWORD:-synelia_app}@postgres:5432/synelia
       SYNELIA_TEMPORAL_ADRESSE: temporal:7233
       SYNELIA_FOURNISSEUR: openstack
       SYNELIA_MINIO_URL: http://minio:9000
@@ -70,7 +70,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
     environment:
-      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia:synelia@postgres:5432/synelia
+      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia_app:${SYNELIA_APP_DB_PASSWORD:-synelia_app}@postgres:5432/synelia
       SYNELIA_SMTP_RELAIS_HOTE: "0.0.0.0"
       SYNELIA_SMTP_RELAIS_PORT: "587"
       SYNELIA_SMTP_RELAIS_AMONT_HOTE: zimbra
