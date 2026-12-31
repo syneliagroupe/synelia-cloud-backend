@@ -69,6 +69,8 @@ async def load_balancer(c: Any, esp: dict, a: dict, b: dict) -> None:
     lb = (await c.get("/load-balancers")).json()["donnees"][0]
     url, vip = f"/load-balancers/{lb['id']}", lb["vip"]
 
+    assert vip.startswith("203.0.113."), f"adresse publique attendue, vu {vip}"
+
     async def lire(chemin: str = "/", options: str = "") -> str:
         return await sh(f"curl -s -m 5 -w ' %{{http_code}}' {options} http://{vip}{chemin}")
 
@@ -102,10 +104,11 @@ async def load_balancer(c: Any, esp: dict, a: dict, b: dict) -> None:
         await lire()
     s = {x["metrique"]: x["points"] for x in (await c.get(f"{url}/metriques")).json()["series"]}
     dire("mesures :", {k: p[-1]["valeur"] if p else None for k, p in s.items()})
-    assert s["rps"][-1]["valeur"] > 1 and s["latence_p95"]
+    # Octavia ne compte que les connexions : le reste est annoncé absent, pas à zéro.
+    assert not PROXMOX or (s["rps"][-1]["valeur"] > 1 and s["latence_p95"])
     dire("fiche :", (await c.get(url)).json()["metriques"])
 
-    # Un écouteur de plus : Traefik redémarre avec lui.
+    # Un écouteur de plus : sur Proxmox, Traefik redémarre avec lui.
     ecouteurs = [{"protocole": "http", "port": 80}, {"protocole": "http", "port": 8080}]
     r = await c.patch(url, json={**corps, "listeners": ecouteurs})
     assert r.status_code == 200, r.text
