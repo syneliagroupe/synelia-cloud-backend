@@ -15,6 +15,7 @@ Un vrai Proxmox VE 9 dans une VM iximiuz Labs, pour essayer les pilotes de
 | `portail.sh k8s [ha\|modules]` | un cluster Kubernetes par l'API (pools, modules, montée de version), vérifié avec le kubeconfig du client |
 | `portail.sh bases postgresql 16 17` (ou `mysql`, `mariadb`, `mongodb`, `redis`) | une base managée, de la création à la montée de version, vérifiée dans le moteur |
 | `portail.sh reseau` | adresses publiques, load balancer, accès VPN et tunnel IPsec, vérifiés par du vrai trafic |
+| `portail.sh reprise` | sauvegarde lancée par l'horloge, exercices de reprise réussi et raté, restauration d'une machine, expiration des copies |
 
 ## Démarrer
 
