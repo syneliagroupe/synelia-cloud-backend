@@ -1,6 +1,6 @@
 """Facturation : estimation, consommation, factures, paiement, prépayé, SLA, souscriptions, devis."""
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 
 async def _espace(client) -> str:
@@ -302,6 +302,7 @@ async def test_prepaye_rechargement(client, monkeypatch):
 
 
 async def test_sla(client):
+    periode = f"{datetime.now(UTC):%Y-%m}"
     r = await client.get("/v1/facturation/sla")
     assert r.status_code == 200 and len(r.json()["engagements"]) == 3
 
@@ -310,19 +311,20 @@ async def test_sla(client):
     # être refusée, pas créditée à l'aveugle (fraude interne triviale sinon).
     r = await client.post(
         "/v1/facturation/sla/reclamations",
-        json={"periode": "2026-08", "composant": "compute", "motif": "Coupure 2h"},
+        json={"periode": periode, "composant": "compute", "motif": "Coupure 2h"},
     )
     assert r.status_code == 409 and r.json()["erreur"]["code"] == "sla_non_manque"
 
     r = await client.post(
         "/v1/facturation/sla/reclamations",
-        json={"periode": "2026-08", "composant": "inconnu", "motif": "x"},
+        json={"periode": periode, "composant": "inconnu", "motif": "x"},
     )
     assert r.status_code == 422
 
     # Manquement réel : assez de travaux `failed` récents sur une cible "compute" pour faire
     # passer la dispo constatée sous l'engagement (99.9 %) — la réclamation doit alors passer.
-    from synelia_db.modeles import Travail
+    from sqlalchemy import select
+    from synelia_db.modeles import Ressource, Travail
     from synelia_db.session import fabrique
     from synelia_kernel.dates import maintenant
     from synelia_kernel.ids import nouvel_id
@@ -346,9 +348,32 @@ async def test_sla(client):
 
     r = await client.post(
         "/v1/facturation/sla/reclamations",
-        json={"periode": "2026-08", "composant": "compute", "motif": "Coupure 2h"},
+        json={"periode": periode, "composant": "compute", "motif": "Coupure 2h"},
     )
     assert r.status_code == 201 and "reference" in r.json()
+
+    # Une seule fois par composant et par fenêtre de mesure.
+    r = await client.post(
+        "/v1/facturation/sla/reclamations",
+        json={"periode": periode, "composant": "compute", "motif": "Encore"},
+    )
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "sla_deja_credite"
+    async with fabrique()() as s:
+        q = select(Ressource).where(
+            Ressource.type == "ecriture",
+            Ressource.org_id == org_id,
+            Ressource.nom.like("Crédit SLA%"),
+        )
+        assert len((await s.execute(q)).scalars().all()) == 1
+    credits = (await client.get("/v1/facturation/sla")).json()["credits"]
+    assert [(c["composant"], c["periode"], c["credit"]) for c in credits] == [
+        ("compute", periode, 5000)
+    ]
+    r = await client.post(
+        "/v1/facturation/sla/reclamations",
+        json={"periode": "2026-01", "composant": "compute", "motif": "Vieux"},
+    )
+    assert r.status_code == 422, r.text
 
 
 async def test_souscriptions(client):

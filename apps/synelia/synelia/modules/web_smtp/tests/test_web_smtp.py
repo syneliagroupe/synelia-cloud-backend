@@ -114,3 +114,28 @@ async def test_erreurs_smtp(client_org):
     assert r.status_code == 422
     r = await client_org.get("/v1/web/smtp/cles", params={"statut": "active"})
     assert r.status_code == 200 and any(c["id"] == cid for c in r.json())
+
+
+async def test_domaine_d_une_autre_organisation_refuse(client_org):
+    from synelia_db.modeles import Organisation, Ressource
+    from synelia_db.session import fabrique
+    from synelia_kernel.ids import nouvel_id
+
+    autre = nouvel_id()
+    async with fabrique()() as s:
+        s.add(Organisation(id=autre, nom=f"Autre {autre}"))
+        await s.flush()
+        s.add(Ressource(id=nouvel_id(), org_id=autre, type="web_domaine", nom="voisin.ci"))
+        await s.commit()
+    for domaine in ("voisin.ci", "Mail.Voisin.ci", "pas un domaine"):
+        r = await client_org.post("/v1/web/smtp", json={"domainesAutorises": [domaine]})
+        assert r.status_code == 422, (domaine, r.text)
+    r = await client_org.post("/v1/web/smtp", json={"domainesAutorises": ["Exemple.ci"]})
+    assert r.status_code == 202, r.text
+    r = await client_org.patch("/v1/web/smtp", json={"domainesAutorises": ["voisin.ci"]})
+    assert r.status_code == 422, r.text
+    r = await client_org.post(
+        "/v1/web/smtp/cles", json={"nom": "k", "domainesAutorises": ["voisin.ci"]}
+    )
+    assert r.status_code == 422, r.text
+    assert (await client_org.get("/v1/web/smtp")).json()["domainesAutorises"] == ["exemple.ci"]

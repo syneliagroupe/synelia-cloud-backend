@@ -35,12 +35,14 @@ def exige(
     Une clé d'API ne peut jamais dépasser sa portée déclarée."""
 
     async def _dep(ctx: Contexte = Depends(contexte)) -> Contexte:
-        if action is None:
-            return ctx
         p = ctx.principal
         assert p is not None
-        if p.cle_api_id and p.portee and action not in p.portee:
-            await _refuser(ctx, action, "Cette clé d'API n'a pas cette action dans sa portée.")
+        # Une lecture ouverte à tous les rôles reste une lecture : la clé doit la porter.
+        requise = action or "org.dashboard.view"
+        if p.cle_api_id and p.portee and requise not in p.portee:
+            await _refuser(ctx, requise, "Cette clé d'API n'a pas cette action dans sa portée.")
+        if action is None:
+            return ctx
         if p.est_admin_plateforme and p.org_id:
             return ctx
         if not rbac.autorise(p.role, action, lecture=lecture):

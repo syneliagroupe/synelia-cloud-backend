@@ -120,6 +120,25 @@ async def _secrets_espace(ctx: Contexte, espace_id: str) -> dict[str, str]:
     return await depot_espaces.secrets(ctx, espace_id)
 
 
+async def exiger_reseau(ctx: Contexte, espace_id: str, reseau_id: str) -> m.Reseau:
+    """Le réseau où brancher une machine : l'un de ceux de son Espace, jamais un nom amont."""
+    r = await depot_reseau.trouver(ctx, reseau_id)
+    if r is None or r.espaceId != espace_id:
+        raise erreurs.validation(
+            "Ce réseau n'appartient pas à l'Espace Cloud choisi.", {"reseauId": "inconnu"}
+        )
+    return r
+
+
+async def reseau_amont(ctx: Contexte, espace_id: str, reseau_id: str | None) -> str | None:
+    """L'identifiant du réseau chez le socle ; celui de l'Espace quand aucun n'est choisi."""
+    if reseau_id:
+        await exiger_reseau(ctx, espace_id, reseau_id)
+        if rid := (await depot_reseau.secrets(ctx, reseau_id)).get("reseau_id"):
+            return rid
+    return (await _secrets_espace(ctx, espace_id)).get("reseau_id")
+
+
 async def creer_reseau_amont(ctx: Contexte, espace_id: str, nom: str, cidr: str) -> dict[str, str]:
     """Crée le réseau amont (un réseau interne de plus dans la tenance de l'Espace) et renvoie
     les identifiants à poser en secrets sur la ressource."""
@@ -381,6 +400,9 @@ async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: lis
         return
     anciens_ids = {c.removeprefix("attache_") for c in secrets if c.startswith("attache_")}
     nouveaux_ids = set(cibles)
+    vms = Depot("vm", m.Vm)
+    for ajoute in nouveaux_ids - anciens_ids:
+        await vms.obtenir(ctx, ajoute)
     for retire in anciens_ids - nouveaux_ids:
         await p.detacher_groupe(gid, await serveur_id(ctx, retire))
     nouveaux_secrets: dict[str, str] = {}
