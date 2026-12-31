@@ -14,7 +14,7 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation, pagine
-from synelia.modules.services_manages import service
+from synelia.modules.services_manages import installation, service
 from synelia.modules.services_manages.service import (
     _VERSION_PAR_DEFAUT,
     _cout,
@@ -141,18 +141,24 @@ async def souscrire_service(
     sieges = corps.sieges or 0
     version = corps.version or _VERSION_PAR_DEFAUT.get(corps.catalogSlug, "1.0")
     domaine = corps.domaine or f"{corps.catalogSlug}-{id8}.apps.synelia.cloud"
+    url = f"https://{corps.catalogSlug}-{id8}.apps.synelia.cloud"
+    cible = None
+    hebergement = await service.hebergement_requis(ctx, corps)
+    if hebergement:
+        type_, installe = await installation.preparer(ctx, corps, hebergement, pal)
+        cible, domaine, url = f"{type_}:{installe.id}", installe.hote, f"https://{installe.hote}"
     s = m.ServiceManage(
         id=ident,
         orgId=ctx.org_id,
         catalogSlug=corps.catalogSlug,
         nom=corps.nom or f["nom"],
         mode=corps.mode,
-        site=corps.site,
+        site=hebergement.serveur.site if hebergement else corps.site,
         palier=corps.palier,
         version=version,
         versionDisponible=None,
         domaine=domaine,
-        urlNative=f"https://{corps.catalogSlug}-{id8}.apps.synelia.cloud",
+        urlNative=url,
         statut="provisioning",
         siegesSouscrits=sieges,
         siegesUtilises=0,
@@ -166,6 +172,8 @@ async def souscrire_service(
         certificat=None,
     )
     await depot_service.creer(ctx, s)
+    if cible:
+        await depot_service.definir_secrets(ctx, ident, {"installation": cible})
     await journaliser(
         ctx,
         action="service_manage.souscription",
@@ -181,7 +189,8 @@ async def souscrire_service(
         cible_type="service_manage",
         cible_id=ident,
         entree=corps.model_dump(mode="json"),
-        etapes=[{"nom": n, "dureeS": 5} for n in etapes],
+        contexte={"installation": cible} if cible else None,
+        etapes=installation.ETAPES if cible else [{"nom": n, "dureeS": 5} for n in etapes],
     )
 
 
@@ -234,6 +243,33 @@ async def resilier_service_manage(
     return await demarrer_travail(
         ctx, "service_manage.resilier", s.nom, cible_type="service_manage", cible_id=serviceManageId
     )
+
+
+@router.get(
+    "/{serviceManageId}/identifiants-admin",
+    response_model=m.ServicesServiceManageIdIdentifiantsAdminGetResponse,
+    response_model_exclude_none=True,
+)
+async def obtenir_identifiants_admin_service(
+    serviceManageId: str, ctx: Contexte = Depends(exige("service.admin"))
+) -> Any:  # noqa: N803
+    s = await depot_service.obtenir(ctx, serviceManageId)
+    installe = await service.installe(ctx, serviceManageId)
+    if installe is None or s.statut != "operationnel":
+        raise erreurs.conflit(
+            "Aucune application installée pour ce service.", code="service_non_installe"
+        )
+    ids = await installation.identifiants(ctx, installe)
+    if ids is None:
+        raise erreurs.introuvable("Identifiants administrateur", serviceManageId)
+    await journaliser(
+        ctx,
+        action="service_manage.identifiants_admin.consultation",
+        cible_type="service_manage",
+        cible_id=serviceManageId,
+        cible=s.nom,
+    )
+    return ids
 
 
 @router.get(
@@ -369,6 +405,7 @@ async def mettre_a_jour_service_manage(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
+    await service.refuser_si_installe(ctx, s)
     versions_ = versions(s.catalogSlug, s.version)
     dispos = [v for v in versions_ if v["statut"] == "disponible"]
     if not dispos or dispos[0]["version"] == s.version:
@@ -401,7 +438,9 @@ async def ouvrir_service_manage(
     serviceManageId: str, ctx: Contexte = Depends(exige("service.open"))
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
-    url = f"{s.urlNative}/open?jeton={nouvel_id()}"
+    # L'application installée n'a pas de rebond SSO : on ouvre sa vraie adresse.
+    installe = await service.installe(ctx, serviceManageId)
+    url = f"{s.urlNative}/" if installe else f"{s.urlNative}/open?jeton={nouvel_id()}"
     await journaliser(
         ctx,
         action="service_manage.ouverture",
@@ -557,6 +596,7 @@ async def revenir_version_service(
     ctx: Contexte = Depends(exige("service.admin")),
 ) -> Any:  # noqa: N803
     s = await depot_service.obtenir(ctx, serviceManageId)
+    await service.refuser_si_installe(ctx, s)
     exiger_confirmation(s.nom, corps.confirmation)
     versions_ = versions(s.catalogSlug, s.version)
     courante = next((v for v in versions_ if v["statut"] == "courante"), None)

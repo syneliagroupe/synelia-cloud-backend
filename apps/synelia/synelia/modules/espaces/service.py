@@ -292,6 +292,9 @@ class ExecuteurEspaceCreate(Executeur):
         if index == 4:
             if VPN not in p.capacites:
                 return "Passerelle VPN non disponible sur ce backend"
+            if e.id == (ctx.reglages.vps_zone_espace_id or ESPACE_ZONE_VPS_ID):
+                # Aucun client n'entre dans la zone web : pas de VM ni d'adresse publique pour rien.
+                return "Zone de la plateforme : pas de passerelle VPN"
             from synelia.modules.espaces import openvpn
 
             secrets = await depot.secrets(ctx, e.id)
