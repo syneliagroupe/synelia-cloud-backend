@@ -86,3 +86,23 @@ async def test_matrice_rbac(client):
     # `rbac.json` était resté périmé côté backend jusqu'à ce que `tools/contrat_sync.py` soit
     # rejoué ; voir la décision « Inférence dédiée » dans le CLAUDE.md du frontend.
     assert r.status_code == 200 and len(r.json()) == 37
+
+
+async def test_un_amont_openstack_muet_rend_424_pas_500():
+    import httpx
+    from fastapi import FastAPI
+
+    from synelia import erreurs_http
+
+    app = FastAPI()
+    erreurs_http.installer(app)
+    muet = type("ConnectTimeout", (Exception,), {"__module__": "keystoneauth1.exceptions"})
+
+    @app.get("/")
+    async def _lire() -> None:
+        raise muet("timed out")
+
+    transport = httpx.ASGITransport(app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        r = await c.get("/")
+    assert r.status_code == 424 and r.json()["erreur"]["code"] == "amont_indisponible"

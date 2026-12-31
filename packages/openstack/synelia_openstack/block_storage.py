@@ -113,9 +113,11 @@ class BlockStorageOpenStack(BlockStorageSimule):
         self._connexion(identifiants).compute.delete_volume_attachment(
             vm_id, volume_id, ignore_missing=True
         )
+        self.attendre_libre(volume_id, identifiants)
 
     def attendre_libre(self, volume_id: str, identifiants: dict[str, Any] | None = None) -> None:
-        """Nova accepte un détachement avant de l'avoir fait."""
+        """Nova accepte un détachement avant de l'avoir fait : l'action suivante sur le volume
+        serait refusée."""
         c = self._connexion(identifiants).block_storage
         c.wait_for_status(c.get_volume(volume_id), "available", wait=120)
 
@@ -125,7 +127,17 @@ class BlockStorageOpenStack(BlockStorageSimule):
     def etendre(
         self, volume_id: str, taille_go: int, identifiants: dict[str, Any] | None = None
     ) -> None:
-        self._connexion(identifiants).block_storage.extend_volume(volume_id, taille_go)
+        """Attaché ou non : la 3.42 est la première à agrandir un volume en service."""
+        from openstack import exceptions
+
+        c = self._connexion(identifiants).block_storage
+        avant = c.get_volume(volume_id).status
+        corps = {"os-extend": {"new_size": taille_go}}
+        exceptions.raise_from_response(
+            c.post(f"/volumes/{volume_id}/action", json=corps, microversion="3.42")
+        )
+        echecs = ["error", "error_extending"]
+        c.wait_for_status(c.get_volume(volume_id), avant, failures=echecs, wait=120)
 
     def supprimer(self, volume_id: str, identifiants: dict[str, Any] | None = None) -> None:
         # Même raison que `ComputeOpenStack.supprimer_serveur` : `ignore_missing=True` seul ne

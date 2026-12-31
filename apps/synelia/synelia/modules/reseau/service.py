@@ -613,7 +613,7 @@ class ExecuteurLbCreate(Executeur):
             await _cibles_initiales(ctx, travail)
             await appliquer_lb(ctx, await depot_lb.obtenir(ctx, lb.id), creation=True)
             c = dict(travail.contexte)
-            c["vip"] = res["vip"]
+            c["vip"] = res.get("fip_adresse") or res["vip"]
             travail.contexte = c
             return f"Load balancer amont {res['id']} créé ({res['statut']})"
         return None

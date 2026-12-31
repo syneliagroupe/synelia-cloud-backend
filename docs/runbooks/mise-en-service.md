@@ -9,8 +9,10 @@ managés et les certificats payants. Voir [Ce qui reste éteint](#ce-qui-reste-�
 
 ## 1. OpenStack sur un labo
 
-Proxmox VE a été essayé pour de vrai. Les pilotes OpenStack ont été réécrits en décembre et n'ont
-tourné que sur l'amont simulé : ne pas toucher à dev01 avant cette étape.
+Proxmox VE a été essayé pour de vrai. Les pilotes OpenStack l'ont été le 31 décembre 2026 sur un
+[OpenStack jetable](../../tools/lab/openstack/README.md) (DevStack 2026.2, trois nœuds) : la colonne
+« Labo jetable » dit ce qui y a réussi. Avant dev01, rejouer sur un OpenStack comme le sien (Kolla)
+au moins les lignes « pas essayé ».
 
 **Préparer**
 
@@ -19,25 +21,31 @@ tourné que sur l'amont simulé : ne pas toucher à dev01 avant cette étape.
 - Les six gabarits publics des bases managées :
   [liste et commande](lab-openstack.md#gabarits-nova-des-bases-managées). Un palier sans gabarit
   exact est refusé (`422`).
+- Plusieurs processus par API OpenStack (Nova, Glance, Neutron, Cinder, Keystone) : avec un seul,
+  l'envoi d'un instantané bloque tout le reste plus de 45 s.
+- Des calculs aux processeurs compatibles : sinon Nova refuse la migration à chaud, et le portail
+  répond `424`.
+- Sur un calcul, de quoi loger le plus gros gabarit vendu : un redimensionnement sans hôte assez
+  grand est refusé (`424`), la machine reste comme avant.
 - `SYNELIA_ENV=production` et `SYNELIA_SEED_DEMO=false`, comme sur dev01. Jamais
   `SYNELIA_GRAINE_DEMO` ni `SYNELIA_SIMULER_SOCLES`.
 
 **Essayer, dans cet ordre**
 
-| Essai | Réussi quand |
-|---|---|
-| Créer un Espace | projet, réseau et passerelle existent dans OpenStack |
-| VM avec IP publique et deux cartes réseau | l'adresse affichée est celle de Neutron et répond |
-| Redimensionner, retirer une carte, faire un instantané, restaurer | Nova et la fiche disent la même chose |
-| Volume : créer, attacher, détacher | visible dans la VM |
-| Base managée, puis changement de palier | le gabarit Nova change, la base répond |
-| Load balancer avec poids et contrôle de santé | le trafic suit les poids |
-| Tunnel IPsec | l'état affiché est celui de Neutron |
-| Cluster Kubernetes | les nœuds sont `Ready`, le kubeconfig fonctionne |
-| Plan de sauvegarde échu, puis test de reprise | la copie apparaît seule en 5 minutes ; la machine temporaire démarre, puis disparaît |
-| Hébergement web, WordPress, Drive | le site répond, la copie se restaure |
-| Arrêter le worker pendant une création, le relancer | le travail finit en échec, aucun serveur ne reste |
-| Supprimer l'Espace | plus aucune ressource dans le projet |
+| Essai | Réussi quand | Labo jetable |
+|---|---|---|
+| Créer un Espace | projet, réseau et passerelle existent dans OpenStack | oui |
+| VM avec IP publique et deux cartes réseau | l'adresse affichée est celle de Neutron et répond | oui |
+| Redimensionner, retirer une carte, faire un instantané, restaurer | Nova et la fiche disent la même chose | oui |
+| Volume : créer, attacher, détacher | visible dans la VM | oui |
+| Base managée, puis changement de palier | le gabarit Nova change, la base répond | PostgreSQL 16, avec réplica et retour à un instant donné |
+| Load balancer avec poids et contrôle de santé | le trafic suit les poids | oui |
+| Tunnel IPsec | l'état affiché est celui de la passerelle de l'Espace (strongSwan, pas Neutron) et le trafic passe | oui, entre deux Espaces |
+| Cluster Kubernetes | les nœuds sont `Ready`, le kubeconfig fonctionne | pas essayé (sans Magnum) |
+| Plan de sauvegarde échu, puis test de reprise | la copie apparaît seule en 5 minutes ; la machine temporaire démarre, puis disparaît | oui : copie, exercice, restauration |
+| Hébergement web, WordPress, Drive | le site répond, la copie se restaure | pas essayé |
+| Arrêter le worker pendant une création, le relancer | le travail finit en échec, aucun serveur ne reste | pas essayé |
+| Supprimer l'Espace | plus aucune ressource dans le projet | oui |
 
 **Revenir en arrière** : supprimer les Espaces depuis le portail, puis vérifier le projet avec
 `openstack server list`, `volume list`, `floating ip list`, `loadbalancer list` et
