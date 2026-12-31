@@ -153,6 +153,9 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
         u.preferences = {**u.preferences, "codes_secours_hash": restants}
     s.mfa_validee = True
     s.mfa_defi = None
+    # Le jeton émis à l'ouverture n'a jamais été rendu au client : on le remplace.
+    brut = jeton_opaque()
+    s.rafraichissement_hash = hacher_jeton(brut)
     await ctx.session.flush()
     acces = emettre_acces({"sub": u.id, "org": s.org_id, "role": s.role, "sid": s.id})
     await journaliser(
@@ -166,7 +169,7 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
     )
     return {
         "accessToken": acces,
-        "refreshToken": jeton_opaque(),  # la rotation réelle passe par /auth/rafraichir
+        "refreshToken": brut,
         "expiresIn": ctx.reglages.acces_duree_s,
         "utilisateur": service.utilisateur_contrat(u),
         "organisations": await service.appartenances(ctx.session, u),

@@ -4014,6 +4014,12 @@ class TravailProvisioning(BaseModel):
         str, Field(description="Type de travail : `espace.create`, `vm.create`, `dr.failover`…")
     ]
     label: str
+    cibleId: Annotated[
+        str | None,
+        Field(
+            description="Identifiant de la ressource visée, quand le travail en désigne une : le flux d'un `ia.flux.executer`."
+        ),
+    ] = None
     statut: Literal["queued", "running", "done", "failed", "rolled_back"]
     taches: list[Tach]
     erreur: Erreur1 | None = None

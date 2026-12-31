@@ -112,3 +112,24 @@ async def test_mfa_actif_seulement_apres_un_code_valide(client):
         await client.delete("/v1/moi/mfa")
     # La désactivation efface aussi l'enrôlement en attente.
     assert await confirmer(pyotp.TOTP(second["secret"]).now()) == 409
+
+
+async def test_session_mfa_se_rafraichit(client):
+    """Le jeton rendu par `/auth/mfa` doit être celui de la session : sinon elle meurt à la
+    première expiration de l'accès."""
+    identifiants = {"email": "admin@synelia.cloud", "motDePasse": "Synelia!2026"}
+    secret = (await client.post("/v1/moi/mfa", json={"methode": "totp"})).json()["secret"]
+    try:
+        defi = (await client.post("/v1/auth/connexion", json=identifiants)).json()["defiMfa"]
+        r = await client.post(
+            "/v1/auth/mfa", json={"defiMfa": defi, "code": pyotp.TOTP(secret).now()}
+        )
+        assert r.status_code == 200, r.text
+        jeton = {"refreshToken": r.json()["refreshToken"]}
+        r = await client.post("/v1/auth/rafraichir", json=jeton)
+        assert r.status_code == 200, r.text
+        assert r.json()["mfaRequis"] is False and r.json()["accessToken"]
+        # La rotation s'applique aussi à ce jeton : il ne sert qu'une fois.
+        assert (await client.post("/v1/auth/rafraichir", json=jeton)).status_code == 401
+    finally:
+        await client.delete("/v1/moi/mfa")

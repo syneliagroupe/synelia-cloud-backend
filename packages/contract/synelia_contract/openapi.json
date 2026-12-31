@@ -54921,6 +54921,10 @@
           "label": {
             "type": "string"
           },
+          "cibleId": {
+            "type": "string",
+            "description": "Identifiant de la ressource visée, quand le travail en désigne une : le flux d'un `ia.flux.executer`."
+          },
           "statut": {
             "type": "string",
             "enum": [
