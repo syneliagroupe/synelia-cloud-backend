@@ -431,7 +431,7 @@ async def test_releve_trafic_sans_le_facturer_et_bases_facturees(client, monkeyp
         MetriquesSimulees, "octets_sortants", lambda _s, spec: compteur.get(spec.id)
     )
 
-    async def _ajouter(type_: str, x) -> None:
+    async def _ajouter(type_: str, x, secrets=None) -> None:
         async with fabrique()() as s:
             s.add(
                 Ressource(
@@ -440,6 +440,7 @@ async def test_releve_trafic_sans_le_facturer_et_bases_facturees(client, monkeyp
                     type=type_,
                     nom=x.nom,
                     donnees=x.model_dump(mode="json"),
+                    secrets=secrets or {},
                 )
             )
             await s.commit()
@@ -453,7 +454,13 @@ async def test_releve_trafic_sans_le_facturer_et_bases_facturees(client, monkeyp
     montant = (await _conso())["total"]
     await _ajouter("base_managee", en_creation)
     assert (await _conso())["total"] == montant
-    await _ajouter("base_managee", base)
+    # D'avant les machines à la taille du palier : xl1 y tournait sur la même que m1.
+    ancienne = base.model_copy(update={"id": nouvel_id(), "nom": "ancienne", "replicas": 0})
+    await _ajouter("base_managee", ancienne)
+    avec_ancienne = (await _conso())["total"]
+    assert avec_ancienne - montant == pytest.approx(metrologie.mensuel(2, 8, 100), abs=30)
+    montant = avec_ancienne
+    await _ajouter("base_managee", base, {"gestion": "x"})
     avec_base = (await _conso())["total"]
     # Primaire et réplica : deux fois 16 vCPU, 64 Go de RAM et 100 Go, sur les 30 jours de septembre.
     assert avec_base - montant == pytest.approx(2 * metrologie.mensuel(16, 64, 100), abs=30)

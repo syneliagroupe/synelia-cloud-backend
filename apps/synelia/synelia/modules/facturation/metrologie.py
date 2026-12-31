@@ -101,13 +101,11 @@ def _poste(
 def poste_base(
     palier: str, go: float, instances: int = 1, *, espace: str | None = None, nom: str | None = None
 ) -> dict[str, Any]:
-    """Une base managée et ses réplicas : autant de VM à la taille annoncée du palier.
+    """Une base managée et ses réplicas : autant de VM à la taille du palier."""
+    from synelia.modules.bases.service import PALIERS, exiger_palier
 
-    ponytail: OpenStack n'a que deux gabarits pour les six paliers ; y créer ceux qui manquent
-    avant d'y facturer, sinon un grand palier se paie plus que la machine livrée."""
-    from synelia.modules.bases.service import _PALIERS_PVE
-
-    vcpu, ram = _PALIERS_PVE.get(palier, _PALIERS_PVE["m1"])
+    exiger_palier(palier)
+    vcpu, ram = PALIERS[palier]
     p = _poste(espace, None, nom, vcpu=vcpu, ram=ram, go=go)
     for k in ("vcpu", "ram", "go"):
         p[k] *= instances
@@ -158,10 +156,16 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
         res.append(_poste(lb.espaceId, None, None, reseau=PRIX["lb_mois"]))
 
     # En service seulement : une base sans adresse n'a pas encore de VM.
-    for b in await Depot("base_managee", m.BaseManagee).tous(
-        ctx, filtre=lambda b: dans(b.espaceId) and b.host
-    ):
-        res.append(poste_base(b.palier, b.tailleGo, 1 + b.replicas, espace=b.espaceId, nom=b.nom))
+    for r in await Depot("base_managee", m.BaseManagee).lignes(ctx):
+        b = m.BaseManagee.model_validate(r.donnees)
+        if not (dans(b.espaceId) and b.host):
+            continue
+        palier = b.palier
+        if "gestion" not in (r.secrets or {}):
+            # Base d'avant `gabarit_pour_palier` exact : s1 et s2 partageaient une machine, tous
+            # les autres une seconde. Même machine, même prix : celui du plus petit des deux lots.
+            palier = "s1" if palier in ("s1", "s2") else "m1"
+        res.append(poste_base(palier, b.tailleGo, 1 + b.replicas, espace=b.espaceId, nom=b.nom))
 
     for c in await depot_cluster.tous(
         ctx, filtre=lambda c: dans(c.espaceId) and c.statut != "provisioning"
