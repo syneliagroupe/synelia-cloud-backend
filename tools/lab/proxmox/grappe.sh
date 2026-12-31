@@ -26,11 +26,14 @@ for n in "$@"; do
   a=$(ip_de "$n")
   NOEUDS=$NOEUDS,$n PAIRS=$PAIRS,$a
   if [ ! -d "/etc/pve/nodes/$n" ]; then
-    ssh -o StrictHostKeyChecking=accept-new "root@$n" "pvecm add $IP --link0 $a --use_ssh"
+    # Sans cette confiance, `pvecm add` échoue en rendant 0.
+    ssh "root@$n" cat /root/.ssh/id_rsa.pub >>/etc/pve/priv/authorized_keys
+    ssh "root@$n" "ssh -o StrictHostKeyChecking=accept-new root@$IP true && pvecm add $IP --link0 $a --use_ssh"
     sleep 5
   fi
 done
 pvecm status | grep -q 'Quorate: *Yes'
+[ "$(ls /etc/pve/nodes | wc -l)" -gt $# ]
 
 # Relayer, et accepter un retour par un autre nœud que l'aller.
 for n in "$MOI" "$@"; do
@@ -58,7 +61,7 @@ pvesm status --storage vmdata >/dev/null 2>&1 ||
 
 # ── sauvegardes : un partage NFS sur ce nœud, qui tient lieu de serveur hors des trois
 DEBIAN_FRONTEND=noninteractive apt-get install -qy nfs-kernel-server >/dev/null
-mkdir -p /srv/partage
+mkdir -p /srv/partage /etc/exports.d
 echo '/srv/partage *(rw,sync,no_subtree_check,no_root_squash)' >/etc/exports.d/synelia.exports
 systemctl restart nfs-server
 exportfs -ra
