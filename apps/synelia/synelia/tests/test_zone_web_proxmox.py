@@ -209,6 +209,17 @@ async def test_web_cloud_complet_sur_proxmox(client_zone_vps, pve):  # noqa: F81
     assert not await _zone(f"paas_route_{hid}") and not await _zone("sftp_route_")
 
 
+async def test_acces_au_site_sous_tous_ses_noms(client_zone_vps, pve):  # noqa: F811
+    """Le site répond aussi au domaine du client, et deux hébergements créés dans la même minute
+    n'ont pas le même nom provisoire."""
+    _, a = await _creer(client_zone_vps, "un.ci")
+    _, b = await _creer(client_zone_vps, "deux.ci")
+    assert a["domaineProvisoire"] != b["domaineProvisoire"]
+    assert a["serveur"]["nom"] != b["serveur"]["nom"]
+    route = next(v for k, v in pve.fichiers.items() if k.endswith("traefik-dynamic/site.yml"))
+    assert "PathPrefix(`/`)" in route and "priority: 1" in route and "Host(" not in route
+
+
 async def test_installation_echouee_ne_laisse_rien(client_zone_vps, pve):  # noqa: F811
     pve.panne = "docker compose up -d"
     travail, _ = await _creer(client_zone_vps, "rate-pve.ci")
@@ -252,6 +263,8 @@ async def test_zone_naît_sur_le_backend_choisi_et_simulée(client_zone_vps, mon
         ctx = espaces._ctx_amorcage_plateforme(s)
         assert [p.backendId for p in await depot_placement.tous(ctx) if p.espaceId == "zone-pve"]
         assert await espaces._zone_sur_proxmox(ctx, "zone-pve")
+        secrets = await espaces.depot_plateforme.secrets(ctx, "zone-pve")
+        assert not [k for k in secrets if k.startswith("vpn_")]  # aucun client n'y entre
 
     travail, h = await _creer(c, "simule-pve.ci")
     assert travail["statut"] == "done" and h["statut"] == "en_ligne"

@@ -69,8 +69,8 @@ Tout l'univers Infrastructure provisionne de vraies ressources OpenStack (`SYNEL
 VM/Espaces/Kubernetes/LB/Réseau/Volumes/Bases/Buckets, Web Cloud (DNS Designate, SSL, hébergements réels avec
 Docker+Traefik, messagerie Zimbra, relais SMTP réel) et le PaaS (`projets` cible `k8s` sur Magnum, cible `vm`
 sur une VM dédiée). La facturation produit de vraies factures et les notifie par email. Restent simulés par
-décision : `services_manages` (phase 7 non construite ; commande refusée hors démo simulée, sauf slugs de
-`SYNELIA_SERVICES_OUVERTS`), le registrar de domaines (pas de partenaire TLD), et
+décision : `services_manages` (sauf WordPress, PrestaShop, Matomo et Drive, installés sur l'hébergement web du
+domaine quand `SYNELIA_SERVICES_OUVERTS` les nomme ; tout le reste est refusé hors démo simulée), le registrar de domaines (pas de partenaire TLD), et
 le pipeline `/applications`+`/deploiements`. Le worker lance les plans de
 sauvegarde et les sauvegardes web à leur échéance (toutes les 5 min) et supprime chaque nuit à 5 h les copies
 dont la rétention est passée ; la dernière copie d'une ressource reste tant que son plan existe.
