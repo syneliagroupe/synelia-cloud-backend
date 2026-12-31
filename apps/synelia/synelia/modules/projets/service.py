@@ -25,6 +25,7 @@ from synelia_kernel.ids import nouvel_id, slug_court
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
+from synelia_openstack.k8s_workload import ETIQUETTE_ORG, ETIQUETTE_RESSOURCE
 from synelia_openstack.k8s_workload import obtenir as k8s
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 from synelia_openstack.ssh import SshReel, SshSimule
@@ -1214,6 +1215,10 @@ async def _appliquer_service_k8s(
         lancement=list(recette.lancement),
         gid=recette.gid,
         planification=horaire(service),
+        # Même réserve que la sonde pour une base sans volume.
+        etiquettes={ETIQUETTE_ORG: ctx.org_id, ETIQUETTE_RESSOURCE: service.id}
+        if service.type != "base" or recette.volumes
+        else None,
     )
     if service.type == "cron":  # une commande planifiée se termine, c'est normal
         return image
