@@ -5,26 +5,17 @@ from typing import Any
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
 from synelia_kernel import erreurs
-from synelia_kernel.dates import maintenant
+from synelia_kernel.dates import iso, maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
-from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.sauvegarde import service
 from synelia.modules.sauvegarde.service import depot, points, restaurations
+from synelia.modules.vms.service import depot as depot_vms
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/sauvegarde", tags=["Sauvegarde & PRA"])
-
-
-async def _ressources_protegees(ctx: Contexte, corps: m.PlanSauvegardeCreation) -> int:
-    if corps.scope.type == "ressource":
-        return 1
-    vms = await Depot("vm", m.Vm).tous(ctx)
-    if corps.scope.type == "espace":
-        return sum(1 for v in vms if v.espaceId == corps.scope.valeur and v.statut != "error")
-    return len([v for v in vms if v.statut != "error"])
 
 
 @router.get("/plans", response_model=m.SauvegardePlansGetResponse, response_model_exclude_none=True)
@@ -35,16 +26,23 @@ async def lister_plans_sauvegarde(
     ressourceId: str | None = None,  # noqa: N803
     ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True)),
 ) -> Any:
-    return await depot.lister(
+    vm = await depot_vms.trouver(ctx, ressourceId) if ressourceId else None
+    resultat = await depot.lister(
         ctx,
         page,
         filtre=lambda p: (
             (not frequence or p.frequence == frequence)
             and (not dernierResultat or p.dernierResultat == dernierResultat)
-            and (not ressourceId or p.scope.valeur == ressourceId)
+            and (
+                not ressourceId
+                or p.scope.valeur == ressourceId
+                or (vm is not None and bool(service.vms_du_plan(p.scope, p.id, [vm])))
+            )
         ),
         tri_defaut="nom",
     )
+    resultat["donnees"] = await service.avec_couverture(ctx, resultat["donnees"])
+    return resultat
 
 
 @router.post(
@@ -57,7 +55,8 @@ async def creer_plan_sauvegarde(
     corps: m.PlanSauvegardeCreation, ctx: Contexte = Depends(exige("backup.plan.write"))
 ) -> Any:
     await depot.exiger_nom_libre(ctx, corps.nom)
-    plan = service.plan_vers_modele(corps, ctx, await _ressources_protegees(ctx, corps))
+    await service.valider_plan(ctx, corps)
+    plan = service.plan_vers_modele(corps, ctx)
     await depot.creer(ctx, plan)
     await journaliser(
         ctx,
@@ -66,14 +65,14 @@ async def creer_plan_sauvegarde(
         cible_id=plan.id,
         cible=plan.nom,
     )
-    return plan
+    return (await service.avec_couverture(ctx, [plan]))[0]
 
 
 @router.get("/plans/{planId}", response_model=m.PlanSauvegarde, response_model_exclude_none=True)
 async def obtenir_plan_sauvegarde(
     planId: str, ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True))
 ) -> Any:  # noqa: N803
-    return await depot.obtenir(ctx, planId)
+    return (await service.avec_couverture(ctx, [await depot.obtenir(ctx, planId)]))[0]
 
 
 @router.patch("/plans/{planId}", response_model=m.PlanSauvegarde, response_model_exclude_none=True)
@@ -85,7 +84,11 @@ async def modifier_plan_sauvegarde(
     plan = await depot.obtenir(ctx, planId)
     if corps.nom != plan.nom:
         await depot.exiger_nom_libre(ctx, corps.nom)
-    updated = await depot.modifier(ctx, planId, corps)
+    await service.valider_plan(ctx, corps)
+    modifs = corps.model_dump(mode="json", exclude_unset=True)
+    if corps.fenetre or corps.frequence != plan.frequence:
+        modifs["prochaineExecution"] = iso(service.premiere_execution(corps, plan.id, maintenant()))
+    updated = await depot.modifier(ctx, planId, modifs)
     await journaliser(
         ctx,
         action="sauvegarde.plan.modification",
@@ -93,7 +96,7 @@ async def modifier_plan_sauvegarde(
         cible_id=planId,
         cible=plan.nom,
     )
-    return updated
+    return (await service.avec_couverture(ctx, [updated]))[0]
 
 
 @router.delete("/plans/{planId}", status_code=status.HTTP_204_NO_CONTENT)  # noqa: N803
@@ -104,6 +107,7 @@ async def supprimer_plan_sauvegarde(
 ) -> Response:  # noqa: N803
     plan = await depot.obtenir(ctx, planId)
     exiger_confirmation(plan.nom, confirmation)
+    await service.detacher_vms(ctx, planId)
     await depot.supprimer(ctx, planId, logique=True)
     await journaliser(
         ctx,
@@ -139,12 +143,7 @@ async def executer_plan_sauvegarde(
         cible_type="plan_sauvegarde",
         cible_id=plan.id,
         entree={},
-        etapes=[
-            {"nom": "Valider l'état du plan", "dureeS": 5},
-            {"nom": "Créer le snapshot", "dureeS": 40},
-            {"nom": "Répliquer vers la destination", "dureeS": 90},
-            {"nom": "Contrôler l'intégrité", "dureeS": 12},
-        ],
+        etapes=service.ETAPES_EXECUTION,
     )
 
 
@@ -184,8 +183,7 @@ async def supprimer_point_restauration(
             code="point_immuable",
         )
     exiger_confirmation(point.resourceNom, confirmation)
-    await service.supprimer_snapshots_reels(ctx, pointId)
-    await points.supprimer(ctx, pointId, logique=True)
+    await service.supprimer_point(ctx, point)
     await journaliser(
         ctx,
         action="sauvegarde.point.suppression",
@@ -219,11 +217,7 @@ async def verifier_point_restauration(
         point.resourceNom,
         cible_type="point_restauration",
         cible_id=point.id,
-        etapes=[
-            {"nom": "Monter le point en lecture seule", "dureeS": 18},
-            {"nom": "Comparer les blocs et le catalogue", "dureeS": 42},
-            {"nom": "Solder le rapport de vérification", "dureeS": 5},
-        ],
+        etapes=service.ETAPES_VERIFICATION,
     )
 
 
@@ -259,6 +253,20 @@ async def lancer_restauration(
     corps: m.DemandeRestauration, ctx: Contexte = Depends(exige("backup.restore"))
 ) -> Any:
     point = await points.obtenir(ctx, corps.pointId)
+    # L'exécution écrase la ressource d'origine, en entier : accepter autre chose détruirait ce
+    # que la demande croit épargner.
+    if corps.cible != "origine":
+        raise erreurs.validation(
+            "La restauration se fait uniquement sur la ressource d'origine.",
+            champs={"cible": f"'{corps.cible}' non pris en charge, utilisez 'origine'."},
+        )
+    if corps.granularite != "complete":
+        raise erreurs.validation(
+            "Seule la restauration complète est prise en charge.",
+            champs={
+                "granularite": f"'{corps.granularite}' non pris en charge, utilisez 'complete'."
+            },
+        )
     if corps.cible == "origine" and corps.nomCible:
         exiger_confirmation(corps.nomCible, corps.confirmation or "")
     restauration = m.Restauration(
@@ -287,6 +295,7 @@ async def lancer_restauration(
         cible_type="restauration",
         cible_id=restauration.id,
         entree=corps.model_dump(mode="json"),
+        etapes=service.ETAPES_RESTAURATION,
     )
 
 
