@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -29,6 +31,7 @@ from synelia.securite import (
     lire_acces,
     politiques_securite,
     role_effectif_equipe,
+    roles_par_org,
 )
 
 
@@ -106,7 +109,7 @@ async def contexte_public(
     session: Annotated[AsyncSession, Depends(_session)],
     accept_language: Annotated[str | None, Header(alias="Accept-Language")] = None,
 ) -> Contexte:
-    limitation.verifier(request)
+    limitation.verifier(request, publique=True)
     return Contexte(
         request=request,
         session=session,
@@ -151,6 +154,21 @@ async def _verifier_organisation_active(
         raise erreurs.interdit("Organisation suspendue.", code="organisation_suspendue")
 
 
+async def verifier_mfa_organisation(
+    session: AsyncSession, principal: Principal, org_id: str
+) -> None:
+    """Passer dans une organisation qui impose le second facteur l'exige comme à la connexion."""
+    if principal.est_admin_plateforme or not principal.utilisateur_id:
+        return
+    u = await session.get(Utilisateur, principal.utilisateur_id)
+    politiques = await _politiques_org(session, org_id)
+    if politiques.get("mfa", {}).get("obligatoire") and not (u and u.mfa_active):
+        raise erreurs.interdit(
+            "Cette organisation impose le second facteur : activez-le dans votre compte.",
+            code="mfa_requise",
+        )
+
+
 async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principal:
     claims = lire_acces(jeton)
     sid = claims.get("sid")
@@ -170,6 +188,7 @@ async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principa
             and maintenant() - reference > timedelta(minutes=inactivite_min)
         ):
             s.revoquee_le = maintenant()
+            await session.commit()  # l'exception annulerait la révocation
             raise erreurs.non_authentifie("Session expirée pour inactivité.")
         s.derniere_activite_le = maintenant()
     u = await session.get(Utilisateur, claims["sub"])
@@ -180,7 +199,7 @@ async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principa
         .scalars()
         .all()
     )
-    roles = {m.org_id: m.role for m in membres if m.scope_type == "org"}
+    roles = roles_par_org(membres)
     equipe = u.equipe or {}
     role_equipe = role_effectif_equipe(equipe)
     org_id = claims.get("org")
@@ -196,9 +215,11 @@ async def _principal_depuis_jeton(session: AsyncSession, jeton: str) -> Principa
         # de sécurité (compte compromis, offboarding). `roles` vient d'une lecture Membership
         # fraîche faite plus haut pour *chaque* requête authentifiée (déjà nécessaire pour
         # `roles_par_org`) : pas de requête supplémentaire, donc pas de coût additionnel.
-        # Absent de `roles` (membre retiré entre-temps) : on ne retombe jamais sur le rôle du
-        # jeton, seulement sur `read_only` — même logique que l'organisation suspendue.
-        role = roles.get(org_id) or "read_only"
+        # Absent de `roles` (membre retiré entre-temps) : plus aucun accès, même en lecture. Le
+        # rafraîchissement ouvre alors une session sur une autre de ses organisations.
+        if org_id not in roles:
+            raise erreurs.non_authentifie("Vous n'appartenez plus à cette organisation.")
+        role = roles[org_id]
     else:
         role = claims.get("role") or "read_only"
     return Principal(
@@ -233,6 +254,7 @@ async def _principal_depuis_cle(session: AsyncSession, cle: str, ip: str | None)
             "Cette clé d'API n'est pas autorisée depuis cette adresse IP.",
             code="ip_non_autorisee",
         )
+    await _verifier_organisation_active(session, ligne.org_id, admin_plateforme=False)
     ligne.derniere_utilisation_le = maintenant()
     ligne.utilisations = (ligne.utilisations or 0) + 1
     if ligne.org_id is None:
@@ -281,6 +303,113 @@ async def _verifier_restriction_ip(
         )
 
 
+# Ce que l'équipe Synelia fait depuis son propre espace, quelle que soit l'organisation active :
+# administration, organisations, son compte, suivi des travaux, pièces jointes des tickets.
+_SANS_ACCES_TEMPORAIRE = re.compile(
+    r"/(?:(?:admin|organisations|auth|moi|support/pieces)(?:/.*)?"
+    r"|travaux/[^/]+(?:/relance|/annulation)?|audit/integrite)/?"
+)
+LECTURES = {"GET", "HEAD", "OPTIONS"}
+
+
+async def exiger_acces_temporaire(
+    session: AsyncSession, principal: Principal, org_id: str | None, *, ecriture: bool = False
+) -> None:
+    """L'équipe Synelia n'entre chez un client dont elle n'est pas membre que par un accès
+    temporaire ouvert (`POST /organisations/{id}/emprunt-identite`) : une session d'emprunt en
+    cours, en lecture seule sauf demande contraire. Un jeton plateforme suit son auteur."""
+    if (
+        not reglages().acces_temporaire_requis
+        or not principal.est_admin_plateforme
+        or not org_id
+        or org_id in principal.roles_par_org
+    ):
+        return
+    async with rls.sans_org(session):
+        auteur = principal.utilisateur_id
+        if principal.cle_api_id:
+            cle = await session.get(CleApi, principal.cle_api_id)
+            auteur = cle.cree_par if cle else None
+            membre = select(Membership.id).where(
+                Membership.utilisateur_id == auteur, Membership.org_id == org_id
+            )
+            if (await session.execute(membre.limit(1))).first():
+                return
+        ouverts = (
+            await session.execute(
+                select(SessionAuth.role).where(
+                    SessionAuth.utilisateur_id == auteur,
+                    SessionAuth.org_id == org_id,
+                    SessionAuth.emprunt.is_(True),
+                    SessionAuth.revoquee_le.is_(None),
+                    SessionAuth.expire_le > maintenant(),
+                )
+            )
+        ).scalars()
+        roles = set(ouverts)
+    if not roles:
+        raise erreurs.interdit(
+            "Ouvrez un accès temporaire à cette organisation pour consulter ses données.",
+            code="acces_temporaire_requis",
+        )
+    if ecriture and roles == {"read_only"}:
+        raise erreurs.interdit(
+            "Votre accès temporaire est en lecture seule : ouvrez-en un pour intervenir.",
+            code="acces_temporaire_lecture",
+        )
+
+
+async def exiger_membre(ctx: Contexte, action: str) -> None:
+    """Ce qui survivrait à un accès temporaire revient aux membres de l'organisation."""
+    p = ctx.principal
+    if (
+        ctx.reglages.acces_temporaire_requis
+        and p is not None
+        and p.est_admin_plateforme
+        and p.org_id not in p.roles_par_org
+    ):
+        raise erreurs.interdit(
+            f"{action} revient à un membre de l'organisation : un accès temporaire se termine, "
+            "il ne laisse pas d'accès permanent.",
+            code="reserve_aux_membres",
+        )
+
+
+# Une taille négative passerait sous le quota et se déduirait de la facture.
+_QUANTITES = {
+    *("cpu", "vcpu", "ramMo", "ramGo", "diskGo", "tailleGo", "stockageGo", "stockageTo"),
+    *("quotaGo", "quotaMo", "quantite", "replicas", "sieges", "siegesSouscrits", "boites"),
+}
+
+
+def _quantites_invalides(corps: Any, chemin: str = "") -> dict[str, str]:
+    if isinstance(corps, list):
+        paires = [(str(i), v) for i, v in enumerate(corps)]
+    elif isinstance(corps, dict):
+        paires = list(corps.items())
+    else:
+        return {}
+    fautes: dict[str, str] = {}
+    for cle, v in paires:
+        ici = f"{chemin}.{cle}" if chemin else cle
+        # `not 0 <= v` écarte aussi NaN, que JSON laisse passer.
+        if cle in _QUANTITES and isinstance(v, int | float) and not 0 <= v <= 10**9:
+            fautes[ici] = "Doit être positif."
+        fautes |= _quantites_invalides(v, ici)
+    return fautes
+
+
+async def _exiger_quantites(request: Request) -> None:
+    if request.method in LECTURES or "json" not in request.headers.get("content-type", ""):
+        return
+    try:
+        fautes = _quantites_invalides(json.loads(await request.body() or b"null"))
+    except (ValueError, RecursionError):  # corps illisible : la route qui l'attend le dira
+        return
+    if fautes:
+        raise erreurs.validation("Quantité invalide.", fautes)
+
+
 async def contexte(
     request: Request,
     session: Annotated[AsyncSession, Depends(_session)],
@@ -304,12 +433,19 @@ async def contexte(
             principal.role = principal.role_equipe or principal.role
         elif x_organisation_id in principal.roles_par_org:
             await _verifier_organisation_active(session, x_organisation_id, admin_plateforme=False)
+            await verifier_mfa_organisation(session, principal, x_organisation_id)
             principal.org_id = x_organisation_id
             principal.role = principal.roles_par_org[x_organisation_id]
         else:
             raise erreurs.interdit(
                 "Vous n'appartenez pas à cette organisation.", code="organisation_interdite"
             )
+
+    chemin = request.scope["path"].removeprefix(reglages().prefixe_api)
+    if not _SANS_ACCES_TEMPORAIRE.fullmatch(chemin):
+        await exiger_acces_temporaire(
+            session, principal, principal.org_id, ecriture=request.method not in LECTURES
+        )
 
     rls.org_id_transaction.set(principal.org_id)
     org_id_courant.set(principal.org_id)
@@ -326,6 +462,7 @@ async def contexte(
     await rls.poser(session, principal.org_id)
     if principal.org_id:
         await _verifier_restriction_ip(session, request, principal)
+    await _exiger_quantites(request)
     request.state.principal = principal
     return Contexte(
         request=request,

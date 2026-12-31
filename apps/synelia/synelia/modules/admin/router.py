@@ -27,6 +27,7 @@ from synelia.modules.admin.service import (
     depot_lead,
     depot_statut_service,
 )
+from synelia.modules.audit.service import details_lus
 from synelia.modules.espaces.service import depot as depot_espace
 from synelia.modules.membres.router import membre_contrat
 from synelia.modules.support import service as support
@@ -47,7 +48,7 @@ def _resultat(r: str | None) -> str:
 async def _vers_evenement(
     ctx: Contexte, a: Audit, org_nom: str | None, noms: dict[str, str]
 ) -> dict[str, Any]:
-    det = a.details or {}
+    det = details_lus(a)
     acteur = a.acteur or "systeme"
     if acteur.startswith("cle:"):
         type_acteur = "api"
@@ -176,7 +177,7 @@ async def declarer_backend(
     if any(b.code == corps.code for b in await depot_backend.tous(ctx)):
         raise erreurs.nom_deja_pris(corps.code)
     b = m.Backend(
-        id=f"backend-{nouvel_id()[:8]}",
+        id=f"backend-{nouvel_id()[-12:]}",
         code=corps.code,
         type=corps.type,
         site=corps.site,
@@ -201,6 +202,10 @@ async def tester_backend(
 ) -> Any:  # noqa: N803
     b = await depot_backend.obtenir(ctx, backendId)
     resultat = await cibles.tester_backend(ctx, b)
+    if (absentes := resultat.pop("absentes", None)) is not None:
+        await depot_backend.definir_secrets(ctx, b.id, {"absentes": " ".join(absentes)})
+    if b.type == "openstack" and (releve := await cibles.capacite_openstack(ctx, b)):
+        await depot_backend.modifier(ctx, b.id, releve)
     # Un Proxmox naît sans capacité : le premier test réussi la relève. Une capacité déjà
     # saisie (grappe de plusieurs nœuds) n'est jamais écrasée.
     if b.type == "proxmox" and not b.capacite.vcpu:
@@ -401,7 +406,7 @@ async def lister_espaces_plateforme(ctx: Contexte = Depends(exige_admin("capacit
 
 
 # ── IA ───────────────────────────────────────────────────────────────────────
-@router.get("/ia")
+@router.get("/ia", response_model=m.AdminIaGetResponse)
 async def synthese_ia_plateforme(ctx: Contexte = Depends(exige_admin("capacity.manage"))) -> Any:
     """Agrégats IA réels, toutes organisations. Aucun journal d'usage par modèle n'existe : les
     jetons viennent des compteurs des clés IA (`jetonsConsommes`)."""
@@ -431,14 +436,17 @@ async def synthese_ia_plateforme(ctx: Contexte = Depends(exige_admin("capacity.m
     for r in await service.lignes_type(ctx, "cle_ia"):
         ligne(r.org_id)["cles"] += 1
         ligne(r.org_id)["jetons"] += int(r.donnees.get("jetonsConsommes") or 0)
+    # Le catalogue est recopié dans chaque organisation à sa première lecture : une ligne par
+    # modèle, et le catalogue d'origine tant qu'aucune organisation ne l'a ouvert.
+    from synelia.modules.ia_agents.service import SEMENCES
+
+    catalogue = {x.slug: (x.nom, x.hebergement) for x in SEMENCES}
+    for r in await service.lignes_type(ctx, "modele_ia"):
+        d = r.donnees
+        catalogue[d.get("slug", "")] = (d.get("nom", ""), d.get("hebergement", ""))
     modeles = [
-        {
-            "slug": r.donnees.get("slug"),
-            "nom": r.donnees.get("nom"),
-            "hebergement": r.donnees.get("hebergement"),
-            "agents": par_modele.get(r.donnees.get("slug"), 0),
-        }
-        for r in await service.lignes_type(ctx, "modele_ia")
+        {"slug": slug, "nom": nom, "hebergement": heb, "agents": par_modele.get(slug, 0)}
+        for slug, (nom, heb) in catalogue.items()
     ]
     return {
         "jetons": sum(o["jetons"] for o in par_org.values()),
@@ -611,6 +619,8 @@ async def ajouter_membre_equipe(
         "elevations": [],
     }
     await ctx.session.flush()
+    if not u.mot_de_passe_hash:
+        await service.inviter_membre_equipe(ctx, u)
     await journaliser(
         ctx,
         action="equipe.ajout",
@@ -631,6 +641,8 @@ async def modifier_membre_equipe(
     u = await service.membre_equipe(ctx, membreId)
     eq = dict(u.equipe)
     if corps.role is not None:
+        if corps.role != "super_admin":
+            await service.exiger_autre_super_admin(ctx, u)
         eq["role"] = corps.role
     if corps.equipe is not None:
         eq["equipe"] = corps.equipe
@@ -656,17 +668,10 @@ async def retirer_membre_equipe(
     membreId: str, ctx: Contexte = Depends(exige_admin("org.manage"))
 ) -> Response:  # noqa: N803
     u = await service.membre_equipe(ctx, membreId)
-    super_admins = [
-        x
-        for x in await service.membres_equipe(ctx)
-        if (x.equipe or {}).get("role") == "super_admin"
-    ]
-    if u.equipe.get("role") == "super_admin" and len(super_admins) <= 1:
-        raise erreurs.conflit(
-            "Impossible de retirer le dernier super administrateur.", code="dernier_super_admin"
-        )
+    await service.exiger_autre_super_admin(ctx, u)
     email = u.email
     u.equipe = None
+    await service.couper_acces(ctx, u)
     await ctx.session.flush()
     await journaliser(
         ctx, action="equipe.retrait", cible_type="utilisateur", cible_id=u.id, cible=email
@@ -698,6 +703,10 @@ async def elever_privileges(
     ctx: Contexte = Depends(exige_admin("org.manage")),
 ) -> Any:  # noqa: N803
     u = await service.membre_equipe(ctx, membreId)
+    if not 1 <= corps.dureeMin <= 480:
+        raise erreurs.validation(
+            "Une élévation dure huit heures au plus.", champs={"dureeMin": "Entre 1 et 480 minutes"}
+        )
     eq = dict(u.equipe)
     elevations = list(eq.get("elevations") or [])
     exp = maintenant() + timedelta(minutes=corps.dureeMin)
@@ -1287,6 +1296,13 @@ async def _refuser_demenagement(ctx: Contexte, placements: list) -> None:
 
     for p in placements:
         actuel = await backend_de_l_espace(ctx, p.espaceId)
+        if p.espaceId == ctx.reglages.vps_zone_espace_id and await cibles.openstack_du_socle(
+            ctx, await depot_backend.trouver(ctx, p.backendId)
+        ):
+            raise erreurs.non_porte(
+                "La zone web partagée vit sur l'OpenStack de la plateforme ou sur Proxmox VE, "
+                "pas sur un OpenStack déclaré avec sa propre connexion."
+            )
         ancien = actuel.id if actuel else service.BACKEND_REEL_ID
         vms = select(func.count()).where(
             Ressource.type == "vm",
@@ -1353,7 +1369,7 @@ async def obtenir_sante_plateforme(ctx: Contexte = Depends(exige_admin("capacity
         "backends": backends,
         "filesProvisioning": {"enAttente": en_attente, "enCours": en_cours, "enEchec24h": en_echec},
         "integrations": await service.sante_integrations(ctx),
-        "alertes": [],
+        "alertes": await service.alertes_socles(ctx),
         "accesRefuses24h": await service.acces_refuses_24h(ctx),
         "ticketsSlaRisque": await service.tickets_sla_risque(ctx),
     }
@@ -1544,7 +1560,9 @@ async def obtenir_tableau_de_bord_plateforme(
     }
 
 
-@router.get("/facturation/ventilation")
+@router.get(
+    "/facturation/ventilation", response_model=list[m.AdminFacturationVentilationGetResponseItem]
+)
 async def ventilation_revenu_plateforme(
     ctx: Contexte = Depends(exige_admin("invoice.view")),
 ) -> Any:

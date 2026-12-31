@@ -191,7 +191,10 @@ def vers_contrat(t: Travail) -> dict[str, Any]:
         **({"cibleId": t.cible_id} if t.cible_id else {}),
         "statut": t.statut,
         "taches": [{k: v for k, v in tache.items() if v is not None} for tache in taches],
-        "erreur": None if annulation_demandee(t) else t.erreur,
+        # Un travail interrompu par l'arrêt du worker n'a pas de requête à citer : le sien fait foi.
+        "erreur": {"correlationId": t.id, **t.erreur}
+        if t.erreur and not annulation_demandee(t)
+        else None,
         "startedAt": t.started_at,
         "dureeS": t.duree_s,
     }
@@ -545,6 +548,8 @@ async def _executer(ctx: Contexte, travail: Travail) -> None:
             travail.taches = copy.deepcopy(taches)
             travail.contexte = {**travail.contexte, "attente": {"etapeIndex": i, **pause.donnees}}
             await ctx.session.commit()
+            if pause.donnees.get("sansPush"):  # attente d'un tiers : personne n'a à agir
+                return
             if travail.type == "ia.flux.executer":
                 approbateurs = {
                     "org_id": travail.org_id,

@@ -13,31 +13,12 @@ from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.modules.organisations.service import exiger_membre
 from synelia.modules.web_drive import service
 from synelia.modules.web_drive.service import depot, depot_siege
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/web/drive", tags=["Web Cloud — drive"])
-
-
-def _nouveau(domaine: str, palier: str, sieges: int | None) -> m.Drive:
-    p = service.palier(palier)
-    return m.Drive(
-        id=nouvel_id(),
-        domaine=domaine,
-        actif=False,
-        palier=palier,
-        solutionOSS="nextcloud",
-        hote=f"drive.{domaine}",
-        sieges=m.Sieges(attribues=0, souscrits=sieges or p["sieges"]),
-        quota=m.Quota1(utiliseGo=0.0, totalGo=100.0),
-        partage=m.Partage(
-            externeAutorise=True, motDePasseObligatoire=False, expirationJours=30, liensActifs=0
-        ),
-        versionsFichiers=m.VersionsFichiers(actif=True, retentionJours=30),
-        corbeille=m.Corbeille(retentionJours=30, tailleGo=50.0),
-        prixSiege=p["prixSiege"],
-    )
 
 
 def _sieges_souscrits(drive: m.Drive, souscrits: int) -> dict[str, int]:
@@ -84,7 +65,7 @@ async def activer_drive(
     corps: m.WebDrivePostRequest, ctx: Contexte = Depends(exige("marketplace.subscribe"))
 ) -> Any:
     await depot.exiger_nom_libre(ctx, corps.domaine)
-    drive = _nouveau(corps.domaine, corps.palier, corps.sieges)
+    drive = service.construire_drive(corps.domaine, corps.palier, corps.sieges)
     await depot.creer(ctx, drive)
     await journaliser(
         ctx,
@@ -160,6 +141,11 @@ async def modifier_drive(
     }
     if corps.sieges is not None:
         modifs["sieges"] = _sieges_souscrits(drive, corps.sieges)
+    # Le dépôt fusionne en surface : un réglage partiel y effacerait ses voisins.
+    for cle in ("partage", "versionsFichiers", "corbeille"):
+        if cle in modifs:
+            recus = {k: v for k, v in modifs[cle].items() if v is not None}
+            modifs[cle] = getattr(drive, cle).model_dump(mode="json") | recus
     await depot.modifier(ctx, driveId, modifs)
     await journaliser(
         ctx,
@@ -250,6 +236,7 @@ async def attribuer_siege_drive(
             "Le plan drive ne comprend pas plus de sièges.",
             detail=f"souscrits={drive.sieges.souscrits}",
         )
+    await exiger_membre(ctx, corps.userId)
     siege = m.Siege(
         id=nouvel_id(),
         managedServiceId=driveId,

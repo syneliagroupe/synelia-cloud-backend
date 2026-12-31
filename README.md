@@ -33,6 +33,8 @@ paiement Paystack simulé sans clé, et tout appel sortant bloqué par un proxy 
 (`synelia/graine.py`, `SYNELIA_GRAINE_DEMO=1`) ajoute à l'amorçage un socle Proxmox, ouvre
 le socle OpenStack au client `kanga@demo.synelia.cloud` et le socle Proxmox au client
 `lagune@demo.synelia.cloud` (mot de passe `Demo!2026`), et crée l'Espace et une VM de chacun.
+Elle pose ensuite, pour les trois organisations, une ressource de chaque collection
+(`synelia/graine_ressources.py`) ; `test_demo_publique.py` refuse une liste vide.
 Côté portail, `bun run demo` et `bun run test:e2e` le lancent eux-mêmes.
 
 La même pile sert la démo publique sur Vercel (`vercel.json`, `api/index.py`) : base Postgres
@@ -58,6 +60,8 @@ Neon, `SYNELIA_GRAINE_DEMO=1`, et une tâche planifiée qui remet tout à zéro 
   voir [`docs/runbooks/deploiement-vercel-github.md`](docs/runbooks/deploiement-vercel-github.md) et
   [ADR 0002](docs/ADR/0002-vercel-et-travaux-en-ligne.md).
 - **Docker / Dokploy / Kubernetes** (production, près du lab) : `Dockerfile` unique, `docker-compose.yml`.
+- **Mise en service** (ordre, réglages, contrôles, retour arrière) :
+  [`docs/runbooks/mise-en-service.md`](docs/runbooks/mise-en-service.md).
 - **CI** : `.github/workflows/ci.yml` (ruff, pytest, couverture du contrat, image) ; `vercel.yml` (déploiement
   par Actions si l'intégration Git native n'est pas utilisée).
 
@@ -67,9 +71,11 @@ Tout l'univers Infrastructure provisionne de vraies ressources OpenStack (`SYNEL
 VM/Espaces/Kubernetes/LB/Réseau/Volumes/Bases/Buckets, Web Cloud (DNS Designate, SSL, hébergements réels avec
 Docker+Traefik, messagerie Zimbra, relais SMTP réel) et le PaaS (`projets` cible `k8s` sur Magnum, cible `vm`
 sur une VM dédiée). La facturation produit de vraies factures et les notifie par email. Restent simulés par
-décision : `services_manages` (phase 7 non construite ; commande refusée hors démo simulée, sauf slugs de
-`SYNELIA_SERVICES_OUVERTS`), le registrar de domaines (pas de partenaire TLD), et
-le pipeline `/applications`+`/deploiements`. Sauvegardes/PRA échouent honnêtement (Karbor absent du lab).
+décision : `services_manages` (sauf WordPress, PrestaShop, Matomo et Drive, installés sur l'hébergement web du
+domaine quand `SYNELIA_SERVICES_OUVERTS` les nomme ; tout le reste est refusé hors démo simulée), le registrar de domaines (pas de partenaire TLD), et
+le pipeline `/applications`+`/deploiements`. Le worker lance les plans de
+sauvegarde et les sauvegardes web à leur échéance (toutes les 5 min) et supprime chaque nuit à 5 h les copies
+dont la rétention est passée ; la dernière copie d'une ressource reste tant que son plan existe.
 Détails et historique : [`docs/runbooks/lab-openstack.md`](docs/runbooks/lab-openstack.md).
 
 ## Écrire un module

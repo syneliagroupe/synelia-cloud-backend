@@ -41,6 +41,9 @@ class Reglages(BaseSettings):
     acces_duree_s: int = 900
     rafraichissement_duree_s: int = 30 * 24 * 3600
     emprunt_duree_s: int = 1800
+    # L'équipe Synelia ouvre un accès temporaire, motivé et inscrit au journal du client, avant
+    # de lire ou modifier ses données. `false` : l'équipe y entre directement.
+    acces_temporaire_requis: bool = True
 
     cle_maitre: str | None = None  # base64 32 octets ; dérivée de `secret` sinon
 
@@ -124,8 +127,8 @@ class Reglages(BaseSettings):
     seed_organisation: str = "Synelia (démo)"
     seed_demo: bool = True
     # Services managés (`/services`) ouverts à la commande, par slug du catalogue. Vide : tous
-    # fermés, parce que souscrire n'installe rien. N'ouvrir un slug que si son installation est
-    # réellement assurée. Sans objet dans la démo simulée, où tout est ouvert.
+    # fermés. Seuls wordpress, prestashop, analytics-web et drive-pro savent s'installer ; tout
+    # autre slug est ignoré. Sans objet dans la démo simulée, où tout est ouvert.
     services_ouverts: list[str] = Field(default_factory=list)
     # Démo multi-socle (`synelia.graine`) posée au démarrage d'une base neuve.
     graine_demo: bool = False

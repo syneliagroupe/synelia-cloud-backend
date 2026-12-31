@@ -1,6 +1,10 @@
 """Module admin (super admin — pilotage / infrastructure / exploitation / clients)."""
 
 import datetime
+import re
+
+from synelia_kernel import courriel
+from synelia_testing import ouvrir_acces
 
 MAINTENANT = datetime.datetime.now(datetime.UTC).isoformat()
 
@@ -337,14 +341,54 @@ async def test_equipe_cycle(client):
     assert r.status_code == 204
 
 
-async def test_equipe_ne_pas_retirer_dernier_super_admin(client):
-    mid = None
-    for m in (await client.get("/v1/admin/equipe")).json()["donnees"]:
-        if m["role"] == "super_admin":
-            mid = m["id"]
-    assert mid
-    r = await client.delete(f"/v1/admin/equipe/{mid}")
-    assert r.status_code in (409, 204)
+async def test_equipe_ne_pas_perdre_le_dernier_super_admin(client):
+    membres = (await client.get("/v1/admin/equipe")).json()["donnees"]
+    supers = [x["id"] for x in membres if x["role"] == "super_admin"]
+    assert len(supers) == 1
+    url = f"/v1/admin/equipe/{supers[0]}"
+    for r in (
+        await client.delete(url),
+        await client.patch(url, json={"role": "platform_operator"}),
+    ):
+        assert r.status_code == 409 and r.json()["erreur"]["code"] == "dernier_super_admin"
+    r = await client.patch(url, json={"role": "super_admin", "equipe": "Direction"})
+    assert r.status_code == 200, r.text
+
+
+async def test_equipe_invitation_puis_depart(client, monkeypatch):
+    """Le nouveau membre choisit son mot de passe par le lien reçu ; son départ coupe tout."""
+    boite = []
+    monkeypatch.setenv(courriel.ENV_HOTE, "smtp.invalid")
+    monkeypatch.setenv(courriel.ENV_UTILISATEUR, "test@invalid")
+    monkeypatch.setattr(courriel, "_envoyer_bloquant", lambda *a: boite.append(a))
+    membre = await _creer_membre(client, "depart.ci@synelia.cloud")
+    assert [a[0] for a in boite] == ["depart.ci@synelia.cloud"]
+    jeton = re.search(r"jeton=([\w-]+)", boite[0][2]).group(1)
+    r = await client.post(
+        "/v1/auth/mot-de-passe/reinitialiser",
+        json={"jeton": jeton, "motDePasse": "Un-Mot-De-Passe!2026"},
+    )
+    assert r.status_code == 200, r.text
+    acces = {"Authorization": f"Bearer {r.json()['accessToken']}"}
+    r = await client.get("/v1/admin/tickets", headers=acces)
+    assert r.status_code == 200, r.text
+
+    r = await client.post(
+        f"/v1/admin/equipe/{membre['id']}/elevation",
+        json={"role": "super_admin", "motif": "Trop long", "dureeMin": 481},
+    )
+    assert r.status_code == 422, r.text
+
+    r = await client.delete(f"/v1/admin/equipe/{membre['id']}")
+    assert r.status_code == 204
+    r = await client.get("/v1/moi", headers=acces)
+    assert r.status_code == 401, r.text
+
+
+async def test_ia_un_modele_par_ligne(client):
+    await client.get("/v1/ia/modeles")
+    slugs = [x["slug"] for x in (await client.get("/v1/admin/ia")).json()["modeles"]]
+    assert slugs and len(slugs) == len(set(slugs))
 
 
 async def test_leads_cycle(client):
@@ -449,6 +493,7 @@ async def test_ticket_interne_ou_pour_un_client(client):
 
     r = await client.post("/v1/admin/tickets", json={**corps, "orgId": cliente})
     assert r.status_code == 201 and r.json()["orgId"] == cliente, r.text
+    await ouvrir_acces(client, cliente)
     vus = (await client.get("/v1/support/tickets", headers=vue_cliente)).json()["donnees"]
     assert [t["id"] for t in vus] == [r.json()["id"]]
 

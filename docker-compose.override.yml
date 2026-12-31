@@ -67,7 +67,7 @@ services:
   relais-smtp:
     env_file: .env
     environment:
-      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia:synelia@postgres:5432/synelia
+      SYNELIA_DATABASE_URL: postgresql+asyncpg://synelia_app:${SYNELIA_APP_DB_PASSWORD:-synelia_app}@postgres:5432/synelia
       SYNELIA_SMTP_RELAIS_HOTE: "0.0.0.0"
       SYNELIA_SMTP_RELAIS_PORT: "587"
       SYNELIA_SMTP_RELAIS_AMONT_HOTE: zimbra

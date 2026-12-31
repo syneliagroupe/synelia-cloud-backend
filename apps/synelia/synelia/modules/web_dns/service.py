@@ -40,7 +40,6 @@ MODELES_DNS = [
                 type="CNAME", nom="mail", valeur="mail.synelia.cloud", ttl=3600
             ),
         ],
-        remplaceExistants=True,
     ),
     m.ModeleDns(
         id="dmarc",
@@ -184,6 +183,37 @@ async def appliquer_enregistrements(
     liste = nouveaux if remplacer else [*zone.enregistrements, *nouveaux]
     await depot.remplacer(ctx, zone_id, zone.model_copy(update={"enregistrements": liste}))
     return await depot.obtenir(ctx, zone_id)
+
+
+async def appliquer_modele(
+    ctx: Contexte, zone_id: str, modele: m.ModeleDns, remplacer: bool
+) -> m.ZoneDns:
+    """Pose les enregistrements d'un modèle sans toucher au reste de la zone. Seuls sont en
+    conflit ceux du même nom et du même type (un CNAME n'admet, lui, aucun voisin) : refusés
+    par défaut, remplacés sur demande."""
+    zone = await depot.obtenir(ctx, zone_id)
+    conflits = [
+        r
+        for r in zone.enregistrements
+        if any(
+            r.nom == e.nom and (r.type == e.type or "CNAME" in (r.type, e.type))
+            for e in modele.enregistrements
+        )
+    ]
+    if conflits and not remplacer:
+        raise erreurs.conflit(
+            "Déjà présents sur la zone : "
+            + ", ".join(f"{r.type} {r.nom}" for r in conflits)
+            + ". Rien n'a été modifié. Demandez leur remplacement pour appliquer ce modèle.",
+            code="enregistrement_deja_present",
+        )
+    for ancien in conflits:
+        await supprimer_enregistrement_amont(ctx, zone, ancien.id)
+        zone = zone.model_copy(
+            update={"enregistrements": [r for r in zone.enregistrements if r.id != ancien.id]}
+        )
+        await depot.remplacer(ctx, zone_id, zone)
+    return await appliquer_enregistrements(ctx, zone_id, modele.enregistrements)
 
 
 def verifier_non_duplique(zone: m.ZoneDns, e: m.EnregistrementDnsCreation) -> None:

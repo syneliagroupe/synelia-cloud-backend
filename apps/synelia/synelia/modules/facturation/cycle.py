@@ -14,7 +14,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import func, select, text
 from synelia_db import rls
-from synelia_db.modeles import Membership, Organisation, Ressource, Travail, Utilisateur
+from synelia_db.modeles import Organisation, Ressource, Travail
 from synelia_db.session import CLE_VERROU_FACTURATION
 from synelia_kernel import argent, courriel
 from synelia_kernel.dates import depuis_iso, maintenant
@@ -23,12 +23,14 @@ from synelia_kernel.journal import journal
 from synelia import push
 from synelia.audit import journaliser
 from synelia.deps.contexte import Contexte
-from synelia.modules.facturation import metrologie
+from synelia.modules.facturation import achats, metrologie
 from synelia.modules.facturation.service import (
     CycleFacturation,
     depot_cycle,
     mois_precedent,
+    net_a_payer,
     offre_souscrite,
+    solde_credit,
 )
 from synelia.travaux import Executeur, executeur
 
@@ -67,10 +69,9 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
     """La facture du mois `periode`, sans numéro ni écriture en base."""
     from synelia.modules.organisations.service import contexte_pour  # évite un cycle d'imports
 
-    # Vu depuis une autre organisation : la consommation doit être celle de `org`.
-    cons = await metrologie.consommation(
-        contexte_pour(ctx, org.id), periode, depuis=org.cree_le.date()
-    )
+    # Vu depuis une autre organisation : la consommation et le prépayé doivent être ceux de `org`.
+    ctx_org = contexte_pour(ctx, org.id)
+    cons = await metrologie.consommation(ctx_org, periode, depuis=org.cree_le.date())
     offre = await offre_souscrite(ctx, org.id)
     lignes = []
     if offre is not None:
@@ -84,7 +85,8 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
             }
         )
     # Même découpage par famille que la ventilation du portail.
-    parts, base = cons["familles"], sum(cons["familles"].values())
+    parts = {f: sum(p[f] for p in cons["postes"]) for f in metrologie.FAMILLES}
+    base = sum(parts.values())
     montants = {f: round(cons["total"] * v / base) if base else 0 for f, v in parts.items()}
     montants["Calcul"] += cons["total"] - sum(montants.values())
     lignes += [
@@ -98,7 +100,11 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
         for famille, montant in montants.items()
         if montant
     ]
+    lignes += await achats.lignes(ctx_org, periode)
     sous_total = sum(ligne["total"] for ligne in lignes)
+    total = argent.ttc(sous_total)
+    # Déduite du TTC et non du HT : la TVA reste due sur tout ce qui est facturé.
+    deduite = max(0, min(total, await solde_credit(ctx_org)))
     facture_id = _uuid(f"facture:{org.id}:{periode}")
     return {
         "id": facture_id,
@@ -107,9 +113,11 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
         "lignes": lignes,
         "sousTotal": sous_total,
         "tvaPct": float(argent.TVA_CI_PCT),
-        "total": argent.ttc(sous_total),
+        "total": total,
+        **({"avanceDeduite": deduite} if deduite else {}),
         "devise": "XOF",
-        "statut": "emise",
+        # Couverte par l'avance : rien à payer, donc ni échéance manquée ni relance.
+        **({"statut": "payee", "moyen": "prepaye"} if deduite == total else {"statut": "emise"}),
         "pdfUrl": f"/v1/facturation/factures/{facture_id}/pdf",
         "echeance": (maintenant().date() + DELAI_PAIEMENT).isoformat(),
     }
@@ -149,11 +157,26 @@ async def a_emettre(ctx: Contexte, periode: str) -> list[tuple[Organisation, dic
     return res
 
 
+async def non_facture(ctx: Contexte, periode: str) -> list[tuple[Organisation, dict[str, Any]]]:
+    """Ce que le cycle `periode` laisse de côté, relevé mais sans prix : le trafic."""
+    from synelia.modules.organisations.service import contexte_pour
+
+    res = []
+    for org in await _organisations(ctx, periode):
+        cons = await metrologie.consommation(contexte_pour(ctx, org.id), mois_precedent(periode))
+        if any(cons["nonFacture"].values()):
+            res.append((org, cons["nonFacture"]))
+    return res
+
+
 async def _emettre(ctx: Contexte, org: Organisation, mois: str) -> dict[str, Any] | None:
     """Émet la facture du mois, ou `None` si elle existe déjà ou s'il n'y a rien à facturer."""
+    from synelia.modules.facturation import avance  # évite un cycle d'imports
+
     await _verrouiller(ctx)
     if org.id in await _factures_du_mois(ctx, mois):
         return None
+    await avance.verrouiller(ctx, org.id)
     facture = await construire_facture(ctx, org, mois)
     if facture["total"] <= 0:
         return None
@@ -164,17 +187,37 @@ async def _emettre(ctx: Contexte, org: Organisation, mois: str) -> dict[str, Any
             org_id=org.id,
             type="facture",
             nom=facture["numero"],
-            statut="emise",
+            statut=facture["statut"],
             donnees=facture,
         )
     )
+    if facture.get("avanceDeduite"):
+        await avance.deduire(ctx, facture)
     return facture
+
+
+def _annonce(facture: dict[str, Any]) -> str:
+    """Le corps du message d'émission : ce qui est dû, avance comprise."""
+    debut = (
+        f"Votre facture {facture['numero']} pour la période {facture['periode']} est disponible, "
+        f"d'un montant de {facture['total']} {facture['devise']}. "
+    )
+    if deduite := facture.get("avanceDeduite"):
+        debut += f"Avance déduite : {deduite} {facture['devise']}. "
+    if not net_a_payer(facture):
+        return debut + "Vous n'avez rien à payer."
+    if deduite:
+        debut += f"Net à payer : {net_a_payer(facture)} {facture['devise']}. "
+    return debut + f"Échéance : {facture['echeance']}."
 
 
 async def _prevenir(
     ctx: Contexte, org_id: str, facture: dict[str, Any], sujet: str, corps: str
 ) -> None:
-    """Courriel aux org_admin et push : une panne d'envoi ne défait jamais une facture émise."""
+    """Courriel aux administrateurs et responsables facturation, et push : une panne d'envoi ne
+    défait jamais une facture émise."""
+    from synelia.modules.admin import service as admin_service
+
     await push.notifier(
         ctx.session,
         sujet,
@@ -183,24 +226,14 @@ async def _prevenir(
         org_id=org_id,
         action="invoice.view",
     )
-    q = (
-        select(Utilisateur.email, Utilisateur.nom)
-        .join(Membership, Membership.utilisateur_id == Utilisateur.id)
-        .where(Membership.org_id == org_id, Membership.role == "org_admin")
-        .distinct()
+    membres = await admin_service.membres_a_prevenir(ctx, org_id, ["org_admin", "billing_manager"])
+    await admin_service.envoyer_courriels(
+        membres,
+        f"{sujet} — Synelia Cloud",
+        [corps],
+        bouton_texte="Voir la facture",
+        bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{facture['id']}",
     )
-    for email, nom in (await ctx.session.execute(q)).all():
-        try:
-            await courriel.envoyer(
-                email,
-                f"{sujet} — Synelia Cloud",
-                f"Bonjour {nom},",
-                [corps],
-                bouton_texte="Voir la facture",
-                bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{facture['id']}",
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("facturation.courriel_echoue", facture=facture["id"], erreur=str(exc))
 
 
 @executeur("facturation.cycle")
@@ -253,9 +286,7 @@ class ExecuteurCycleFacturation(Executeur):
                     org.id,
                     facture,
                     f"Facture {facture['numero']} émise",
-                    f"Votre facture {facture['numero']} pour la période {mois} est disponible, "
-                    f"d'un montant de {facture['total']} {facture['devise']}. "
-                    f"Échéance : {facture['echeance']}.",
+                    _annonce(facture),
                 )
 
         # Totaux du mois entier, pas de cette passe : rejouer le cycle ne les remet pas à zéro.
@@ -292,13 +323,38 @@ async def relances_dues(ctx: Contexte, jour: date) -> list[tuple[dict[str, Any],
     return dues
 
 
+async def _marquer_impayees(ctx: Contexte, jour: date) -> None:
+    """Passe en `impayee` les factures échues. Le verrou relit le statut : une facture réglée
+    entre-temps ne redevient pas due."""
+    q = (
+        select(Ressource)
+        .where(
+            Ressource.type == "facture",
+            Ressource.supprime_le.is_(None),
+            Ressource.donnees["statut"].as_string() == "emise",
+            Ressource.donnees["echeance"].as_string() < jour.isoformat(),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for r in (await ctx.session.execute(q)).scalars().all():
+        if r.donnees["total"] > 0:
+            r.statut = "impayee"
+            r.donnees = {**r.donnees, "statut": "impayee"}
+
+
 @executeur("facturation.relances")
 class ExecuteurRelances(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         jour = depuis_iso(travail.contexte["echeance"]).date()
         async with rls.sans_org(ctx.session):
+            await _marquer_impayees(ctx, jour)
+            await ctx.session.commit()
             await _verrouiller(ctx)
             dues = await relances_dues(ctx, jour)
+            if dues and not courriel.configure():
+                # Avant toute écriture : une relance notée sans être partie ne repartirait jamais.
+                raise RuntimeError(f"{len(dues)} relance(s) en attente : aucun compte SMTP.")
             for f, palier in dues:
                 ctx.session.add(
                     Ressource(
@@ -325,6 +381,6 @@ class ExecuteurRelances(Executeur):
                     f["orgId"],
                     f,
                     f"Rappel : facture {f['numero']}",
-                    f"Votre facture {f['numero']} de {f['total']} {f['devise']} est arrivée à "
+                    f"Votre facture {f['numero']} de {net_a_payer(f)} {f['devise']} est arrivée à "
                     f"échéance le {f['echeance'][:10]} et reste à régler.",
                 )

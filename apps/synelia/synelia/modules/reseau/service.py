@@ -10,11 +10,11 @@ from synelia_fournisseurs import PiloteReseau, RegleFlux
 from synelia_fournisseurs.reseau import IP_DEDIEE
 from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
-from synelia_openstack import fournisseur
+from synelia_openstack import fournisseur, octavia
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 from synelia_openstack.network import NetworkOpenStack, NetworkSimule
 
-from synelia.cibles import adresse_libre, pilote_espace
+from synelia.cibles import adresse_libre, pilote_espace, sur_socle, sur_son_socle
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -85,7 +85,7 @@ async def spec_traefik(ctx: Contexte, lb: m.LoadBalancer, secrets_lb: dict[str, 
     r = ctx.reglages
     return SpecLb(
         nom=lb.nom,
-        ecouteurs=tuple((ln.protocole, ln.port) for ln in lb.listeners),
+        ecouteurs=tuple((ln.protocole.lower(), ln.port) for ln in lb.listeners),
         url_config=f"{r.url_publique}{r.prefixe_api}/interne/lb/{ctx.org_id}/{lb.id}/traefik",
         jeton=secrets_lb["traefik_jeton"],
         reseau_id=(await depot_espaces.secrets(ctx, lb.espaceId)).get("reseau_id"),
@@ -118,6 +118,25 @@ async def _secrets_espace(ctx: Contexte, espace_id: str) -> dict[str, str]:
     from synelia.modules.espaces.service import depot as depot_espaces
 
     return await depot_espaces.secrets(ctx, espace_id)
+
+
+async def exiger_reseau(ctx: Contexte, espace_id: str, reseau_id: str) -> m.Reseau:
+    """Le réseau où brancher une machine : l'un de ceux de son Espace, jamais un nom amont."""
+    r = await depot_reseau.trouver(ctx, reseau_id)
+    if r is None or r.espaceId != espace_id:
+        raise erreurs.validation(
+            "Ce réseau n'appartient pas à l'Espace Cloud choisi.", {"reseauId": "inconnu"}
+        )
+    return r
+
+
+async def reseau_amont(ctx: Contexte, espace_id: str, reseau_id: str | None) -> str | None:
+    """L'identifiant du réseau chez le socle ; celui de l'Espace quand aucun n'est choisi."""
+    if reseau_id:
+        await exiger_reseau(ctx, espace_id, reseau_id)
+        if rid := (await depot_reseau.secrets(ctx, reseau_id)).get("reseau_id"):
+            return rid
+    return (await _secrets_espace(ctx, espace_id)).get("reseau_id")
 
 
 async def creer_reseau_amont(ctx: Contexte, espace_id: str, nom: str, cidr: str) -> dict[str, str]:
@@ -155,6 +174,15 @@ async def reserver_ip(ctx: Contexte, espace_id: str, **champs) -> tuple[m.IpPubl
     await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": amont_ip["id"]})
     await ctx.session.commit()
     return ip, amont_ip["id"]
+
+
+def refuser_options_ip(ptr: str | None = None, anti_ddos: bool | None = None) -> None:
+    """Aucun socle ne pose de DNS inverse ni de protection anti-DDoS : ces options étaient
+    inscrites sur la fiche sans rien changer sur le réseau."""
+    if ptr:
+        raise erreurs.non_porte("Le DNS inverse (PTR) d'une IP publique n'est pas disponible.")
+    if anti_ddos:
+        raise erreurs.non_porte("La protection anti-DDoS n'est pas disponible.")
 
 
 async def ip_de_plateforme(ctx: Contexte, ip: m.IpPublique) -> bool:
@@ -236,7 +264,9 @@ async def associer_ip_amont(
             raise erreurs.non_porte(
                 "Sur ce socle, l'adresse d'un load balancer se choisit à sa création (exposition)."
             )
-        return await asyncio.to_thread(amont().associer_ip_flottante_lb_existante, fid, lb_id)
+        lb = await depot_lb.obtenir(ctx, cible_id)
+        async with sur_socle(ctx, lb.espaceId):
+            return await asyncio.to_thread(amont().associer_ip_flottante_lb_existante, fid, lb_id)
     from synelia.modules.vms.service import serveur_id
 
     await p.associer_ip(fid, await serveur_id(ctx, cible_id))
@@ -286,10 +316,13 @@ async def reconcilier_groupe(ctx: Contexte, groupe: m.GroupeSecurite) -> m.Group
     return groupe
 
 
+@sur_son_socle
 async def reconcilier_ip(ctx: Contexte, ip: m.IpPublique) -> m.IpPublique:
     """404 si Neutron ne connaît plus cette IP ; sinon, un détachement hors bande
     (port libéré côté Neutron alors que la fiche dit `attachedTo`) est reflété et
     persisté — l'API ne prétend plus une attache qui n'existe plus."""
+    # Fiches d'avant : options annoncées mais jamais posées (cf. `refuser_options_ip`).
+    ip = ip.model_copy(update={"ptr": None, "antiDdos": None})
     if not isinstance(amont_identite(), IdentiteOpenStack):
         return ip
     secrets = await depot_ip.secrets(ctx, ip.id)
@@ -301,10 +334,11 @@ async def reconcilier_ip(ctx: Contexte, ip: m.IpPublique) -> m.IpPublique:
         raise erreurs.introuvable("IP publique", ip.adresse)
     if details.get("port_id") is None and ip.attachedTo is not None:
         await depot_ip.modifier(ctx, ip.id, {"attachedTo": None, "attachedLabel": None})
-        return await depot_ip.obtenir(ctx, ip.id)
+        return ip.model_copy(update={"attachedTo": None, "attachedLabel": None})
     return ip
 
 
+@sur_son_socle
 async def reconcilier_lb(ctx: Contexte, lb: m.LoadBalancer) -> m.LoadBalancer:
     """404 si Octavia ne connaît plus ce LB ; sinon la VIP réelle est reflétée et
     persistée quand elle a changé (même en `ERROR`/`OFFLINE` — état réel courant
@@ -370,6 +404,9 @@ async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: lis
         return
     anciens_ids = {c.removeprefix("attache_") for c in secrets if c.startswith("attache_")}
     nouveaux_ids = set(cibles)
+    vms = Depot("vm", m.Vm)
+    for ajoute in nouveaux_ids - anciens_ids:
+        await vms.obtenir(ctx, ajoute)
     for retire in anciens_ids - nouveaux_ids:
         await p.detacher_groupe(gid, await serveur_id(ctx, retire))
     nouveaux_secrets: dict[str, str] = {}
@@ -381,9 +418,13 @@ async def attacher_groupe_amont(ctx: Contexte, groupe_id_local: str, cibles: lis
 
 
 async def supprimer_lb_amont(ctx: Contexte, lb_id_local: str) -> None:
-    secrets = await depot_lb.secrets(ctx, lb_id_local)
+    await _supprimer_lb_amont(ctx, await depot_lb.obtenir(ctx, lb_id_local))
+
+
+@sur_son_socle
+async def _supprimer_lb_amont(ctx: Contexte, lb: m.LoadBalancer) -> None:
+    secrets = await depot_lb.secrets(ctx, lb.id)
     if secrets.get("traefik_jeton"):
-        lb = await depot_lb.obtenir(ctx, lb_id_local)
         if p := await pilote_lb(ctx, lb.espaceId):
             await p.supprimer(secrets)
         if ip_id := secrets.get("lb_ip_id"):
@@ -408,84 +449,114 @@ def _ip_privee(vm: m.Vm) -> str | None:
     return next((ip.adresse for ip in vm.ips if ip.type == "privee"), None)
 
 
-async def synchroniser_pool_amont(
-    ctx: Contexte, lb: m.LoadBalancer, cibles: list[m.Cible2]
-) -> list[m.PoolItem]:
-    """Reflète la liste de cibles demandée sur le pool Octavia du load balancer (ajoute/retire
-    de vrais membres) : sans ça, poser une cible via `PUT /pool` ne fait que ranger une ligne
-    en base, le trafic réel ne suit jamais (constaté en testant en direct : un membre "ok" en
-    base ne recevait jamais de requête)."""
+@sur_son_socle
+async def appliquer_lb(ctx: Contexte, lb: m.LoadBalancer, *, creation: bool = False) -> None:
+    """Amène le répartiteur réel à l'état de `lb`, avant que la base ne le dise. Octavia est
+    configuré ici ; Traefik relit le portail, il ne reste qu'à l'admettre sur les cibles."""
+    from synelia.modules.vms.service import serveur_id
+
     secrets = await depot_lb.secrets(ctx, lb.id)
-    pool_id = secrets.get("octavia_pool_id")
-    octavia_lb_id = secrets.get("octavia_lb_id")
-    port = (lb.listeners[0].port if lb.listeners else None) or 80
-
-    anciens_ids = {p.targetId for p in lb.pool}
-    nouveaux_ids = {c.targetId for c in cibles}
-
-    nouveaux_secrets: dict[str, str] = {}
-    if pool_id:
-        for retire in anciens_ids - nouveaux_ids:
-            membre_id = secrets.get(f"membre_{retire}")
-            if membre_id:
-                await asyncio.to_thread(
-                    amont().supprimer_membre, pool_id, membre_id, loadbalancer_id=octavia_lb_id
-                )
-                # Efface la trace du membre défait : sinon une cible retirée puis reposée
-                # plus tard serait prise pour "déjà membre" (secret encore présent) et ne
-                # recréerait jamais de membre Octavia réel.
-                nouveaux_secrets[f"membre_{retire}"] = ""
-
+    oid = secrets.get("octavia_lb_id")
     p_lb = await pilote_lb(ctx, lb.espaceId) if secrets.get("lb_ip_privee") else None
-    proto = "udp" if lb.listeners and lb.listeners[0].protocole == "udp" else "tcp"
-    items: list[m.PoolItem] = []
+    if not oid and p_lb is None:
+        return
+    if oid and not creation and "ports_ouverts" not in secrets:
+        # Un load balancer d'avant : la page `/health` qu'affichait sa fiche par défaut n'a jamais
+        # été demandée à Octavia. L'exiger maintenant couperait les applications qui n'en ont pas.
+        if lb.healthCheck.chemin == "/health":
+            lb.healthCheck = sante(None, lb.layer)
+    port = traefik.port_membres(lb)
+    ports = [(port, "udp" if any(x.protocole.lower() == "udp" for x in lb.listeners) else "tcp")]
+    if oid:  # Octavia ne déchiffre pas HTTPS : la cible l'écoute elle-même
+        ports += [(x.port, "tcp") for x in lb.listeners if x.protocole.lower() == "https"]
+    ouverts = set((secrets.get("ports_ouverts") or "").split())
+    membres = []
+    for item in lb.pool:
+        vm = await Depot("vm", m.Vm).trouver(ctx, item.targetId)
+        if vm is None or not (adresse := _ip_privee(vm)):
+            continue
+        poids = 0 if item.sante == "drain" else item.poids
+        membres.append(octavia.Membre(item.targetId, adresse, poids))
+        for no, proto in ports:
+            if (cle := f"{item.targetId}:{proto}:{no}") in ouverts:
+                continue
+            # Le pare-feu de la cible refuse tout en entrée : sans cette règle, le membre
+            # est en ligne et la VIP répond 503.
+            sid = await serveur_id(ctx, item.targetId)
+            if p_lb:
+                await p_lb.ouvrir_membre(sid, secrets["lb_ip_privee"], no, proto)
+            else:
+                ouvrir = "assurer_regle_ingress_udp" if proto == "udp" else "assurer_regle_port"
+                await asyncio.to_thread(getattr(amont(), ouvrir), sid, no)
+            ouverts.add(cle)
+    if oid:
+        hc = lb.healthCheck
+        etat = octavia.Etat(
+            nom=lb.nom,
+            ecouteurs=tuple((x.protocole.lower(), x.port) for x in lb.listeners),
+            port_membres=port,
+            algo=lb.algo,
+            affinite=lb.sticky,
+            membres=tuple(membres),
+            sante=octavia.Sante(
+                hc.protocole, hc.chemin, hc.codeAttendu, hc.intervalleS, hc.seuilKo, hc.seuilOk
+            ),
+            regles=tuple(
+                octavia.RegleL7(
+                    traefik.cible_regle(lb, r.cible) or r.cible,
+                    r.hote,
+                    traefik.prefixe(r.chemin),
+                    traefik.entete(r.entete),
+                )
+                for r in lb.reglesL7 or []
+            ),
+        )
+        await asyncio.to_thread(amont().configurer_lb, oid, etat)
+    await depot_lb.definir_secrets(ctx, lb.id, {"ports_ouverts": " ".join(sorted(ouverts))})
+
+
+async def composer_pool(ctx: Contexte, cibles: list[m.Cible2]) -> list[m.PoolItem]:
+    items = []
     for c in cibles:
         vm = await Depot("vm", m.Vm).trouver(ctx, c.targetId)
-        label = vm.nom if vm else c.targetId
-        if p_lb and vm is not None and c.targetId not in anciens_ids:
-            # Traefik relit le pool sur le portail ; reste à l'admettre sur la cible.
-            from synelia.modules.vms.service import serveur_id
-
-            sid = await serveur_id(ctx, c.targetId)
-            await p_lb.ouvrir_membre(sid, secrets["lb_ip_privee"], port, proto)
-        membre_id = secrets.get(f"membre_{c.targetId}")
-        if pool_id and not membre_id and vm is not None:
-            adresse = _ip_privee(vm)
-            if adresse:
-                membre = await asyncio.to_thread(
-                    amont().ajouter_membre,
-                    pool_id=pool_id,
-                    adresse=adresse,
-                    port=port,
-                    loadbalancer_id=octavia_lb_id,
-                    poids=c.poids or 1,
-                )
-                nouveaux_secrets[f"membre_{c.targetId}"] = membre["id"]
-                # Le port du membre vit dans le groupe de sécurité `default` du projet, qui
-                # n'autorise que le trafic intra-groupe : l'amphore Octavia (autre groupe)
-                # y reste bloquée sans cette règle (constaté en direct : membre "ONLINE" côté
-                # Octavia, mais `curl` sur la VIP renvoyait 503 tant qu'elle manquait).
-                from synelia.modules.vms.service import serveur_id
-
-                sid = await serveur_id(ctx, c.targetId)
-                await asyncio.to_thread(amont().assurer_regle_port, sid, port)
         items.append(
             m.PoolItem(
                 targetId=c.targetId,
-                targetLabel=label,
+                targetLabel=vm.nom if vm else c.targetId,
                 poids=c.poids or 1,
                 sante="drain" if c.drain else "ok",
             )
         )
-    if nouveaux_secrets:
-        await depot_lb.definir_secrets(ctx, lb.id, nouveaux_secrets)
     return items
 
 
-def sante_defaut() -> m.HealthCheck:
-    return m.HealthCheck(
-        protocole="http", chemin="/health", codeAttendu=200, intervalleS=30, seuilKo=3, seuilOk=2
-    )
+def sante(hc: m.HealthCheck1 | None, layer: str) -> m.HealthCheck:
+    """Sans précision, une connexion TCP : exiger une page `/health` mettrait hors service
+    toute application qui n'en a pas."""
+    demande = hc.model_dump(exclude_none=True) if hc else {}
+    protocole = str(demande.get("protocole") or "tcp").lower()
+    if protocole not in ("tcp", "http", "https") or (layer == "l4" and protocole == "https"):
+        raise erreurs.validation(
+            "Contrôle de santé invalide.", {"healthCheck.protocole": "TCP, HTTP ou HTTPS."}
+        )
+    if protocole == "tcp":
+        demande.pop("chemin", None)
+        demande.pop("codeAttendu", None)
+    else:
+        demande.setdefault("chemin", "/")
+        demande.setdefault("codeAttendu", 200)
+        if not traefik.CHEMIN.fullmatch(demande["chemin"]):
+            raise erreurs.validation(
+                "Contrôle de santé invalide.", {"healthCheck.chemin": "Un chemin, ex. /sante."}
+            )
+    defaut = {"intervalleS": 30, "seuilKo": 3, "seuilOk": 2}
+    voulu = m.HealthCheck.model_validate({**defaut, **demande, "protocole": protocole})
+    if voulu.intervalleS < 2 or not 1 <= voulu.seuilKo <= 10 or not 1 <= voulu.seuilOk <= 10:
+        raise erreurs.validation(
+            "Contrôle de santé invalide.",
+            {"healthCheck": "Intervalle d'au moins 2 s, seuils entre 1 et 10."},
+        )
+    return voulu
 
 
 def metriques_vides() -> m.Metriques:
@@ -502,7 +573,7 @@ async def _cibles_initiales(ctx: Contexte, travail: Travail) -> None:
         for c in cibles_entree
     ]
     lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
-    pool = await synchroniser_pool_amont(ctx, lb, cibles)
+    pool = await composer_pool(ctx, cibles)
     await depot_lb.modifier(ctx, lb.id, {"pool": [p.model_dump() for p in pool]})
 
 
@@ -514,7 +585,6 @@ class ExecuteurLbCreate(Executeur):
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         if index == 1:
             lb = await depot_lb.obtenir(ctx, travail.cible_id or "")
-            entree = travail.entree or {}
             if p := await pilote_lb(ctx, lb.espaceId):
                 return await self._traefik(ctx, travail, lb, p)
             from synelia.modules.espaces.service import depot as depot_espaces
@@ -522,15 +592,16 @@ class ExecuteurLbCreate(Executeur):
             secrets_espace = await depot_espaces.secrets(ctx, lb.espaceId)
             # Octavia (création d'amphore incluse) : appel openstacksdk synchrone, souvent
             # lent — déchargé via `asyncio.to_thread` pour ne pas geler la boucle asyncio.
-            res = await asyncio.to_thread(
-                amont().creer_load_balancer,
-                projet_id=secrets_espace.get("projet_id"),
-                nom=lb.nom,
-                reseau_id=secrets_espace.get("reseau_id"),
-                layer=lb.layer,
-                exposure=lb.exposure,
-                listeners=entree.get("listeners"),
-            )
+            async with sur_socle(ctx, lb.espaceId):
+                res = await asyncio.to_thread(
+                    amont().creer_load_balancer,
+                    projet_id=secrets_espace.get("projet_id"),
+                    nom=lb.nom,
+                    reseau_id=secrets_espace.get("reseau_id"),
+                    layer=lb.layer,
+                    exposure=lb.exposure,
+                    listeners=[x.model_dump() for x in lb.listeners],
+                )
             secrets_lb = {"octavia_lb_id": res["id"]}
             if res.get("listener_id"):
                 secrets_lb["octavia_listener_id"] = res["listener_id"]
@@ -539,29 +610,10 @@ class ExecuteurLbCreate(Executeur):
             if res.get("fip_id"):
                 secrets_lb["octavia_fip_id"] = res["fip_id"]
             await depot_lb.definir_secrets(ctx, lb.id, secrets_lb)
-            if res.get("pool_id"):
-                # Moniteur de santé par défaut sur le pool par défaut du listener : c'est lui
-                # qui permet à Octavia de retirer réellement un membre KO de la rotation
-                # (constaté en testant en direct : sans moniteur, le pool continue d'envoyer
-                # du trafic à un membre arrêté).
-                hc = sante_defaut()
-                mon = await asyncio.to_thread(
-                    amont().creer_moniteur_sante,
-                    pool_id=res["pool_id"],
-                    type_=hc.protocole.upper(),
-                    delay=hc.intervalleS,
-                    timeout=max(1, hc.intervalleS - 1),
-                    max_retries=hc.seuilKo,
-                    url_path=hc.chemin,
-                    expected_codes=str(hc.codeAttendu) if hc.codeAttendu else None,
-                    loadbalancer_id=res["id"],
-                )
-                await depot_lb.definir_secrets(ctx, lb.id, {"octavia_moniteur_id": mon["id"]})
-                # Si des cibles ont été fournies à la création, les ajouter au pool maintenant
-                # que le pool Octavia existe (sinon elles seraient ignorées).
-                await _cibles_initiales(ctx, travail)
+            await _cibles_initiales(ctx, travail)
+            await appliquer_lb(ctx, await depot_lb.obtenir(ctx, lb.id), creation=True)
             c = dict(travail.contexte)
-            c["vip"] = res["vip"]
+            c["vip"] = res.get("fip_adresse") or res["vip"]
             travail.contexte = c
             return f"Load balancer amont {res['id']} créé ({res['statut']})"
         return None
@@ -580,6 +632,7 @@ class ExecuteurLbCreate(Executeur):
         res = await p.creer(await spec_traefik(ctx, lb, sec))
         await depot_lb.definir_secrets(ctx, lb.id, res)
         await _cibles_initiales(ctx, travail)
+        await appliquer_lb(ctx, await depot_lb.obtenir(ctx, lb.id), creation=True)
         travail.contexte = {**travail.contexte, "vip": res["vip"]}
         return f"Répartiteur Traefik {res['lb_vm_id']} créé"
 
@@ -618,19 +671,15 @@ async def demo(session, org: Organisation, admin: Utilisateur) -> None:
             id="ip-demo-1",
             espaceId=espace_id,
             adresse="196.201.1.10",
-            ptr="api.example.com",
             attachedTo="vm-demo-web",
             attachedLabel="web-01",
-            antiDdos=False,
         ),
         m.IpPublique(
             id="ip-demo-2",
             espaceId=espace_id,
             adresse="196.201.1.11",
-            ptr="db.example.com",
             attachedTo=None,
             attachedLabel=None,
-            antiDdos=True,
         ),
     ]
     for res in ressources:

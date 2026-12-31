@@ -20,7 +20,13 @@ from sqlalchemy import text
 from synelia_kernel.config import reglages
 from synelia_kernel.journal import journal
 
+from synelia.graine_ressources import Profil, garnir, plateforme
+
 log = journal("graine")
+
+SYNELIA = Profil("synelia", "synelia-demo.example", "Portail interne", "Administrateur Synelia")
+KANGA = Profil("kanga", "kanga-distribution.example", "Boutique en ligne", "Awa Koné")
+LAGUNE = Profil("lagune", "clinique-lagune.example", "Prise de rendez-vous", "Yao N'Guessan")
 Client = httpx.AsyncClient
 
 
@@ -84,32 +90,48 @@ async def espace_avec_vm(
     await attendre_travail(c, travail.json())
 
 
+async def socle_proxmox(c: Any, socles: list[Any], code: str, site: str) -> Any:
+    if deja := next((b for b in socles if b["code"] == code), None):
+        return deja
+    r = await c.post(
+        "/admin/backends",
+        json={
+            "code": code,
+            "type": "proxmox",
+            "site": site,
+            # Jamais contacté : `SYNELIA_SIMULER_SOCLES` le fait tourner sur le simulé.
+            "connexion": {
+                "url": f"https://{code}.simule.invalid:8006",
+                "jetonId": "e2e@pve!simule",
+                "jetonSecret": "simule",
+                "noeud": "pve1",
+                # Sans pont public, un socle Proxmox n'offre ni IP publique ni VPN.
+                "pontPublic": "vmbr1",
+            },
+            "affectation": {"mode": "toutes"},
+        },
+    )
+    r.raise_for_status()
+    return r.json()
+
+
 async def semer(app: Any) -> None:
+    # Les travaux de la graine ne s'attendent pas : la durée simulée des étapes est pour l'écran.
+    duree, reglages().simulation_duree_etape_ms = reglages().simulation_duree_etape_ms, 0
+    try:
+        await _semer(app)
+    finally:
+        reglages().simulation_duree_etape_ms = duree
+
+
+async def _semer(app: Any) -> None:
     c = await client(app, "admin@synelia.cloud", "Synelia!2026")
 
     socles = (await c.get("/admin/backends")).json()["donnees"]
-    pve = next((b for b in socles if b["type"] == "proxmox"), None)
-    if pve is None:
-        r = await c.post(
-            "/admin/backends",
-            json={
-                "code": "pve-bassam",
-                "type": "proxmox",
-                "site": "GBM",
-                # Jamais contacté : `SYNELIA_SIMULER_SOCLES` le fait tourner sur le simulé.
-                "connexion": {
-                    "url": "https://pve.simule.invalid:8006",
-                    "jetonId": "e2e@pve!simule",
-                    "jetonSecret": "simule",
-                    "noeud": "pve1",
-                    # Sans pont public, un socle Proxmox n'offre ni IP publique ni VPN.
-                    "pontPublic": "vmbr1",
-                },
-                "affectation": {"mode": "toutes"},
-            },
-        )
-        r.raise_for_status()
-        pve = r.json()
+    # Un centre de données porte une plateforme ou les deux : Abidjan a OpenStack et Proxmox VE,
+    # Grand-Bassam Proxmox VE seul.
+    pve = await socle_proxmox(c, socles, "pve-bassam", "GBM")
+    pve_abidjan = await socle_proxmox(c, socles, "pve-abidjan", "ABJ")
 
     offre = next(
         o
@@ -119,12 +141,12 @@ async def semer(app: Any) -> None:
     await espace_avec_vm(c, offre, "demo-pve", "GBM", "10.20.0.0/24", pve["id"], "pve-web-01")
 
     # Un client par socle (comptes posés par `synelia.demo.clients_de_demo`) : chaque socle
-    # n'est ouvert qu'à l'organisation Synelia et à son client.
+    # n'est ouvert qu'à l'organisation Synelia et à son client. Kanga a le choix à Abidjan.
     kanga = await client(app, "kanga@demo.synelia.cloud", "Demo!2026")
     lagune = await client(app, "lagune@demo.synelia.cloud", "Demo!2026")
     synelia = (await c.get("/moi")).json()["utilisateur"]["orgId"]
     openstack = next(b for b in socles if b["type"] == "openstack")
-    for socle, cl in ((openstack, kanga), (pve, lagune)):
+    for socle, cl in ((openstack, kanga), (pve_abidjan, kanga), (pve, lagune)):
         org = (await cl.get("/moi")).json()["utilisateur"]["orgId"]
         r = await c.put(
             f"/admin/backends/{socle['id']}/affectation",
@@ -137,6 +159,10 @@ async def semer(app: Any) -> None:
     await espace_avec_vm(
         lagune, offre, "lagune-dpi", "GBM", "10.40.0.0/24", pve["id"], "lagune-dpi-01"
     )
+    await garnir(c, SYNELIA, "demo-abj", "web-01")
+    await garnir(kanga, KANGA, "kanga-prod", "kanga-erp-01")
+    await garnir(lagune, LAGUNE, "lagune-dpi", "lagune-dpi-01")
+    await plateforme(c, openstack["id"], pve["id"])
     for x in (c, kanga, lagune):
         await x.aclose()
     log.info("graine.posee", clients=["kanga", "lagune"])

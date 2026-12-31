@@ -79,6 +79,9 @@ class FauxProxmox:
     async def instantane_utilisable(self, vm_id, ref):
         return ref == "pbs:backup/vm/101/1"
 
+    async def taille_instantane(self, vm_id, ref):
+        return 2.5
+
 
 @pytest.fixture
 def pve(monkeypatch):
@@ -206,6 +209,17 @@ async def test_web_cloud_complet_sur_proxmox(client_zone_vps, pve):  # noqa: F81
     assert not await _zone(f"paas_route_{hid}") and not await _zone("sftp_route_")
 
 
+async def test_acces_au_site_sous_tous_ses_noms(client_zone_vps, pve):  # noqa: F811
+    """Le site répond aussi au domaine du client, et deux hébergements créés dans la même minute
+    n'ont pas le même nom provisoire."""
+    _, a = await _creer(client_zone_vps, "un.ci")
+    _, b = await _creer(client_zone_vps, "deux.ci")
+    assert a["domaineProvisoire"] != b["domaineProvisoire"]
+    assert a["serveur"]["nom"] != b["serveur"]["nom"]
+    route = next(v for k, v in pve.fichiers.items() if k.endswith("traefik-dynamic/site.yml"))
+    assert "PathPrefix(`/`)" in route and "priority: 1" in route and "Host(" not in route
+
+
 async def test_installation_echouee_ne_laisse_rien(client_zone_vps, pve):  # noqa: F811
     pve.panne = "docker compose up -d"
     travail, _ = await _creer(client_zone_vps, "rate-pve.ci")
@@ -249,6 +263,8 @@ async def test_zone_naît_sur_le_backend_choisi_et_simulée(client_zone_vps, mon
         ctx = espaces._ctx_amorcage_plateforme(s)
         assert [p.backendId for p in await depot_placement.tous(ctx) if p.espaceId == "zone-pve"]
         assert await espaces._zone_sur_proxmox(ctx, "zone-pve")
+        secrets = await espaces.depot_plateforme.secrets(ctx, "zone-pve")
+        assert not [k for k in secrets if k.startswith("vpn_")]  # aucun client n'y entre
 
     travail, h = await _creer(c, "simule-pve.ci")
     assert travail["statut"] == "done" and h["statut"] == "en_ligne"
@@ -279,3 +295,24 @@ async def test_relais_smtp_ne_depend_pas_du_socle(client_zone_vps, monkeypatch):
     creds = r.json()
     await rs._rafraichir_cache()
     assert rs._CACHE[creds["identifiant"]]["mot_de_passe"] == creds["motDePasse"]
+
+
+async def test_deux_travaux_n_effacent_pas_leurs_routes(client_zone_vps):  # noqa: F811
+    """Chaque travail garde sa session des minutes durant : celle qui a lu la zone avant qu'une
+    autre n'y publie une route ne doit pas l'effacer en publiant la sienne."""
+    async with fabrique()() as lente, fabrique()() as vive:
+        a, b = map(espaces._ctx_amorcage_plateforme, (lente, vive))
+        depot = espaces.depot_plateforme
+        lue = await depot.ligne(a, ESPACE_ID_TEST)  # tenue, comme par une étape en cours
+        await lente.commit()
+        await hote_pve.publier_route(b, "b", "b.essai.ci", "10.0.0.2")
+        await depot.modifier(b, ESPACE_ID_TEST, {"code": "de-b"})
+        await vive.commit()
+        await hote_pve.publier_route(a, "a", "a.essai.ci", "10.0.0.1")
+        with pytest.raises(erreurs.AppError):  # vue malgré la lecture d'avant
+            await hote_pve.publier_route(a, "c", "b.essai.ci", "10.0.0.3")
+        await depot.modifier(a, ESPACE_ID_TEST, {"offreNom": "de a"})
+        assert (await depot.obtenir(a, ESPACE_ID_TEST)).code == "de-b"
+        await lente.commit()
+        assert lue is not None
+    assert {"paas_route_a", "paas_route_b"} <= set(await _zone("paas_route_"))

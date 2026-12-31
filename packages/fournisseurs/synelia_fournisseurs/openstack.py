@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 from typing import Any
 
+from synelia_kernel import erreurs
 from synelia_openstack.compute import ComputeOpenStack
 from synelia_openstack.identite import IdentiteOpenStack
 from synelia_openstack.network import NetworkOpenStack
@@ -42,6 +43,7 @@ class VmOpenStack:
     type = "openstack"
     est_reel = True
     capacites = frozenset({v.INSTANTANE, v.REDIMENSIONNER, v.MIGRER, v.CONSOLE, v.JOURNAUX})
+    instantane_memoire = False  # une image Glance ne contient que le disque
 
     def __init__(self, identifiants: dict[str, Any] | None = None) -> None:
         # Application credential de l'Espace (projet Keystone) ; `None` = connexion admin.
@@ -95,8 +97,14 @@ class VmOpenStack:
     def sauvegarder(self, vm_id: str, nom: str) -> str:
         return self.instantane(vm_id, nom)  # image hors de l'hyperviseur (Glance) / simulé
 
-    def instantane(self, vm_id: str, nom: str) -> str:
+    def cartes_reseau(self, vm_id: str, nombre: int) -> None:
+        self._nova.cartes_reseau(vm_id, nombre)
+
+    def instantane(self, vm_id: str, nom: str, memoire: bool = False) -> str:
         return self._nova.instantane(vm_id, nom)
+
+    def details_instantane(self, vm_id: str, instantane_id: str) -> tuple[float, bool]:
+        return self._nova.taille_image_go(instantane_id), False
 
     def restaurer(self, vm_id: str, instantane_id: str) -> None:
         self._nova.restaurer(vm_id, instantane_id)
@@ -104,8 +112,14 @@ class VmOpenStack:
     def instantane_utilisable(self, vm_id: str, instantane_id: str) -> bool:
         return self._nova.statut_image(instantane_id) == "active"
 
+    def taille_instantane(self, vm_id: str, instantane_id: str) -> float | None:
+        return self._nova.taille_image(instantane_id)
+
     def supprimer_instantane(self, vm_id: str, instantane_id: str) -> None:
         self._nova.supprimer_image(instantane_id)  # un instantané Nova est une image Glance
+
+    def essayer_copie(self, vm_id: str, instantane_id: str) -> bool:
+        return self._nova.essayer_image(vm_id, instantane_id)
 
     def console(self, vm_id: str) -> str:
         return self._nova.console(vm_id)
@@ -130,9 +144,7 @@ class EspaceOpenStack:
     def creer(self, spec: SpecEspace) -> dict[str, str]:
         a = self._id
         domaine = a.creer_domaine(f"org-{spec.org_id}")
-        projet = a.creer_projet(
-            domaine, f"espace-{spec.code}", "RegionOne" if spec.site == "ABJ" else "GBM"
-        )
+        projet = a.creer_projet(domaine, f"espace-{spec.code}")
         try:
             a.poser_quotas(projet, spec.vcpu, spec.ram_go, spec.stockage_to)
             r = a.creer_reseau(projet, f"{spec.code}-net", spec.cidr)
@@ -211,7 +223,10 @@ class ReseauOpenStack:
         self._id.supprimer_ip_flottante(ip_id)
 
     def associer_ip(self, ip_id: str, vm_id: str) -> None:
-        self._id.associer_ip_flottante(ip_id, vm_id)
+        if self._id.associer_ip_flottante(ip_id, vm_id) is None:
+            raise erreurs.amont_indisponible(
+                "neutron", "La machine n'a aucun port réseau où poser l'IP publique."
+            )
 
     def dissocier_ip(self, ip_id: str, vm_id: str | None) -> None:
         self._id.dissocier_ip_flottante(ip_id)

@@ -11,6 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from synelia_kernel import erreurs
 from synelia_kernel.marque import marquer
 from synelia_openstack.compute import ComputeOpenStack
 from synelia_testing import connexion_lab, sur_lab_reel
@@ -92,7 +93,8 @@ def test_serveur_marque_a_la_creation_et_retrouve_par_sa_marque(monkeypatch):
         servers=lister,
     )
     compute = ComputeOpenStack()
-    monkeypatch.setattr(compute, "_c", lambda: SimpleNamespace(compute=nova))
+    connexion = SimpleNamespace(compute=nova, current_project_id="plateforme")
+    monkeypatch.setattr(compute, "_c", lambda: connexion)
     monkeypatch.setattr(compute, "supprimer_serveur", supprimes.append)
     with marquer("t1/1"):
         compute.creer_serveur(nom="x", image_id="i", gabarit_id="g")
@@ -100,7 +102,34 @@ def test_serveur_marque_a_la_creation_et_retrouve_par_sa_marque(monkeypatch):
     assert crees[0]["metadata"]["synelia_travail"] == "t1/1"
     assert "synelia_travail" not in crees[1]["metadata"]
     compute.supprimer_marques("t1", "projet")
-    assert supprimes == ["a"] and filtres == [{"all_projects": True, "project_id": "projet"}]
+    assert set(supprimes) == {"a"}
+    assert [f["project_id"] for f in filtres] == ["projet", "plateforme"]
+
+
+def test_essayer_image_sans_reseau_puis_supprimee(monkeypatch):
+    crees, supprimes = [], []
+    nova = SimpleNamespace(
+        get_server=lambda _id: SimpleNamespace(flavor=SimpleNamespace(original_name="g1", id=None)),
+        find_flavor=lambda nom, ignore_missing: SimpleNamespace(id=f"id-{nom}"),
+        create_server=lambda **kw: crees.append(kw) or SimpleNamespace(id="essai"),
+        wait_for_server=lambda s, wait: s,
+    )
+    compute = ComputeOpenStack()
+    monkeypatch.setattr(compute, "_c", lambda: SimpleNamespace(compute=nova))
+    monkeypatch.setattr(compute, "supprimer_serveur", supprimes.append)
+    monkeypatch.setattr(compute, "journaux", lambda _id, _n: ["Debian GNU/Linux 13", "vm login: "])
+    with marquer("t1/2"):
+        assert compute.essayer_image("srv-1", "img-1") is True
+    assert crees[0]["networks"] == "none" and crees[0]["flavor_id"] == "id-g1"
+    assert crees[0]["metadata"] == {"synelia_travail": "t1/2"}
+
+    def _erreur(_s, wait):
+        raise RuntimeError("NoValidHost")
+
+    nova.wait_for_server = _erreur
+    with pytest.raises(Exception, match="NoValidHost"):
+        compute.essayer_image("srv-1", "img-1")
+    assert supprimes == ["essai", "essai"]
 
 
 def test_lab_nova_glance_reels():
@@ -124,3 +153,108 @@ def test_lab_nova_glance_reels():
     assert capacite is not None and capacite["hosts"] >= 1, (
         "capacité hyperviseurs illisible sur lab réel"
     )
+
+
+@pytest.mark.parametrize("statut", ["completed", "error"])
+def test_migration_jugee_sur_son_etat_pas_sur_la_machine(statut: str) -> None:
+    """Nova accepte la demande puis peut la refuser ; la machine, elle, reste `ACTIVE`."""
+    ancienne = SimpleNamespace(id="1", status="completed", dest_compute="comp1")
+    faites = [ancienne]
+    c = SimpleNamespace(
+        compute=SimpleNamespace(
+            hypervisors=lambda: ["comp1", "comp2"],
+            migrations=lambda **_: list(faites),
+            live_migrate_server=lambda *_, **__: faites.insert(
+                0, SimpleNamespace(id="2", status=statut, dest_compute="comp2")
+            ),
+        )
+    )
+    compute = ComputeOpenStack()
+    compute._c = lambda: c
+    if statut == "completed":
+        assert compute.migrer("srv") == "comp2"
+    else:
+        with pytest.raises(erreurs.AppError, match="n'a pas abouti"):
+            compute.migrer("srv")
+
+
+@pytest.mark.parametrize("fin", ["active", "killed"])
+def test_instantane_attend_un_glance_lent_et_ne_laisse_pas_d_image(
+    monkeypatch: pytest.MonkeyPatch, fin: str
+) -> None:
+    pytest.importorskip("openstack")
+    from keystoneauth1.exceptions import ConnectTimeout
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    reponses = iter(["saving", ConnectTimeout("timed out"), fin])
+    supprimees: list[str] = []
+
+    def get_image(_: str) -> SimpleNamespace:
+        if isinstance(r := next(reponses), Exception):
+            raise r
+        return SimpleNamespace(status=r)
+
+    serveur = SimpleNamespace(create_image=lambda *_: "img")
+    c = SimpleNamespace(
+        compute=SimpleNamespace(get_server=lambda _: serveur),
+        image=SimpleNamespace(
+            get_image=get_image, delete_image=lambda i, **_: supprimees.append(i)
+        ),
+    )
+    compute = ComputeOpenStack()
+    compute._connexion_pour = lambda _: c
+    if fin == "active":
+        assert compute.instantane("srv", "nuit") == "img" and not supprimees
+    else:
+        with pytest.raises(erreurs.AppError, match="n'a pas abouti"):
+            compute.instantane("srv", "nuit")
+        assert supprimees == ["img"]
+
+
+@pytest.mark.parametrize("suite", [["RESIZE", "VERIFY_RESIZE", "ACTIVE"], ["RESIZE", "ACTIVE"]])
+def test_redimensionnement_sans_hote_ne_passe_pas_pour_fait(
+    monkeypatch: pytest.MonkeyPatch, suite: list[str]
+) -> None:
+    """Sans place, Nova rend la machine `ACTIVE` : on attendait `VERIFY_RESIZE` dix minutes."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    statuts, confirmes = iter(suite), []
+    c = SimpleNamespace(
+        compute=SimpleNamespace(
+            resize_server=lambda *_: None,
+            get_server=lambda _: SimpleNamespace(status=next(statuts)),
+            confirm_server_resize=confirmes.append,
+        )
+    )
+    compute = ComputeOpenStack()
+    compute._c = lambda: c
+    if "VERIFY_RESIZE" in suite:
+        compute.redimensionner("srv", "g")
+        assert confirmes == ["srv"]
+    else:
+        with pytest.raises(erreurs.AppError, match="aucun hôte"):
+            compute.redimensionner("srv", "g")
+
+
+def test_ip_publique_sur_la_carte_principale(monkeypatch):
+    """Neutron rend les ports sans ordre : la seconde carte ne doit pas recevoir l'adresse."""
+    from synelia_openstack import fabrique
+    from synelia_openstack.identite import IdentiteOpenStack
+
+    ports = [
+        SimpleNamespace(id="seconde", fixed_ips=[{"ip_address": "10.0.0.9"}]),
+        SimpleNamespace(id="principale", fixed_ips=[{"ip_address": "10.0.0.5"}]),
+    ]
+    adresses = {"net": [{"addr": "10.0.0.5", "version": 4}, {"addr": "10.0.0.9", "version": 4}]}
+    pose = {}
+    c = SimpleNamespace(
+        network=SimpleNamespace(
+            ports=lambda device_id: iter(ports),
+            update_ip=lambda ip, port_id: (
+                pose.update(port=port_id) or SimpleNamespace(floating_ip_address="203.0.113.9")
+            ),
+        ),
+        compute=SimpleNamespace(find_server=lambda *_, **__: SimpleNamespace(addresses=adresses)),
+    )
+    monkeypatch.setattr(fabrique, "connexion", lambda: c)
+    assert IdentiteOpenStack().associer_ip_flottante("ip", "vm") == "203.0.113.9"
+    assert pose == {"port": "principale"}

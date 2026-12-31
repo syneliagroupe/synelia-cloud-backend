@@ -1,0 +1,71 @@
+# Collecteur des journaux du cluster PaaS vers VictoriaLogs (Vector, un pod par nœud).
+# Mise en place et champs attendus : journaux.md. Contrôle : `vector test journaux-vector.yaml`.
+sources:
+  pods:
+    type: kubernetes_logs
+    # Seuls les pods posés par le portail portent l'organisation : les autres restent dehors.
+    extra_label_selector: synelia.cloud/org
+
+transforms:
+  champs:
+    type: remap
+    inputs: [pods]
+    source: |
+      etiquettes = object(.kubernetes.pod_labels) ?? {}
+      brut = string(.message) ?? ""
+      detail = object(parse_json(brut) ?? {}) ?? {}
+      niveau = detail.level || detail.severity || detail.lvl
+      if !is_string(niveau) {
+        trouve = parse_regex(brut, r'(?i)\b(?P<n>fatal|critical|error|warn(ing)?|info|debug)\b') ?? {}
+        niveau = trouve.n || "info"
+      }
+      niveau = downcase(string(niveau) ?? "info")
+      if includes(["fatal", "critical", "crit", "err"], niveau) { niveau = "error" }
+      # L'objet est refait à neuf : une application qui écrit `{"org": …}` ne choisit pas la sienne.
+      . = {
+        "org": etiquettes."synelia.cloud/org",
+        "ressource": etiquettes."synelia.cloud/ressource",
+        "source": .kubernetes.container_name,
+        "level": niveau,
+        "_time": .timestamp,
+        "_msg": brut
+      }
+
+sinks:
+  victorialogs:
+    type: http
+    inputs: [champs]
+    uri: "${SYNELIA_VICTORIALOGS_URL}/insert/jsonline?_stream_fields=org,ressource,source"
+    encoding: {codec: json}
+    framing: {method: newline_delimited}
+    compression: gzip
+
+tests:
+  - name: l'organisation vient de l'étiquette du pod, jamais du message
+    inputs:
+      - insert_at: champs
+        type: log
+        log_fields:
+          message: '{"org": "autre", "level": "ERROR", "msg": "coupé"}'
+          kubernetes.container_name: web
+          kubernetes.pod_labels."synelia.cloud/org": org-a
+          kubernetes.pod_labels."synelia.cloud/ressource": svc-1
+    outputs:
+      - extract_from: champs
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.org, "org-a")
+              assert_eq!(.ressource, "svc-1")
+              assert_eq!(.source, "web")
+              assert_eq!(.level, "error")
+  - name: niveau lu dans une ligne de texte, sinon info
+    inputs:
+      - insert_at: champs
+        type: log
+        log_fields: {message: "2026-12-31 WARNING disque presque plein"}
+    outputs:
+      - extract_from: champs
+        conditions:
+          - type: vrl
+            source: 'assert_eq!(.level, "warning")'

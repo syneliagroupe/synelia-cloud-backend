@@ -15,6 +15,8 @@ from synelia_kernel.ids import nouvel_id
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.services_manages import installation
+from synelia.modules.web_hebergement.service import hebergement_pour_domaine
 from synelia.travaux import Executeur, executeur
 
 depot_service = Depot(
@@ -505,6 +507,7 @@ def fiche(slug: str) -> dict[str, Any] | None:
         ),
         "versionsSupportees": [_VERSION_PAR_DEFAUT.get(slug, "1.0")],
         "certifie": True,
+        "commandeOuverte": ouvert(slug),
         "logoInitiales": _NOMS.get(slug, slug)[:2].upper(),
     }
 
@@ -526,11 +529,56 @@ def configuration(slug: str) -> dict[str, Any] | None:
     }
 
 
-def ouvert(slug: str) -> bool:
-    """Le service se commande-t-il ici ? `service_manage.subscribe` n'installe rien : hors de
-    la démo simulée, seuls les slugs de `SYNELIA_SERVICES_OUVERTS` se commandent."""
+def demo_simulee() -> bool:
     r = reglages()
-    return slug in r.services_ouverts or (r.simuler_socles and r.fournisseur == "simule")
+    return r.simuler_socles and r.fournisseur == "simule"
+
+
+def ouvert(slug: str) -> bool:
+    """Le service se commande-t-il ici ? Hors de la démo simulée : s'il sait s'installer **et**
+    que `SYNELIA_SERVICES_OUVERTS` le nomme. Y nommer un autre slug ne l'ouvre pas."""
+    return demo_simulee() or (
+        slug in installation.INSTALLABLES and slug in reglages().services_ouverts
+    )
+
+
+async def hebergement_requis(ctx: Contexte, corps: m.SouscriptionService) -> m.Hebergement | None:
+    """L'hébergement web où installer la commande. `None` : rien à installer (démo simulée,
+    pour un service sans installateur ou un domaine sans hébergement)."""
+    if corps.catalogSlug not in installation.INSTALLABLES:
+        return None
+    h = await hebergement_pour_domaine(ctx, corps.domaine) if corps.domaine else None
+    if h is None or h.statut != "en_ligne":
+        if demo_simulee():
+            return None
+        raise erreurs.conflit(
+            "Ce service s'installe sur l'hébergement web de votre domaine : indiquez un domaine "
+            "dont l'hébergement est en ligne.",
+            code="hebergement_requis",
+        )
+    # Refuser plutôt qu'enregistrer une option que l'installation n'applique pas.
+    ignorees = [
+        champ
+        for champ in ("sso", "backupPlanId", "migrationEntrante", "parametres")
+        if getattr(corps, champ)
+    ]
+    if corps.version not in (None, _VERSION_PAR_DEFAUT.get(corps.catalogSlug)):
+        ignorees.append("version")
+    if ignorees:
+        raise erreurs.non_porte(
+            f"Option non prise en charge à l'installation : {', '.join(ignorees)}."
+        )
+    return h
+
+
+async def installe(ctx: Contexte, sid: str) -> m.SiteWeb | m.Drive | None:
+    return await installation.enfant(ctx, await depot_service.secrets(ctx, sid))
+
+
+async def refuser_si_installe(ctx: Contexte, sid: str, raison: str) -> None:
+    """Ces actions ne modifient que la ligne en base : un faux succès pour une application réelle."""
+    if await installe(ctx, sid):
+        raise erreurs.non_porte(f"Ce service est une application installée. {raison}.")
 
 
 def _cles_configuration(slug: str) -> set[str]:
@@ -583,9 +631,34 @@ async def _url_native(slug: str, id8: str) -> str:
 
 @executeur("service_manage.subscribe")
 class ExecuteurServiceSubscribe(Executeur):
+    """Avec `installation` au contexte, installe réellement (voir `installation.py`). Sans :
+    souscription de la démo simulée, qui n'installe rien."""
+
+    compensable = True
+
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        cible = travail.contexte.get("installation")
+        if not cible:
+            return None
+        if index == 0:  # relance après un échec, ou refus si la souscription a été résiliée
+            await depot_service.definir_statut(ctx, travail.cible_id or "", "provisioning")
+        return await installation.etape(ctx, travail, cible, index)
+
+    async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
+        await depot_service.definir_statut(ctx, travail.cible_id or "", "erreur")
+        if cible := travail.contexte.get("installation"):
+            await installation.defaire(ctx, travail, cible, index_echoue)
+
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         sid = travail.cible_id or ""
         s = await depot_service.obtenir(ctx, sid)
+        if travail.contexte.get("installation"):
+            app = await installe(ctx, sid)
+            version = await installation.version(ctx, s.catalogSlug, app) if app else None
+            if version:
+                await depot_service.modifier(ctx, sid, {"version": version})
+            await depot_service.definir_statut(ctx, sid, "operationnel")
+            return
         id8 = (sid or "")[:8]
         await depot_service.definir_statut(
             ctx, sid, "operationnel", urlNative=await _url_native(s.catalogSlug, id8)
@@ -598,7 +671,11 @@ class ExecuteurServiceResilier(Executeur):
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        await depot_service.supprimer(ctx, travail.cible_id or "", logique=True)
+        sid = travail.cible_id or ""
+        secrets = await depot_service.secrets(ctx, sid)
+        if await installation.enfant(ctx, secrets):
+            await installation.retirer(ctx, travail, secrets["installation"])
+        await depot_service.supprimer(ctx, sid, logique=True)
 
 
 BUCKET_EXPORTS_SERVICES = "synelia-exports-services-manages"

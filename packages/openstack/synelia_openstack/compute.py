@@ -16,7 +16,6 @@ GABARITS = [
         "ramGo": 2,
         "diskGo": 20,
         "famille": "economique",
-        "prixMensuel": 9000,
         "sitesDisponibles": ["ABJ", "GBM"],
     },
     {
@@ -26,7 +25,6 @@ GABARITS = [
         "ramGo": 4,
         "diskGo": 40,
         "famille": "generique",
-        "prixMensuel": 19000,
         "sitesDisponibles": ["ABJ", "GBM"],
     },
     {
@@ -36,7 +34,6 @@ GABARITS = [
         "ramGo": 8,
         "diskGo": 80,
         "famille": "generique",
-        "prixMensuel": 38000,
         "sitesDisponibles": ["ABJ", "GBM"],
     },
     {
@@ -46,7 +43,6 @@ GABARITS = [
         "ramGo": 16,
         "diskGo": 160,
         "famille": "generique",
-        "prixMensuel": 76000,
         "sitesDisponibles": ["ABJ"],
     },
     {
@@ -56,7 +52,6 @@ GABARITS = [
         "ramGo": 8,
         "diskGo": 80,
         "famille": "calcul",
-        "prixMensuel": 64000,
         "sitesDisponibles": ["ABJ"],
     },
     {
@@ -66,7 +61,6 @@ GABARITS = [
         "ramGo": 32,
         "diskGo": 80,
         "famille": "memoire",
-        "prixMensuel": 72000,
         "sitesDisponibles": ["ABJ"],
     },
     {
@@ -76,7 +70,6 @@ GABARITS = [
         "ramGo": 32,
         "diskGo": 200,
         "famille": "gpu",
-        "prixMensuel": 420000,
         "sitesDisponibles": ["ABJ"],
     },
 ]
@@ -142,6 +135,8 @@ IMAGES = [
 
 
 class ComputeSimule:
+    est_reel = False
+
     def gabarits(self) -> list[dict[str, Any]]:
         return GABARITS
 
@@ -172,7 +167,9 @@ class ComputeSimule:
     def migrer(self, serveur_id: str) -> str:
         return "hote-simule-2"
 
-    def instantane(self, serveur_id: str, nom: str) -> str:
+    def instantane(
+        self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
+    ) -> str:
         return f"img-{nouvel_id()[:8]}"
 
     def restaurer(self, serveur_id: str, image_id: str) -> None:
@@ -181,7 +178,10 @@ class ComputeSimule:
     def statut_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> str:
         return "active"
 
-    def supprimer_image(self, image_id: str) -> None:
+    def taille_image(self, image_id: str) -> float | None:
+        return 4.0
+
+    def supprimer_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> None:
         return None
 
     def statut_serveur(self, serveur_id: str, identifiants: dict[str, Any] | None = None) -> str:
@@ -222,6 +222,8 @@ _STATUT_API_CIBLE = {"arret": "SHUTOFF", "demarrage": "ACTIVE"}
 
 
 class ComputeOpenStack(ComputeSimule):
+    est_reel = True
+
     def _c(self):  # type: ignore[no-untyped-def]
         from synelia_openstack.fabrique import connexion
 
@@ -243,8 +245,6 @@ class ComputeOpenStack(ComputeSimule):
                     "ramGo": max(1, f.ram // 1024),
                     "diskGo": f.disk,
                     "famille": extra.get("synelia:famille", "generique"),
-                    "prixMensuel": int(extra.get("synelia:prix", f.vcpus * 9500)),
-                    "sitesDisponibles": ["ABJ"],
                 }
             )
         return out
@@ -269,7 +269,6 @@ class ComputeOpenStack(ComputeSimule):
                     "version": i.os_version or "",
                     "architecture": i.architecture or "x86_64",
                     "tailleGo": max(1, (i.size or 0) // 2**30),
-                    "sitesDisponibles": ["ABJ"],
                 }
             )
         return out
@@ -464,9 +463,15 @@ class ComputeOpenStack(ComputeSimule):
         pas sur les métadonnées : on relit celles du projet, ou de tous s'il est inconnu."""
         from synelia_openstack.erreurs import traduire
 
-        filtre = {"project_id": projet_id} if projet_id else {}
         try:
-            serveurs = list(self._c().compute.servers(all_projects=True, **filtre))
+            c = self._c()
+            # Le projet de la plateforme aussi : `essayer_image` y crée ses serveurs.
+            filtres = (
+                [{"project_id": p} for p in dict.fromkeys((projet_id, c.current_project_id))]
+                if projet_id
+                else [{}]
+            )
+            serveurs = [s for f in filtres for s in c.compute.servers(all_projects=True, **f)]
         except Exception as exc:
             raise traduire(exc, "Machine virtuelle") from None
         for s in serveurs:
@@ -474,53 +479,169 @@ class ComputeOpenStack(ComputeSimule):
                 self.supprimer_serveur(s.id)
 
     def redimensionner(self, serveur_id: str, gabarit_id: str) -> None:
-        c = self._c()
-        c.compute.resize_server(serveur_id, gabarit_id)
-        c.compute.wait_for_server(
-            c.compute.get_server(serveur_id), status="VERIFY_RESIZE", wait=600
-        )
-        c.compute.confirm_server_resize(serveur_id)
+        """Nova accepte la demande avant de chercher un hôte ; faute de place, la machine revient à
+        son état de départ sans autre signe."""
+        import time
 
-    def migrer(self, serveur_id: str) -> str:
-        """Migration à chaud réelle (Nova `live_migrate_server`) : sans ceci, `vm.migrate`
-        ne vérifiait jamais qu'un second hôte compute existait et n'appelait jamais Nova —
-        les 4 étapes du catalogue (`Choisir un hôte compatible`, `Transférer la mémoire
-        vive`, `Basculer l'exécution`, `Libérer l'hôte source`) passaient `ok` en quelques
-        secondes sans le moindre impact amont (cf. mémoire `vm-migrate-fake-success-bug`,
-        même motif que `vm-snapshot-restore-fake-success-bug`). Ce lab n'a qu'un seul
-        hyperviseur compute : `candidats` est alors vide et on échoue franchement (424)
-        plutôt que de simuler un déplacement qui n'a jamais eu lieu — c'est la vraie limite
-        de la plateforme que cette migration est censée buter dessus, pas un succès fabriqué."""
         from synelia_kernel import erreurs
 
-        c = self._c()
-        srv = c.compute.get_server(serveur_id)
-        hote_actuel = getattr(srv, "compute_host", None) or getattr(
-            srv, "hypervisor_hostname", None
-        )
-        candidats = [h.name for h in c.compute.hypervisors() if h.name != hote_actuel]
-        if not candidats:
-            raise erreurs.amont_indisponible(
-                "nova",
-                "Aucun second hôte compute compatible n'est disponible pour une migration "
-                "à chaud (le lab ne compte qu'un seul hyperviseur).",
-            )
-        cible = candidats[0]
         from synelia_openstack.erreurs import traduire
 
-        try:
-            c.compute.live_migrate_server(serveur_id, host=cible, block_migration="auto")
-            c.compute.wait_for_server(c.compute.get_server(serveur_id), status="ACTIVE", wait=600)
-        except Exception as exc:
-            from synelia_kernel import erreurs as _e
+        c = self._c()
 
-            if isinstance(exc, _e.AppError):
+        def quitter(statut: str, delai_s: int) -> str:
+            fin = time.monotonic() + delai_s
+            while (vu := str(c.compute.get_server(serveur_id).status)) == statut:
+                if time.monotonic() > fin:
+                    break
+                time.sleep(2)
+            return vu
+
+        try:
+            c.compute.resize_server(serveur_id, gabarit_id)
+            vu = quitter("RESIZE", 1800)
+            if vu == "VERIFY_RESIZE":
+                c.compute.confirm_server_resize(serveur_id)
+                quitter("VERIFY_RESIZE", 120)
+                return
+        except Exception as exc:
+            raise traduire(exc, "Machine virtuelle") from None
+        raise erreurs.amont_indisponible(
+            "nova",
+            "Le redimensionnement n'a pas abouti : aucun hôte n'a la place pour cette taille. "
+            f"La machine garde la sienne (état {vu}).",
+        )
+
+    def migrer(self, serveur_id: str) -> str:
+        """Migration à chaud ; rend l'hôte d'arrivée, choisi par l'ordonnanceur de Nova. Nova
+        accepte la demande avant de la vérifier, et la machine reste `ACTIVE` si elle échoue :
+        seul l'état de la migration dit si le déplacement a eu lieu."""
+        import time
+
+        from synelia_kernel import erreurs
+
+        from synelia_openstack.erreurs import traduire
+
+        c = self._c()
+
+        def migrations() -> list[Any]:
+            return list(c.compute.migrations(server_id=serveur_id, migration_type="live-migration"))
+
+        try:
+            if len(list(c.compute.hypervisors())) < 2:
+                raise erreurs.amont_indisponible(
+                    "nova", "Aucun autre hôte n'est disponible pour une migration à chaud."
+                )
+            deja = {m.id for m in migrations()}
+            c.compute.live_migrate_server(serveur_id, block_migration="auto")
+            fin = time.monotonic() + 600
+            while time.monotonic() < fin:
+                m = next((m for m in migrations() if m.id not in deja), None)
+                if m and m.status == "completed":
+                    return str(m.dest_compute)
+                # Sans hôte valide, Nova peut rendre la machine sans ouvrir de migration.
+                if m and m.status in ("error", "failed", "cancelled"):
+                    break
+                time.sleep(2)
+        except Exception as exc:
+            if isinstance(exc, erreurs.AppError):
                 raise
             raise traduire(exc, "Machine virtuelle") from None
-        return cible
+        raise erreurs.amont_indisponible(
+            "nova", "La migration à chaud n'a pas abouti : la machine reste sur son hôte."
+        )
 
-    def instantane(self, serveur_id: str, nom: str) -> str:
-        return self._c().compute.create_server_image(serveur_id, nom, wait=True).id
+    def instantane(
+        self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
+    ) -> str:
+        """L'image appartient au projet de la connexion : avec les `identifiants` de l'Espace,
+        un serveur du même Espace peut en naître."""
+        import time
+
+        from keystoneauth1.exceptions import RetriableConnectionFailure
+        from openstack.exceptions import NotFoundException
+        from synelia_kernel import erreurs
+
+        c = self._connexion_pour(identifiants)
+        image_id = c.compute.get_server(serveur_id).create_image(c.compute, nom)
+        fin = time.monotonic() + 3600
+        statut = "queued"
+        while statut in ("queued", "saving", "importing") and time.monotonic() < fin:
+            time.sleep(3)
+            try:
+                statut = c.image.get_image(image_id).status
+            except RetriableConnectionFailure:
+                # Glance occupé à recevoir l'image peut tarder à répondre : la copie continue.
+                continue
+            except NotFoundException:  # Nova retire l'image quand la capture échoue
+                statut = "absente"
+        if statut != "active":
+            c.image.delete_image(image_id, ignore_missing=True)
+            raise erreurs.amont_indisponible(
+                "glance", f"L'instantané n'a pas abouti (image « {statut} »)."
+            )
+        return image_id
+
+    def taille_image_go(self, image_id: str) -> float:
+        """Taille réelle de l'image dans Glance, en Go."""
+        return round((self._c().image.get_image(image_id).size or 0) / 2**30, 2)
+
+    def cartes_reseau(self, serveur_id: str, nombre: int) -> None:
+        """Porte le serveur à `nombre` interfaces sur son réseau privé. Les nouvelles prennent
+        les groupes de sécurité de la carte principale (Nova poserait le groupe `default`).
+        Jamais retirées : la carte principale et celle qui porte une IP publique."""
+        from synelia_kernel import erreurs
+
+        from synelia_openstack.erreurs import traduire
+
+        c = self._c()
+        try:
+            cartes = list(c.compute.server_interfaces(serveur_id))
+            if not cartes:
+                raise erreurs.amont_indisponible("nova", "La machine n'a aucune carte réseau.")
+            # L'ordre de `os-interface` n'est pas celui de l'attachement ; `addresses` l'est.
+            ip = self.ip_privee_serveur(serveur_id)
+            principale = next(
+                (k for k in cartes if any(f["ip_address"] == ip for f in k.fixed_ips or [])),
+                cartes[0],
+            )
+            if nombre > len(cartes):
+                for _ in range(nombre - len(cartes)):
+                    c.compute.create_server_interface(serveur_id, net_id=principale.net_id)
+                groupes = c.network.get_port(principale.port_id).security_group_ids
+                for port in list(c.network.ports(device_id=serveur_id)):
+                    if port.id != principale.port_id:
+                        c.network.update_port(port.id, security_group_ids=groupes)
+            elif nombre < len(cartes):
+                libres = [
+                    k.port_id
+                    for k in cartes
+                    if k is not principale and not list(c.network.ips(port_id=k.port_id))
+                ]
+                retirees = set(libres[: len(cartes) - nombre])
+                if len(retirees) < len(cartes) - nombre:
+                    raise erreurs.conflit(
+                        "Une carte porte une IP publique : détachez-la avant.", "carte_occupee"
+                    )
+                for port_id in retirees:
+                    c.compute.delete_server_interface(port_id, server=serveur_id)
+                self._attendre_retrait(c, serveur_id, retirees)
+        except erreurs.AppError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise traduire(exc, "Machine virtuelle") from None
+
+    def _attendre_retrait(self, c, serveur_id: str, ports: set[str], delai_s: float = 120) -> None:  # type: ignore[no-untyped-def]
+        """Nova accepte le retrait (202) puis l'exécute : on ne l'annonce qu'une fois fait."""
+        import time
+
+        from synelia_kernel import erreurs
+
+        fin = time.monotonic() + delai_s
+        while ports & {k.port_id for k in c.compute.server_interfaces(serveur_id)}:
+            if time.monotonic() > fin:
+                raise erreurs.amont_indisponible("nova", "Retrait de carte réseau non terminé.")
+            time.sleep(2)
 
     def restaurer(self, serveur_id: str, image_id: str) -> None:
         """Restaure `serveur_id` depuis l'instantané Glance `image_id` (`rebuild_server`) —
@@ -547,14 +668,65 @@ class ComputeOpenStack(ComputeSimule):
         img = c.image.find_image(image_id, ignore_missing=True)
         return str(img.status) if img else "absente"
 
-    def supprimer_image(self, image_id: str) -> None:
+    def taille_image(self, image_id: str) -> float | None:
+        """Taille Glance en Go ; `None` quand Glance n'en donne pas (serveur démarré sur volume :
+        son image ne fait que pointer vers des instantanés Cinder)."""
+        img = self._c().image.find_image(image_id, ignore_missing=True)
+        return round(img.size / 1e9, 1) if img and img.size else None
+
+    def essayer_image(self, serveur_id: str, image_id: str) -> bool:
+        """Démarre `image_id` dans un serveur temporaire sans réseau, au gabarit de
+        `serveur_id`, puis le supprime. Vrai si la console atteint une invite de connexion ;
+        faux si le serveur tourne sans qu'elle en montre une (Windows, console muette).
+
+        En admin, comme l'instantané lui-même : ni le quota ni la liste de serveurs de l'Espace
+        n'en portent la trace."""
+        import time
+
+        from synelia_openstack.erreurs import traduire
+
+        c = self._c()
+        essai = None
+        try:
+            f = c.compute.get_server(serveur_id).flavor
+            # Nova ≥ 2.47 décrit le gabarit sans son id, mais avec son nom.
+            nom = getattr(f, "original_name", None) or f.id
+            essai = c.compute.create_server(
+                name=f"essai-reprise-{serveur_id[:8]}",
+                image_id=image_id,
+                flavor_id=c.compute.find_flavor(nom, ignore_missing=False).id,
+                networks="none",
+                metadata={"synelia_travail": marque_courante.get() or ""},
+            )
+            c.compute.wait_for_server(essai, wait=600)
+            fin = time.monotonic() + 600  # cloud-init sans réseau attend longtemps
+            vivante = False
+            while not vivante and time.monotonic() < fin:
+                vivante = any("login:" in ligne for ligne in self.journaux(essai.id, 50))
+                if not vivante:
+                    time.sleep(10)
+        except Exception as exc:
+            from synelia_kernel import erreurs as _e
+
+            if essai is not None:
+                try:
+                    self.supprimer_serveur(essai.id)
+                except Exception:  # noqa: BLE001, S110 — l'erreur d'origine prime ; l'appelant purge
+                    pass
+            if isinstance(exc, _e.AppError):
+                raise
+            raise traduire(exc, "Machine virtuelle") from None
+        self.supprimer_serveur(essai.id)
+        return vivante
+
+    def supprimer_image(self, image_id: str, identifiants: dict[str, Any] | None = None) -> None:
         """Supprime réellement l'image Glance d'un instantané — sans cet appel, `DELETE
         .../instantanes/{id}` ne retirait que la ligne DB (constaté en direct : l'image Glance
         d'un snapshot supprimé depuis l'interface restait `active`, capacité jamais rendue au
         cluster). `ignore_missing=True` : une image déjà purgée (politique de rétention Glance,
         ou double-suppression après une reprise de travail) est déjà le résultat recherché, pas
         un échec."""
-        self._c().image.delete_image(image_id, ignore_missing=True)
+        self._connexion_pour(identifiants).image.delete_image(image_id, ignore_missing=True)
 
     def statut_serveur(self, serveur_id: str, identifiants: dict[str, Any] | None = None) -> str:
         """Statut Nova réel du serveur — `absente` si Nova ne le connaît plus du tout (supprimé

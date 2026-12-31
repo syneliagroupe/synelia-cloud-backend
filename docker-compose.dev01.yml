@@ -42,6 +42,8 @@ x-env-backend: &env-backend
   SYNELIA_LITELLM_URL: http://litellm:4000
   SYNELIA_LITELLM_MASTER_KEY: ${SYNELIA_LITELLM_MASTER_KEY:?}
   SYNELIA_MINIO_URL: http://minio:9000
+  # Le même stockage vu des hôtes de projets ; vide, les copies des bases de projet y restent.
+  SYNELIA_MINIO_URL_HOTES: ${SYNELIA_MINIO_URL_HOTES:-}
   SYNELIA_MINIO_ROOT_USER: ${SYNELIA_MINIO_ROOT_USER:?}
   SYNELIA_MINIO_ROOT_PASSWORD: ${SYNELIA_MINIO_ROOT_PASSWORD:?}
   # Zimbra global (zimbra/docker-compose.yml, réseau partagé) : amont réel du module web_emails.
@@ -67,6 +69,8 @@ x-env-backend: &env-backend
   SYNELIA_FACTURATION_AUTO: ${SYNELIA_FACTURATION_AUTO:-false}
   # Paystack (sandbox) — voir modules/facturation/paystack.py. Vide tant que non configuré :
   # l'API répond alors `clePublique: ""` plutôt que de planter au démarrage.
+  # Adresse du proxy inverse vue par l'API (voir .env.example) ; défaut d'uvicorn : 127.0.0.1.
+  FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
   PAYSTACK_PUBLIC_KEY: ${PAYSTACK_PUBLIC_KEY:-}
   PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
   # IA — bases de connaissances (module ia_agents/connaissances.py) : Docling extrait,
@@ -83,6 +87,24 @@ x-env-backend: &env-backend
   SYNELIA_VICTORIAMETRICS_URL: ${SYNELIA_VICTORIAMETRICS_URL:?}
   SYNELIA_GRAFANA_URL: ${SYNELIA_GRAFANA_URL:?}
   SYNELIA_OTEL_ENDPOINT: ${SYNELIA_OTEL_ENDPOINT:?}
+  # Journaux des applications (docs/runbooks/journaux.md).
+  SYNELIA_VICTORIALOGS_URL: ${SYNELIA_VICTORIALOGS_URL:-}
+  # Certificats web (docs/runbooks/certificats-web.md) ; vide : la commande répond 424.
+  SYNELIA_ACME_URL: ${SYNELIA_ACME_URL:-}
+  SYNELIA_ACME_COMMERCIAL_URL: ${SYNELIA_ACME_COMMERCIAL_URL:-}
+  SYNELIA_ACME_COMMERCIAL_EAB_KID: ${SYNELIA_ACME_COMMERCIAL_EAB_KID:-}
+  SYNELIA_ACME_COMMERCIAL_EAB_HMAC: ${SYNELIA_ACME_COMMERCIAL_EAB_HMAC:-}
+  SYNELIA_ACME_RESOLVEUR: ${SYNELIA_ACME_RESOLVEUR:-}
+  # SPF et sélecteur DKIM que la plateforme publie ; vide : valeurs par défaut du code.
+  SYNELIA_COURRIEL_SPF: ${SYNELIA_COURRIEL_SPF:-}
+  SYNELIA_COURRIEL_DKIM_SELECTEUR: ${SYNELIA_COURRIEL_DKIM_SELECTEUR:-}
+  # Second site du stockage objet (docs/runbooks/lab-openstack.md) ; vide : réplication refusée.
+  SYNELIA_MINIO_REPLICATION_URL: ${SYNELIA_MINIO_REPLICATION_URL:-}
+  SYNELIA_MINIO_REPLICATION_USER: ${SYNELIA_MINIO_REPLICATION_USER:-}
+  SYNELIA_MINIO_REPLICATION_PASSWORD: ${SYNELIA_MINIO_REPLICATION_PASSWORD:-}
+  SYNELIA_MINIO_REPLICATION_SITE: ${SYNELIA_MINIO_REPLICATION_SITE:-GBM}
+  # L'équipe Synelia ouvre un accès temporaire avant de lire les données d'un client.
+  SYNELIA_ACCES_TEMPORAIRE_REQUIS: ${SYNELIA_ACCES_TEMPORAIRE_REQUIS:-true}
   # Services managés ouverts à la commande (liste JSON de slugs) ; vide : tous refusés.
   SYNELIA_SERVICES_OUVERTS: ${SYNELIA_SERVICES_OUVERTS:-[]}
   # Entrée Web Cloud (OVH DNS auto + UI portail) — apex A + wildcard CNAME vers dev01.
@@ -96,8 +118,11 @@ services:
       POSTGRES_USER: synelia
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DB: synelia
+      SYNELIA_APP_DB_PASSWORD: ${SYNELIA_APP_DB_PASSWORD:?}
     ports: ["127.0.0.1:5433:5432"]
-    volumes: [pgdata-dev01:/var/lib/postgresql]
+    volumes:
+      - pgdata-dev01:/var/lib/postgresql
+      - ./tools/postgres/role-applicatif.sh:/docker-entrypoint-initdb.d/role-applicatif.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U synelia"]
       interval: 5s

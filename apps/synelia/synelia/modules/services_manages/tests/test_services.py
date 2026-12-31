@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pytest
+from synelia.modules.audit.service import details_lus
+from synelia_db.modeles import Audit
 from synelia_kernel.config import reglages
 
 CORPS = {
@@ -15,8 +17,9 @@ CORPS = {
 
 
 @pytest.fixture
-def drive_ouvert(monkeypatch):
-    monkeypatch.setattr(reglages(), "services_ouverts", ["drive-pro"])
+def demo(monkeypatch):
+    """Démo simulée : tout se commande, sans rien installer."""
+    monkeypatch.setattr(reglages(), "simuler_socles", True)
 
 
 async def _id_service(client_org, nom: str) -> str:
@@ -54,7 +57,7 @@ async def test_catalogue(client_org):
     assert r.status_code == 200 and r.json()["capacites"]
 
 
-async def test_cycle_souscription(client_org, drive_ouvert):
+async def test_cycle_souscription(client_org, demo):
     corps = {
         "catalogSlug": "drive-pro",
         "nom": "Drive Pro Test",
@@ -85,6 +88,15 @@ async def test_cycle_souscription(client_org, drive_ouvert):
         f"/v1/services/{sid}/configuration", json={"valeurs": {"motDePasseObligatoire": True}}
     )
     assert r.status_code == 200 and r.json()["configuration"]["slug"] == "drive-pro"
+
+    r = await client_org.get("/v1/audit")
+    assert r.status_code == 200 and any(
+        "motDePasseObligatoire" in (e.get("detail") or "") for e in r.json()["donnees"]
+    )
+    # Les lignes d'avant portent une liste, et le journal ne se réécrit pas.
+    assert details_lus(Audit(details=["motDePasseObligatoire"])) == {
+        "champs": ["motDePasseObligatoire"]
+    }
 
     r = await client_org.get(f"/v1/services/{sid}/configuration")
     assert r.status_code == 200
@@ -134,13 +146,17 @@ async def test_cycle_souscription(client_org, drive_ouvert):
     r = await client_org.post(f"/v1/services/{sid}/ouverture")
     assert r.status_code == 201 and r.json()["url"]
 
+    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": "user-1"})
+    assert r.status_code == 422, r.text  # pas membre de l'organisation
+    r = await client_org.get("/v1/membres")
+    membre = r.json()["donnees"][0]["userId"]
     r = await client_org.post(
-        f"/v1/services/{sid}/sieges", json={"userId": "user-1", "quotaTotal": 100}
+        f"/v1/services/{sid}/sieges", json={"userId": membre, "quotaTotal": 100}
     )
     assert r.status_code == 201, r.text
     siege_id = r.json()["id"]
 
-    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": "user-1"})
+    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": membre})
     assert r.status_code == 409
 
     r = await client_org.get(f"/v1/services/{sid}/sieges")
@@ -164,7 +180,7 @@ async def test_cycle_souscription(client_org, drive_ouvert):
     assert r.status_code == 202
 
 
-async def test_siege_quota(client_org, drive_ouvert):
+async def test_siege_quota(client_org, demo):
     corps = {
         "catalogSlug": "drive-pro",
         "nom": "Quota",
@@ -182,7 +198,7 @@ async def test_siege_quota(client_org, drive_ouvert):
 
 
 async def test_commande_fermee_par_defaut(client_org, monkeypatch):
-    """Souscrire n'installe rien : la commande est refusée, sauf slug ouvert ou démo simulée."""
+    """La commande est refusée, sauf slug installable et ouvert, ou démo simulée."""
 
     async def noms() -> set[str]:
         return {s["nom"] for s in (await client_org.get("/v1/services")).json()["donnees"]}
@@ -200,14 +216,18 @@ async def test_commande_fermee_par_defaut(client_org, monkeypatch):
         assert r.status_code == 422, r.text
         assert r.json()["erreur"]["code"] == "non_porte"
         assert f["nom"] in r.json()["erreur"]["message"]
+        assert f["commandeOuverte"] is False
     assert await noms() == avant
 
-    # Un slug ouvert n'ouvre que lui.
-    monkeypatch.setattr(reglages(), "services_ouverts", ["visio"])
-    r = await client_org.post("/v1/services", json=CORPS)
-    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", r.text
-    r = await client_org.post("/v1/services", json={**CORPS, "catalogSlug": "visio"})
-    assert r.status_code == 202, r.text
+    # Un slug ouvert n'ouvre que lui ; nommer un service sans installateur ne l'ouvre pas.
+    monkeypatch.setattr(reglages(), "services_ouverts", ["wordpress", "visio"])
+    for slug in ("drive-pro", "visio"):
+        r = await client_org.post("/v1/services", json={**CORPS, "catalogSlug": slug})
+        assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", r.text
+    for chemin in ("/v1/catalogue/services", "/v1/public/catalogue/services"):
+        d = (await client_org.get(chemin)).json()
+        fiches = d["donnees"] if isinstance(d, dict) else d
+        assert [f["slug"] for f in fiches if f["commandeOuverte"]] == ["wordpress"], chemin
 
     # La démo simulée ouvre tout ; un vrai OpenStack ne se fait pas passer pour elle.
     monkeypatch.setattr(reglages(), "simuler_socles", True)
@@ -220,16 +240,18 @@ async def test_commande_fermee_par_defaut(client_org, monkeypatch):
 
 async def test_souscription_existante_reste_gerable(client_org, monkeypatch):
     """Fermer la commande ne touche pas aux souscriptions déjà là."""
-    monkeypatch.setattr(reglages(), "services_ouverts", ["drive-pro"])
+    monkeypatch.setattr(reglages(), "simuler_socles", True)
     r = await client_org.post("/v1/services", json={**CORPS, "nom": "Ancien", "sieges": 5})
     assert r.status_code == 202, r.text
-    monkeypatch.setattr(reglages(), "services_ouverts", [])
+    monkeypatch.setattr(reglages(), "simuler_socles", False)
     sid = await _id_service(client_org, "Ancien")
     r = await client_org.get(f"/v1/services/{sid}")
     assert r.status_code == 200 and r.json()["statut"] == "operationnel"
     r = await client_org.patch(f"/v1/services/{sid}", json={"siegesSouscrits": 6})
     assert r.status_code == 200, r.text
-    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": "user-1"})
+    r = await client_org.get("/v1/membres")
+    membre = r.json()["donnees"][0]["userId"]
+    r = await client_org.post(f"/v1/services/{sid}/sieges", json={"userId": membre})
     assert r.status_code == 201, r.text
     r = await client_org.delete(f"/v1/services/{sid}", params={"confirmation": "Ancien"})
     assert r.status_code == 202, r.text

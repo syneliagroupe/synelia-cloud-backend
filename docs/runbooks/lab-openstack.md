@@ -135,6 +135,48 @@ Depuis dev01 lui-même (pas besoin de tunnel) : `192.168.26.0/24` est directemen
 `openstack` (CLI, `~/.config/synelia/admin-openrc.sh`) fonctionnent tels quels vers ctrl1 et les VIP
 internes kolla (`192.168.26.234`), sans SSH ni tunnel.
 
+## Déclarer un OpenStack de plus, sur le même site ou un autre
+
+Un centre de données porte OpenStack, Proxmox VE ou les deux : un socle par plateforme, un Espace
+sur un seul socle. Les variables `SYNELIA_OS_*` décrivent l'OpenStack **du processus**, celui de
+`backend-abj` et de la zone web partagée. Tout autre OpenStack se déclare dans la console,
+**Capacité & backends → Déclarer un socle**, sans redémarrage :
+
+1. Sur cet OpenStack, en administrateur : `openstack application credential create synelia
+   --unrestricted`. Sans `--unrestricted`, ni l'application credential de chaque Espace ni les
+   clusters Magnum ne peuvent être créés.
+2. Saisir l'adresse de Keystone (`https://…:5000/v3`), l'identifiant, le secret, la région.
+   L'API et le worker doivent joindre les adresses **publiques** du catalogue Keystone.
+3. **Tester** : relève hôtes et capacité (Nova), et éteint ce qui n'est pas installé (Octavia,
+   Magnum, Cinder, réseau externe). À refaire après l'installation d'un service.
+4. **Affecter** le socle aux organisations. Tailles et images proposées sont celles de ce socle.
+
+Ne passe pas par un OpenStack déclaré ainsi : hébergement web, projets et cluster PaaS partagés,
+DNS (Designate). `SYNELIA_MAGNUM_OS_*`, `SYNELIA_OPENVPN_IMAGE_ID/FLAVOR_ID` et
+`SYNELIA_OS_ENDPOINT_OVERRIDES` ne valent que pour l'OpenStack du processus.
+
+Une connexion saisie autrefois sur `backend-abj` était ignorée : elle sert désormais. La relire,
+et la tester, avant de déployer cette version.
+
+## Gabarits Nova des bases managées
+
+Un palier de base se crée sur un gabarit **public** qui a exactement ses vCPU et sa RAM, au plus
+petit disque qui contient la base. S'il n'existe pas, la demande est refusée (`422`) et la réponse
+cite les paliers disponibles. Gabarits à avoir pour vendre les six :
+
+| Palier | vCPU | RAM |
+|---|---|---|
+| s1 | 1 | 2 Go |
+| s2 | 2 | 4 Go |
+| m1 | 2 | 8 Go |
+| m2 | 4 | 16 Go |
+| l1 | 8 | 32 Go |
+| xl1 | 16 | 64 Go |
+
+`openstack flavor create --public --vcpus 2 --ram 8192 --disk 100 db.m1`. Le disque du gabarit est
+la limite de taille de la base sur ce socle : donner le même aux six, Nova refusant de passer à un
+gabarit au disque plus petit.
+
 ## Console noVNC des VM (`GET /vms/{id}/console`) — vhost public `console.synelia.dev01.ovh.smile.ci`
 
 `ComputeOpenStack.console()` (`packages/openstack/synelia_openstack/compute.py`) appelait Nova

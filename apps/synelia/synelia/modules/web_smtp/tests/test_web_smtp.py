@@ -114,3 +114,70 @@ async def test_erreurs_smtp(client_org):
     assert r.status_code == 422
     r = await client_org.get("/v1/web/smtp/cles", params={"statut": "active"})
     assert r.status_code == 200 and any(c["id"] == cid for c in r.json())
+
+
+async def test_domaine_d_une_autre_organisation_refuse(client_org):
+    from synelia_db.modeles import Organisation, Ressource
+    from synelia_db.session import fabrique
+    from synelia_kernel.ids import nouvel_id
+
+    autre = nouvel_id()
+    async with fabrique()() as s:
+        s.add(Organisation(id=autre, nom=f"Autre {autre}"))
+        await s.flush()
+        s.add(Ressource(id=nouvel_id(), org_id=autre, type="web_domaine", nom="voisin.ci"))
+        await s.commit()
+    for domaine in ("voisin.ci", "Mail.Voisin.ci", "pas un domaine"):
+        r = await client_org.post("/v1/web/smtp", json={"domainesAutorises": [domaine]})
+        assert r.status_code == 422, (domaine, r.text)
+    r = await client_org.post("/v1/web/smtp", json={"domainesAutorises": ["Exemple.ci"]})
+    assert r.status_code == 202, r.text
+    r = await client_org.patch("/v1/web/smtp", json={"domainesAutorises": ["voisin.ci"]})
+    assert r.status_code == 422, r.text
+    r = await client_org.post(
+        "/v1/web/smtp/cles", json={"nom": "k", "domainesAutorises": ["voisin.ci"]}
+    )
+    assert r.status_code == 422, r.text
+    assert (await client_org.get("/v1/web/smtp")).json()["domainesAutorises"] == ["exemple.ci"]
+
+
+async def test_authentification_relue_dans_le_dns(client_org, monkeypatch):
+    from synelia.modules.web_smtp import service
+    from synelia_openstack.courriel_dns import DNSException
+    from synelia_openstack.relais_smtp import RelaisSmtpSimule
+
+    dns = {
+        "bon.ci": {"spf": "valide", "dkim": "valide", "dmarc": "p=reject"},
+        "moyen.ci": {"spf": "invalide", "dkim": "valide", "dmarc": "p=none"},
+    }
+
+    def verifier(_self, domaine):
+        if domaine not in dns:
+            raise DNSException
+        return dns[domaine]
+
+    monkeypatch.setattr(RelaisSmtpSimule, "verifier_domaine", verifier)
+    monkeypatch.setattr(service, "RELECTURE_DNS_S", -1)
+
+    async def etat() -> dict:
+        a = (await client_org.get("/v1/web/smtp")).json()["authentification"]
+        assert a.pop("selecteurDkim", "synelia") == "synelia"
+        return a
+
+    corps = {"domainesAutorises": ["bon.ci"], "quotaJour": 500}
+    assert (await client_org.post("/v1/web/smtp", json=corps)).status_code == 202
+    assert await etat() == dns["bon.ci"]
+    # Un état n'est bon que s'il l'est pour tous les domaines.
+    corps = {"domainesAutorises": ["bon.ci", "moyen.ci"]}
+    r = await client_org.patch("/v1/web/smtp", json=corps)
+    assert r.json()["authentification"]["spf"] == "invalide"
+    assert await etat() == dns["moyen.ci"]
+    # DNS en panne : le dernier état lu, y compris après un redémarrage ; jamais celui
+    # d'autres domaines.
+    lu = dict(dns["moyen.ci"])
+    dns.clear()
+    assert await etat() == lu
+    service._relus.clear()
+    assert await etat() == lu
+    await client_org.patch("/v1/web/smtp", json={"domainesAutorises": ["neuf.ci"]})
+    assert await etat() == {"spf": "absent", "dkim": "absent", "dmarc": ""}

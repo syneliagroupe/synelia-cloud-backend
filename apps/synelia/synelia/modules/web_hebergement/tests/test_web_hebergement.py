@@ -1,5 +1,6 @@
 """Web Cloud — hébergement, applications web et bases."""
 
+import pytest
 from synelia_testing import allouer_domaine_demo, connexion_lab, corriger_amont, sur_lab_reel
 
 DES = "/v1"
@@ -178,6 +179,52 @@ async def test_taches(client_org):
     assert r.status_code == 204
 
 
+async def test_tache_posee_sur_le_serveur(client_org, monkeypatch):
+    """L'horaire va au `cron` du serveur, la commande dans un fichier (jamais dans la ligne que
+    root lit), et la liste rend la dernière exécution notée là-bas."""
+    from synelia.modules.web_hebergement import service
+
+    hid = (await _creer_hebergement(client_org))["id"]
+    ecrits, commandes = {}, []
+
+    class Vps:
+        reel = True
+
+        async def ecrire(self, fichiers):
+            ecrits.update(fichiers)
+
+        async def executer(self, commande):
+            commandes.append(commande)
+            return f"{tid}.etat 1798700000 1798700042 3\n" if ".etat" in commande else ""
+
+    async def acces(_ctx, _hid):
+        return Vps()
+
+    monkeypatch.setattr(service, "acces_vps", acces)
+    url, tid = f"{DES}/web/hebergements/{hid}/taches", "x"
+    corps = {"libelle": "Purge", "expression": "*/5 * * * *", "commande": "php a.php; id"}
+    for refus in ({"expression": "* * * * * root id"}, {"siteId": "../../etc"}):
+        r = await client_org.post(url, json={**corps, **refus})
+        assert r.status_code in {404, 422}, r.text
+    assert not ecrits and not commandes
+
+    r = await client_org.post(url, json=corps)
+    assert r.status_code == 201, r.text
+    tid = r.json()["id"]
+    racine = f"/srv/synelia/taches/{tid}"
+    assert ecrits[f"{racine}.commande"] == corps["commande"]
+    assert "php a.php" not in ecrits[f"{racine}.sh"] and "php a.php" not in commandes[-1]
+    assert f"*/5 * * * * root sh {racine}.sh" in commandes[-1]
+
+    t = (await client_org.get(url)).json()[0]
+    assert (t["statut"], t["dureeS"]) == ("echec", 42)
+
+    r = await client_org.patch(f"{url}/{tid}", json={**corps, "actif": False})
+    assert r.status_code == 200 and commandes[-1] == f"rm -f /etc/cron.d/synelia-{tid}"
+    assert (await client_org.delete(f"{url}/{tid}")).status_code == 204
+    assert commandes[-1].startswith("rm -f /etc/cron.d/")
+
+
 async def test_attachement_domaine(client_org):
     hid = (await _creer_hebergement(client_org))["id"]
     domaine_attache = await allouer_domaine_demo(client_org)
@@ -273,42 +320,34 @@ async def test_sites_web(client_org):
     r = await client_org.get(f"{DES}/web/sites/{sid}")
     assert r.status_code == 200
 
-    r = await client_org.patch(f"{DES}/web/sites/{sid}", json={"phpVersion": "8.3"})
-    assert r.status_code == 200 and r.json()["phpVersion"] == "8.3"
+    # Rien de tout cela n'est appliqué au conteneur : refus net, et la fiche ne bouge pas.
+    avant = (await client_org.get(f"{DES}/web/sites/{sid}")).json()
+    assert not any(avant["securite"].values())
+    memes = await client_org.patch(
+        f"{DES}/web/sites/{sid}", json={"phpVersion": avant["phpVersion"]}
+    )
+    assert memes.status_code == 200, memes.text
+    for corps in ({"phpVersion": "8.4"}, {"securite": {"waf": True}}, {"statut": "maintenance"}):
+        r = await client_org.patch(f"{DES}/web/sites/{sid}", json=corps)
+        assert r.status_code == 422, r.text
+    for action, corps in (
+        ("preproduction", {}),
+        ("mise-en-production", {"inclureBase": True}),
+        ("mise-a-jour", {"coeur": True}),
+        ("analyse-securite", None),
+    ):
+        r = await client_org.post(f"{DES}/web/sites/{sid}/{action}", json=corps)
+        assert r.status_code == 422, f"{action} : {r.text}"
+    assert (await client_org.get(f"{DES}/web/sites/{sid}")).json() == avant
 
     r = await client_org.post(
-        f"{DES}/web/sites/{sid}/mise-en-production",
-        params={"confirmation": "blog.synelia.cloud"},
-        json={"inclureBase": True},
+        f"{DES}/web/sites",
+        json={
+            "hebergementId": hid,
+            "site": {"hote": "neuf.synelia.cloud", "type": "wordpress", "preproduction": True},
+        },
     )
-    assert r.status_code == 409
-
-    r = await client_org.post(f"{DES}/web/sites/{sid}/preproduction", json={})
-    assert r.status_code == 202, r.text
-    assert r.json()["statut"] == "done"
-
-    site = (await client_org.get(f"{DES}/web/sites/{sid}")).json()
-    assert (
-        site["preproduction"] is not None
-        and site["preproduction"]["hote"] == "preprod.blog.synelia.cloud"
-    )
-
-    r = await client_org.post(
-        f"{DES}/web/sites/{sid}/mise-en-production",
-        params={"confirmation": "blog.synelia.cloud"},
-        json={"inclureBase": True},
-    )
-    assert r.status_code == 202, r.text
-    assert r.json()["statut"] == "done"
-
-    site = (await client_org.get(f"{DES}/web/sites/{sid}")).json()
-    assert site.get("preproduction") is None
-
-    r = await client_org.post(f"{DES}/web/sites/{sid}/analyse-securite")
-    assert r.status_code == 202
-
-    r = await client_org.post(f"{DES}/web/sites/{sid}/mise-a-jour", json={"coeur": True})
-    assert r.status_code == 202
+    assert r.status_code == 422, r.text
 
     r = await client_org.get(f"{DES}/web/sites/{sid}/mises-a-jour")
     assert r.status_code == 200 and r.json() == []
@@ -319,6 +358,40 @@ async def test_sites_web(client_org):
         f"{DES}/web/sites/{sid}", params={"confirmation": "blog.synelia.cloud"}
     )
     assert r.status_code == 202
+
+
+@pytest.mark.parametrize(
+    ("hote", "type_", "utilisateur", "chemin"),
+    [
+        ("boutique.synelia.cloud", "prestashop", "admin@boutique.synelia.cloud", "/admin-"),
+        ("dolibarr.synelia.cloud", "php", "admin", "/"),
+        ("moodle.synelia.cloud", "php", "admin", "/login/index.php"),
+        ("blog.synelia.cloud", "wordpress", None, None),
+    ],
+)
+async def test_identifiants_admin_site(client_org, caplog, hote, type_, utilisateur, chemin):
+    hid = (await _creer_hebergement(client_org))["id"]
+    r = await client_org.post(
+        f"{DES}/web/sites", json={"hebergementId": hid, "site": {"hote": hote, "type": type_}}
+    )
+    assert r.status_code == 202, r.text
+    sites = (await client_org.get(f"{DES}/web/sites")).json()["donnees"]
+    sid = next(s["id"] for s in sites if s["hote"] == hote)
+    r = await client_org.get(f"{DES}/web/sites/{sid}/identifiants-admin")
+    if not utilisateur:  # WordPress fait créer le compte à la première visite.
+        assert r.status_code == 404
+        return
+    assert r.status_code == 200, r.text
+    ids = r.json()
+    assert ids["utilisateur"] == utilisateur and len(ids["motDePasse"]) >= 16
+    assert ids["url"].startswith(f"https://{hote}{chemin}")
+    # Le secret ne sort que par cette route.
+    for url in ("/web/sites", f"/web/sites/{sid}", "/travaux", "/audit"):
+        r = await client_org.get(f"{DES}{url}")
+        assert r.status_code == 200, url
+        assert ids["motDePasse"] not in r.text, url
+    assert "site.identifiants_admin.consultation" in r.text
+    assert ids["motDePasse"] not in caplog.text
 
 
 def _serveur(client_json: dict, hid: str) -> dict:
@@ -648,7 +721,7 @@ def test_sql_bases_moteurs():
     ]
     rot = heb.commande_redis_rotation("old", "new")
     assert "CONFIG SET requirepass 'new'" in rot and "CONFIG REWRITE" in rot
-    assert "redis.conf" in rot
+    assert "redis.conf" in rot and "bind 127" not in rot  # les sites y viennent par le réseau
 
 
 def test_mongodb_ordres_et_export_import_builders():
@@ -680,6 +753,12 @@ def test_mongodb_ordres_et_export_import_builders():
     assert "base64 -w0" in heb.commande_export_base("mariadb", "b", "r00t")
     assert "createdb" in heb.commande_import_base("postgresql", "b", "r00t")
     assert "mongorestore" in heb.commande_import_base("mongodb", "b", "r00t")
+    # Import : l'ordre SQL passe au client du moteur (celui que son image contient), pas au shell.
+    imports = {k: heb.commande_import_base(k, "b", "r00t") for k in ("mariadb", "mysql")}
+    for moteur, ordre in imports.items():
+        assert f"bases-{moteur} {moteur} -uroot -e 'CREATE DATABASE" in ordre, ordre
+    # Restaurer par-dessus une base qui vit encore : le dump retire d'abord ses tables.
+    assert "--clean --if-exists" in heb.commande_export_base("postgresql", "b", "r00t")
     # Redis : export/import sans objet (pas de bases nommées) → 422 franc.
     for appel in (
         lambda: heb.commande_export_base("redis", "b", "r00t"),

@@ -7,6 +7,9 @@ from typing import Any
 from synelia_catalogue import configuration, configurations
 from synelia_openstack.compute import GABARITS
 
+from synelia.modules.facturation.metrologie import prix_gabarit
+from synelia.modules.services_manages.service import ouvert
+
 CATEGORIES = ["collaboration", "communication", "metier", "web", "donnees", "technique"]
 
 # slug → (nom, solutionOSS, categorie, pitch, paliers FCFA)
@@ -496,6 +499,7 @@ def fiche_catalogue(slug: str) -> dict[str, Any] | None:
         },
         "versionsSupportees": [meta["solutionOSS"]],
         "certifie": True,
+        "commandeOuverte": ouvert(slug),
         "migrationEntrante": [meta["solutionOSS"]],
     }
 
@@ -527,7 +531,7 @@ def familles_tarifs() -> list[dict[str, Any]]:
                     f"{g['ramGo']} Go RAM",
                     f"{g['diskGo']} Go disque",
                 ],
-                "prix": g["prixMensuel"],
+                "prix": prix_gabarit(g),
                 "populaire": g["id"] == "g1.medium",
                 "statut": "publiee",
                 "souscriptionsActives": 0,

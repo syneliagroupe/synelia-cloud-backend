@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from typing import Any
 
 from sqlalchemy import select
@@ -383,10 +384,13 @@ networks:
   synelia:
     name: synelia
 """
-    routage = f"""http:
+    routage = """http:
   routers:
+    # Le site d'accueil répond à tout nom que l'entrée envoie ici sans application dédiée : le
+    # nom provisoire, mais aussi le domaine du client, qui sinon rendait 404.
     site:
-      rule: "Host(`{domaine}`)"
+      rule: "PathPrefix(`/`)"
+      priority: 1
       entryPoints:
         - web
       service: site
@@ -514,7 +518,7 @@ def _contenus_bases(mdp_bases: dict[str, str] | None) -> dict[str, str]:
     - `bases/mariadb-init/01-root.sql` : garantit `root`@`localhost` ET `root`@`%` avec le
       mot de passe initial — sans lui, la rotation ne peut pas présumer l'existence des
       deux comptes selon les versions d'image ;
-    - `bases/redis.conf` : fichier de conf mono-usage (`requirepass` + bind boucle locale)
+    - `bases/redis.conf` : fichier de conf mono-usage (`requirepass`)
       — `CONFIG REWRITE` y persiste la rotation, et sa réécriture reste déterministe.
     Rien sans mots de passe (VM antérieures)."""
     if not mdp_bases:
@@ -528,9 +532,9 @@ def _contenus_bases(mdp_bases: dict[str, str] | None) -> dict[str, str]:
         "FLUSH PRIVILEGES;\n"
     )
     redis_conf = (
-        "bind 127.0.0.1\nport 6379\n"
-        f"requirepass {mdp_bases.get('redis', '')}\n"
-        "save ''\nappendonly no\n"
+        # Pas de `bind 127.0.0.1` : dans un conteneur, il ferme redis aux sites eux-mêmes. Le port
+        # n'est pas publié, seul le réseau Docker de la VM le joint.
+        f"port 6379\nrequirepass {mdp_bases.get('redis', '')}\nsave ''\nappendonly no\n"
     )
     return {
         f"{_RACINE_DOCKER}/bases/mariadb-init/01-root.sql": init_sql,
@@ -658,7 +662,7 @@ def sql_rotation_root(moteur: str, nouveau: str) -> list[str]:
 def commande_redis_rotation(ancien: str, nouveau: str) -> str:
     """Rotation `requirepass` Redis : runtime (`CONFIG SET` + `REWRITE` vers le fichier
     mono-usage) + réécriture déterministe du fichier (source au prochain boot)."""
-    conf = f"bind 127.0.0.1\\nport 6379\\nrequirepass {nouveau}\\nsave ''\\nappendonly no\\n"
+    conf = f"port 6379\\nrequirepass {nouveau}\\nsave ''\\nappendonly no\\n"
     return (
         f"cd {_RACINE_DOCKER} && "
         f"docker compose exec -T bases-redis redis-cli -a {_coquille(ancien)} "
@@ -955,6 +959,46 @@ async def derouter_hote(
         await vps_pve.hote_pve.retirer_route(ctx, f"{hebergement_id}_{cle}")
 
 
+async def publier_hote(ctx: Contexte, hebergement_id: str, hote: str) -> None:
+    """Ouvre `hote` sur l'entrée publique, au-delà du load balancer partagé."""
+    from synelia.modules.projets import entree_dev01
+
+    ip = None
+    if vps_pve.ici(await _secrets(ctx, hebergement_id)):
+        ip = (await zone_vps_secrets(ctx)).get("paas_vip")
+    await asyncio.to_thread(entree_dev01.publier_site_web, hote, ip)
+
+
+async def attendre_site(ctx: Contexte, site: m.SiteWeb) -> None:
+    """PrestaShop peut servir son accueil après une installation interrompue, sans compte
+    administrateur : son administration doit répondre aussi."""
+    chemins = [""]
+    if application_pour_site(site.type, site.hote) == "prestashop":
+        chemins.append(f"{dossier_admin_prestashop(site.id)}/")
+    await attendre_reponse(ctx, site.hebergementId, site.hote, *chemins)
+
+
+async def attendre_reponse(ctx: Contexte, hebergement_id: str, hote: str, *chemins: str) -> None:
+    """Attend que l'application réponde vraiment sur son VPS, à travers sa route Traefik. Dix
+    minutes : PrestaShop et Nextcloud s'installent au premier démarrage. Une page 4xx/5xx est
+    un échec : `docker compose up` réussit aussi quand l'application, elle, ne marche pas."""
+    vps = await acces_vps(ctx, hebergement_id)
+    commande = " && ".join(
+        f"curl -fsS -o /dev/null -m 20 -H {shlex.quote(f'Host: {hote}')} http://127.0.0.1/{chemin}"
+        for chemin in chemins or ("",)
+    )
+    for _ in range(60):
+        try:
+            await vps.executer(commande)
+            return
+        except Exception as exc:  # noqa: BLE001 — SSH, agent invité ou curl : on réessaie
+            dernier = str(exc)
+        await asyncio.sleep(10)
+    raise erreurs.amont_indisponible(
+        "hébergement", f"« {hote} » ne répond pas après son installation : {dernier[:200]}"
+    )
+
+
 def _ssh_encore_indisponible(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
@@ -1028,7 +1072,8 @@ def commande_export_base(moteur: str, base: str, mdp_root: str) -> str:
         )
     service, _ = _client_moteur(moteur)
     if moteur == "postgresql":
-        dump = f"pg_dump -U postgres {_coquille(base)}"
+        # `--clean` : l'import remplace une base déjà peuplée, comme les `DROP TABLE` de mysqldump.
+        dump = f"pg_dump -U postgres --clean --if-exists {_coquille(base)}"
         env = 'PGPASSWORD="$MDB_MDP"'
     else:
         binaire = "mariadb-dump" if moteur == "mariadb" else "mysqldump"
@@ -1065,11 +1110,12 @@ def commande_import_base(moteur: str, base: str, mdp_root: str) -> str:
         restore = f"psql -U postgres -v ON_ERROR_STOP=1 -d {_coquille(base)}"
     else:
         env = 'MYSQL_PWD="$MDB_MDP"'
+        binaire = "mariadb" if moteur == "mariadb" else "mysql"  # l'image mariadb n'a plus `mysql`
         creer = (
-            f"docker compose exec -T -e {env} {service} sh -c "
-            f"'CREATE DATABASE IF NOT EXISTS `{base}`' >/dev/null && "
+            f"docker compose exec -T -e {env} {service} {binaire} -uroot "
+            f"-e 'CREATE DATABASE IF NOT EXISTS `{base}`' && "
         )
-        restore = f"mysql -uroot {_coquille(base)}"
+        restore = f"{binaire} -uroot {_coquille(base)}"
     return (
         f"cd {_RACINE_DOCKER} && export MDB_MDP={_coquille(mdp_root)} && "
         f"{creer}base64 -d < {fichier} | "
@@ -1287,6 +1333,8 @@ def _compose_fichiers(comptes: list[dict[str, Any]]) -> str:
         services += f"""  sftp:
     image: atmoz/sftp:latest
     restart: unless-stopped
+    ulimits:
+      nofile: 65536  # au-delà, ce sshd passe des minutes à fermer des descripteurs
     ports:
       - "2222:22"
     volumes:
@@ -1751,10 +1799,10 @@ def construire_hebergement(ctx: Contexte, corps: m.HebergementCreation) -> m.Heb
         id=hid,
         orgId=ctx.org_id,
         domaine=corps.domaine,
-        domaineProvisoire=f"h-{hid[:8]}.cloud.dev01.ovh.smile.ci",
+        domaineProvisoire=f"h-{slug_court(hid)}.cloud.dev01.ovh.smile.ci",
         palier=corps.palier,
         serveur=m.Serveur(
-            nom=f"srv-{hid[:8]}",
+            nom=f"srv-{slug_court(hid)}",
             vcpu=specs_serveur_pour_palier(corps.palier)[0],
             ramGo=specs_serveur_pour_palier(corps.palier)[1],
             diskGo=specs_serveur_pour_palier(corps.palier)[2],
@@ -1826,9 +1874,7 @@ def construire_serveur_bases_moteur(
     )
 
 
-def construire_site(
-    ctx: Contexte, hebergement_id: str, creation: m.SiteWebCreation, preprod: bool = False
-) -> m.SiteWeb:
+def construire_site(ctx: Contexte, hebergement_id: str, creation: m.SiteWebCreation) -> m.SiteWeb:
     return m.SiteWeb(
         id=nouvel_id(),
         hebergementId=hebergement_id,
@@ -1844,11 +1890,10 @@ def construire_site(
         ),
         espaceMo=0.0,
         visitesMois=0,
-        preproduction=m.Preproduction(actif=True, hote=f"preprod.{creation.hote}")
-        if preprod
-        else None,
+        preproduction=None,
         majEnAttente=0,
-        securite=m.Securite(waf=False, bruteForce=True, scanMalware=True),
+        # Aucune de ces protections n'est installée sur les VM d'hébergement.
+        securite=m.Securite(waf=False, bruteForce=False, scanMalware=False),
         statut="installation",
     )
 
@@ -1874,7 +1919,7 @@ _APPLICATIONS_PHP = {
     "grav",
 }
 _APPS_HTTPS_ENTREE = frozenset(
-    {"wordpress", "matomo", "bookstack", "moodle", "opencart", "grav", "dolibarr"}
+    {"wordpress", "prestashop", "matomo", "bookstack", "moodle", "opencart", "grav", "dolibarr"}
 )
 
 
@@ -1893,6 +1938,35 @@ def _slug_site(site_id: str) -> str:
     corrigé ici en premier, réutilisé depuis par `projets.service` pour le même besoin sur
     une VM de projet en cible `vm`)."""
     return slug_court(site_id)
+
+
+def commande_dans_site(site_id: str, commande: str) -> str:
+    """Joue `commande` dans le conteneur de l'application (site ou drive)."""
+    return f"cd {_RACINE_SITES}/{site_id} && docker compose exec -T app-{_slug_site(site_id)} {commande}"
+
+
+def dossier_admin_prestashop(site_id: str) -> str:
+    """PrestaShop refuse de servir son administration sous `/admin` et renomme alors le dossier
+    au hasard : sans nom posé d'avance, personne ne saurait où se connecter."""
+    return f"admin-{_slug_site(site_id)}"
+
+
+async def compte_admin_site(ctx: Contexte, site: m.SiteWeb) -> dict[str, str] | None:
+    """Le compte administrateur né de l'installation (voir `construire_site_stack`). `None` quand
+    l'application fait créer ce compte à la première visite."""
+    utilisateur, chemin = {
+        "prestashop": (f"admin@{site.hote}", f"{dossier_admin_prestashop(site.id)}/"),
+        "dolibarr": ("admin", ""),
+        "moodle": ("admin", "login/index.php"),
+    }.get(application_pour_site(site.type, site.hote), (None, ""))
+    mdp = (await depot_sites.secrets(ctx, site.id)).get("mot_de_passe")
+    if not utilisateur or not mdp:
+        return None
+    return {
+        "utilisateur": utilisateur,
+        "motDePasse": mdp,
+        "url": f"https://{site.hote}/{chemin}",
+    }
 
 
 def _bookstack_app_key(secret: str) -> str:
@@ -2031,6 +2105,10 @@ def construire_site_stack(
       - DB_PASSWD={mot_de_passe}
       - PS_INSTALL_AUTO=1
       - PS_DOMAIN={hote}
+      - PS_ENABLE_SSL=1
+      - PS_LANGUAGE=fr
+      - PS_COUNTRY=ci
+      - PS_FOLDER_ADMIN={dossier_admin_prestashop(site_id)}
       - ADMIN_MAIL=admin@{hote}
       - ADMIN_PASSWD={mot_de_passe}
     volumes:
@@ -2702,7 +2780,12 @@ class ExecuteurSiteInstaller(Executeur):
         if index == 0:
             hebergement = await depot.obtenir(ctx, site.hebergementId)
             application = application_pour_site(site.type, site.hote)
-            mdp = jeton_opaque(16)
+            # Gardé avant de poser : une reprise qui en tirerait un autre laisserait la base et le
+            # compte administrateur avec un mot de passe que personne ne connaît.
+            mdp = (await depot_sites.secrets(ctx, site.id)).get("mot_de_passe") or jeton_opaque(16)
+            await depot_sites.definir_secrets(
+                ctx, site.id, {"application": application, "mot_de_passe": mdp}
+            )
             compose, routage, fichiers = construire_site_stack(
                 application, site.hote, site.phpVersion, mdp, site.id
             )
@@ -2710,12 +2793,13 @@ class ExecuteurSiteInstaller(Executeur):
             vps = await installer_stack(
                 ctx, hebergement, "site", site.id, compose, routage, fichiers
             )
-            await vps.executer(
-                f"chown -R 1000:1000 {_RACINE_SITES}/{site.id}/www 2>/dev/null || true"
-            )
-            await depot_sites.definir_secrets(
-                ctx, site.id, {"application": application, "mot_de_passe": mdp}
-            )
+            if fichiers:
+                # Seulement ce que nous écrivons (statique, PHP nu). WordPress, PrestaShop et les
+                # autres remplissent leur `www` au démarrage, en www-data : le leur reprendre
+                # pendant la copie leur ôterait le droit d'écrire.
+                await vps.executer(
+                    f"chown -R 1000:1000 {_RACINE_SITES}/{site.id}/www 2>/dev/null || true"
+                )
             c = dict(travail.contexte)
             c["application"] = application
             travail.contexte = c
@@ -2725,16 +2809,14 @@ class ExecuteurSiteInstaller(Executeur):
             await depot_sites.definir_secrets(ctx, site.id, {"lb_policy_id": policy_id})
             travail.contexte = {**travail.contexte, "lb_policy_id": policy_id}
             return f"Domaine {site.hote} routé sur le load balancer partagé"
+        if index == 3:
+            await attendre_site(ctx, site)
+            return f"{site.hote} répond"
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        from synelia.modules.projets import entree_dev01
-
         site = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        ip = None
-        if vps_pve.ici(await _secrets(ctx, site.hebergementId)):
-            ip = (await zone_vps_secrets(ctx)).get("paas_vip")
-        await asyncio.to_thread(entree_dev01.publier_site_web, site.hote, ip)
+        await publier_hote(ctx, site.hebergementId, site.hote)
         await depot_sites.definir_statut(ctx, site.id, "en_ligne")
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
@@ -2764,53 +2846,6 @@ class ExecuteurSiteSupprimer(Executeur):
 
         await asyncio.to_thread(entree_dev01.retirer, site.hote)
         await depot_sites.supprimer(ctx, site.id, logique=True)
-
-
-@executeur("site.analyse_securite")
-class ExecuteurSiteAnalyse(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(
-            ctx,
-            s.id,
-            s.model_copy(
-                update={"securite": m.Securite(waf=True, bruteForce=True, scanMalware=True)}
-            ),
-        )
-
-
-@executeur("site.preproduction")
-class ExecuteurSitePreproduction(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(
-            ctx,
-            s.id,
-            s.model_copy(
-                update={
-                    "preproduction": m.Preproduction(
-                        actif=True, hote=f"preprod.{s.hote}", derniereSync=maintenant()
-                    ),
-                    "statut": "en_ligne",
-                }
-            ),
-        )
-
-
-@executeur("site.mise_en_production")
-class ExecuteurSiteMiseEnProduction(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(
-            ctx, s.id, s.model_copy(update={"preproduction": None, "statut": "en_ligne"})
-        )
-
-
-@executeur("site.mise_a_jour")
-class ExecuteurSiteMiseAJour(Executeur):
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        s = await depot_sites.obtenir(ctx, travail.cible_id or "")
-        await depot_sites.remplacer(ctx, s.id, s.model_copy(update={"majEnAttente": 0}))
 
 
 @executeur("base.export")
@@ -2851,25 +2886,12 @@ class ExecuteurBaseImport(Executeur):
 @executeur("tache.execution")
 class ExecuteurTacheExecution(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        from synelia.modules.web_hebergement import taches
+
+        # La commande qui échoue n'est pas une panne : la tâche passe en « échec », le travail
+        # aboutit. Un serveur injoignable, lui, fait échouer le travail.
         t = await depot_taches.obtenir(ctx, travail.cible_id or "")
-        debut = maintenant()
-        statut = "ok"
-        try:
-            # Avant ce correctif : `t.commande` n'était jamais exécutée, la tâche se
-            # marquait `ok` sans que rien ne tourne réellement sur le VPS — faux succès
-            # silencieux. `executer_commande_vps` garde la même discipline que partout
-            # ailleurs (no-op simulé, 424 franc en réel si le VPS n'est pas joignable).
-            await executer_commande_vps(ctx, t.hebergementId, t.commande)
-        except Exception:  # noqa: BLE001 — une tâche cron qui échoue n'est pas une panne API
-            statut = "echec"
-        duree_s = max(1, int((maintenant() - debut).total_seconds()))
-        await depot_taches.remplacer(
-            ctx,
-            t.id,
-            t.model_copy(
-                update={"derniereExecution": maintenant(), "statut": statut, "dureeS": duree_s}
-            ),
-        )
+        await depot_taches.remplacer(ctx, t.id, await taches.executer(ctx, t))
 
 
 async def depot_enfants(ctx: Contexte, hebergement_id: str) -> None:

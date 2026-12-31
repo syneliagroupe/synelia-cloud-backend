@@ -7,6 +7,7 @@ from synelia_contract import modeles as m
 
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
+from synelia.deps.contexte import contexte
 from synelia.modules.pra import service
 from synelia.modules.pra.service import depot, exercices
 from synelia.travaux import demarrer_travail
@@ -98,12 +99,16 @@ async def supprimer_plan_pra(
     response_model_exclude_none=True,
 )
 async def basculer_pra(
-    praId: str, corps: m.DemandeBascule, ctx: Contexte = Depends(exige("dr.failover.real"))
+    praId: str, corps: m.DemandeBascule, ctx: Contexte = Depends(contexte)
 ) -> Any:  # noqa: N803
+    # Un exercice ne touche pas à la production : il ne demande pas le droit de la couper.
+    type_travail = "dr.failover.real" if corps.type == "reel" else "dr.failover.test"
+    ctx = await exige(type_travail)(ctx)
     plan = await depot.obtenir(ctx, praId)
     if corps.type == "reel":
         exiger_confirmation(plan.nom, corps.confirmation)
-    type_travail = "dr.failover.real" if corps.type == "reel" else "dr.failover.test"
+    else:
+        etapes = service.etapes_exercice(plan, corps.groupes)
     await journaliser(
         ctx,
         action="pra.bascule",
@@ -119,6 +124,7 @@ async def basculer_pra(
         cible_type="plan_pra",
         cible_id=plan.id,
         entree=corps.model_dump(mode="json", exclude_none=True),
+        etapes=None if corps.type == "reel" else etapes,
     )
 
 

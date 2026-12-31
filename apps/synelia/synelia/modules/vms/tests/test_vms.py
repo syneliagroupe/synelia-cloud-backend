@@ -1,6 +1,7 @@
 """Modules /vms : cycle de vie d'une machine virtuelle, services amont, instantanés, lot."""
 
 from synelia_fournisseurs.openstack import statut_nova
+from synelia_kernel import erreurs
 from synelia_testing import corriger_amont, sur_lab_reel
 
 
@@ -247,14 +248,195 @@ async def test_journaux_vm(client):
 async def test_materiel_vm(client):
     espace_id = await _espace_demo(client)
     vid = await _creer_vm(client, espace_id, "materiel")
-    corps = {"scsiControllers": 1, "nics": 2, "usb": True, "secureBoot": True}
+    corps = {"scsiControllers": 1, "nics": 2, "usb": False, "secureBoot": False}
     r = await client.put(f"/v1/vms/{vid}/materiel", json=corps)
     assert r.status_code == 202 and r.json()["statut"] == "done"
     r = await client.get(f"/v1/vms/{vid}")
-    assert r.json()["hardware"]["nics"] == 2 and r.json()["hardware"]["usb"] is True
-    corps2 = {"scsiControllers": 2, "nics": 2, "usb": True, "secureBoot": True}
-    r = await client.put(f"/v1/vms/{vid}/materiel", json=corps2)
-    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+    assert r.json()["hardware"] == corps
+    # Ce qu'aucun socle ne pose est refusé, jamais écrit sur la fiche.
+    for refuse in ({"scsiControllers": 2}, {"usb": True}, {"secureBoot": True}, {"vtpm": True}):
+        r = await client.put(f"/v1/vms/{vid}/materiel", json={**corps, **refuse})
+        assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte", refuse
+    r = await client.put(f"/v1/vms/{vid}/materiel", json={**corps, "nics": 9})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "validation"
+    assert (await client.get(f"/v1/vms/{vid}")).json()["hardware"] == corps
+
+
+async def test_site_de_la_vm_est_celui_de_son_espace(client):
+    espace_id = await _espace_demo(client)
+    corps = await _corps_vm(client, espace_id, "autre-site", site="GBM")
+    r = await client.post("/v1/vms", json=corps)
+    assert r.status_code == 422 and "site" in r.json()["champs"], r.text
+
+
+def _amont_refuse(*_a, **_k):
+    raise erreurs.amont_indisponible("hyperviseur", "Refus de la plateforme.")
+
+
+async def test_materiel_refuse_par_l_amont_laisse_la_fiche(client, monkeypatch):
+    from synelia.modules.vms import service as vms_service
+
+    vid = await _creer_vm(client, await _espace_demo(client), "materiel-refus")
+    corriger_amont(
+        monkeypatch, vms_service, "VmSimulee", "VmOpenStack", "cartes_reseau", _amont_refuse
+    )
+    corps = {"scsiControllers": 1, "nics": 3, "usb": False, "secureBoot": False}
+    r = await client.put(f"/v1/vms/{vid}/materiel", json=corps)
+    assert r.status_code == 202 and r.json()["statut"] == "failed"
+    assert "Refus de la plateforme" in r.json()["erreur"]["message"]
+    assert (await client.get(f"/v1/vms/{vid}")).json()["hardware"]["nics"] == 1
+
+
+async def _corps_vm(client, espace_id: str, nom: str, **autres) -> dict:
+    return {
+        "espaceId": espace_id,
+        "nom": nom,
+        "imageId": await _image_id(client),
+        "gabarit": await _gabarit_id(client),
+        **autres,
+    }
+
+
+async def _vm_nommee(client, nom: str) -> dict:
+    r = await client.get("/v1/vms", params={"parPage": 200})
+    return next(v for v in r.json()["donnees"] if v["nom"] == nom)
+
+
+async def _ips(client) -> list[dict]:
+    return (await client.get("/v1/ips", params={"parPage": 200})).json()["donnees"]
+
+
+async def test_ip_publique_a_la_creation_est_reservee_attachee_puis_rendue(client):
+    espace_id = await _espace_demo(client)
+    avant = {i["id"] for i in await _ips(client)}
+    materiel = {"scsiControllers": 1, "nics": 2, "usb": False, "secureBoot": False}
+    corps = await _corps_vm(
+        client, espace_id, "avec-ip", ipPubliqueDemandee=True, hardware=materiel
+    )
+    r = await client.post("/v1/vms", json={**corps, "hardware": {**materiel, "usb": True}})
+    assert r.status_code == 422
+    r = await client.post("/v1/vms", json=corps)
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+    vm = await _vm_nommee(client, "avec-ip")
+    assert vm["hardware"]["nics"] == 2
+    (ip,) = [i for i in await _ips(client) if i["id"] not in avant]
+    assert ip["attachedTo"] == vm["id"] and ip["attachedLabel"] == "avec-ip"
+    assert [i["adresse"] for i in vm["ips"] if i["type"] == "publique"] == [ip["adresse"]]
+    assert sum(i["type"] == "privee" for i in vm["ips"]) == 1
+
+    # Une seconde IP, réservée à part : elle survit à la machine, celle de la création non.
+    r = await client.post("/v1/ips", json={"espaceId": espace_id, "site": "ABJ"})
+    a_part = r.json()["id"]
+    r = await client.put(f"/v1/ips/{a_part}/attachement", json={"cibleId": vm["id"]})
+    assert r.status_code == 200, r.text
+    r = await client.delete(f"/v1/vms/{vm['id']}", params={"confirmation": "avec-ip"})
+    assert r.json()["statut"] == "done", r.text
+    restantes = {i["id"]: i for i in await _ips(client)}
+    assert ip["id"] not in restantes and not restantes[a_part].get("attachedTo")
+    await client.delete(f"/v1/ips/{a_part}", params={"confirmation": restantes[a_part]["adresse"]})
+
+
+async def test_ip_publique_refusee_par_l_amont_defait_la_creation(client, monkeypatch):
+    from synelia.modules.vms import service as vms_service
+    from synelia_fournisseurs.openstack import ReseauOpenStack
+    from synelia_fournisseurs.simule import ReseauSimule
+
+    detruits: list[str] = []
+    for cls in (vms_service.VmSimulee, vms_service.VmOpenStack):
+        origine = cls.supprimer
+        monkeypatch.setattr(
+            cls, "supprimer", lambda self, sid, o=origine: (detruits.append(sid), o(self, sid))[1]
+        )
+    espace_id = await _espace_demo(client)
+    avant = await _ips(client)
+    corps = await _corps_vm(client, espace_id, "ip-refusee", ipPubliqueDemandee=True)
+    with monkeypatch.context() as mp:
+        for cls in (ReseauSimule, ReseauOpenStack):
+            mp.setattr(cls, "associer_ip", _amont_refuse)
+        r = await client.post("/v1/vms", json=corps)
+    travail = r.json()
+    assert r.status_code == 202 and travail["statut"] == "rolled_back", r.text
+    assert len(set(detruits)) == 1 and await _ips(client) == avant
+    # La fiche reste, en erreur et sans adresse : relue, elle n'est pas prise pour une orpheline.
+    vm = await _vm_nommee(client, "ip-refusee")
+    vm = (await client.get(f"/v1/vms/{vm['id']}")).json()
+    assert vm["statut"] == "error" and vm["ips"] == []
+    # La relance refait tout, serveur compris.
+    r = await client.post(f"/v1/travaux/{travail['id']}/relance")
+    assert r.json()["statut"] == "done", r.text
+    vm = (await client.get(f"/v1/vms/{vm['id']}")).json()
+    assert vm["statut"] == "running" and {i["type"] for i in vm["ips"]} == {"privee", "publique"}
+
+
+async def test_adresse_privee_inconnue_puis_completee_et_fausse_publique_retiree(
+    client, monkeypatch
+):
+    from synelia.modules.vms import service as vms_service
+    from synelia_fournisseurs import vm as v
+
+    if sur_lab_reel():
+        import pytest
+
+        pytest.skip("le réel donne toujours l'adresse : cas Proxmox, joué sur le simulé")
+    monkeypatch.setattr(vms_service, "_ATTENTE_IP_S", 0)
+    creer = vms_service.VmSimulee.creer
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            vms_service.VmSimulee,
+            "creer",
+            lambda self, spec: v.VmAmont(creer(self, spec).id, v.StatutVm.en_marche, None),
+        )
+        mp.setattr(vms_service.VmSimulee, "ip_privee", lambda self, sid: None)
+        vid = await _creer_vm(client, await _espace_demo(client), "sans-ip")
+        r = await client.get(f"/v1/vms/{vid}")
+        assert r.json()["statut"] == "running" and r.json()["ips"] == []
+
+    # Fiche d'avant : une adresse publique calculée, qu'aucune réservation ne porte.
+    from synelia_db.modeles import Ressource
+    from synelia_db.session import fabrique
+
+    async with fabrique()() as s:
+        ligne = await s.get(Ressource, vid)
+        fausse = {"adresse": "196.202.7.7", "type": "publique"}
+        ligne.donnees = {**ligne.donnees, "ips": [fausse]}
+        await s.commit()
+    ips = (await client.get(f"/v1/vms/{vid}")).json()["ips"]
+    assert [i["type"] for i in ips] == ["privee"] and ips[0]["adresse"].startswith("10.0.0.")
+
+
+async def test_lot_interrompu_detruit_les_serveurs_deja_crees(client, monkeypatch):
+    from synelia.modules.vms import service as vms_service
+
+    espace_id = await _espace_demo(client)
+    crees, detruits = [], []
+    for cls in (vms_service.VmSimulee, vms_service.VmOpenStack):
+        creer = cls.creer
+
+        def _creer(self, spec, o=creer):
+            if crees:
+                _amont_refuse()
+            srv = o(self, spec)
+            crees.append(srv.id)
+            return srv
+
+        supprimer = cls.supprimer
+        monkeypatch.setattr(cls, "creer", _creer)
+        monkeypatch.setattr(
+            cls, "supprimer", lambda self, sid, o=supprimer: (detruits.append(sid), o(self, sid))[1]
+        )
+    r = await client.get("/v1/catalogue/gabarits")
+    g = r.json()[0] if isinstance(r.json(), list) else r.json()["donnees"][0]
+    machine = {
+        "nom": "lot-coupe",
+        "quantite": 2,
+        "imageId": await _image_id(client),
+        "vcpu": g["vcpu"],
+        "ramGo": g["ramGo"],
+        "diskGo": g["diskGo"],
+    }
+    r = await client.post("/v1/vms/lot", json={"espaceId": espace_id, "machines": [machine]})
+    assert r.status_code == 202 and r.json()["statut"] == "rolled_back", r.text
+    assert crees and set(detruits) == set(crees)  # la suppression est idempotente
 
 
 async def test_metriques_vm(client):
@@ -303,10 +485,6 @@ def test_migrer_sans_second_hote_echoue_franchement():
 
     class _ConnexionUnSeulHote:
         class compute:
-            @staticmethod
-            def get_server(serveur_id):
-                return SimpleNamespace(compute_host="seul-hote", hypervisor_hostname=None)
-
             @staticmethod
             def hypervisors():
                 return [SimpleNamespace(name="seul-hote")]
@@ -386,15 +564,72 @@ async def test_lot_vms(client):
     assert "compose-web1" in noms and "compose-web2" in noms
 
 
+async def test_lot_refus(client, monkeypatch):
+    """Ce que le lot ne sait pas faire se refuse, et le réseau choisi part sous son nom amont."""
+    espace_id, image_id = await _espace_demo(client), await _image_id(client)
+    base = {"imageId": image_id, "vcpu": 1, "ramGo": 2, "diskGo": 20}
+
+    async def lot(*machines, **commun):
+        corps = {"espaceId": espace_id, "machines": [base | mac for mac in machines], **commun}
+        return await client.post("/v1/vms/lot", json=corps)
+
+    r = await lot({"nom": "a"}, antiAffinite=True)
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+    r = await lot({"nom": "a", "logicielsPreinstalles": ["Nginx"]})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+    assert (await lot({"nom": "a"}, reseauId="ailleurs")).status_code == 422
+    assert (await lot({"nom": "a", "quantite": 2}, {"nom": "a1"})).status_code == 422
+
+    r = await client.post(
+        "/v1/reseaux", json={"espaceId": espace_id, "nom": "lot-net", "cidr": "10.77.0.0/24"}
+    )
+    from synelia.modules.vms import service
+
+    demandes = []
+    creer = service.VmSimulee.creer
+    monkeypatch.setattr(
+        service.VmSimulee, "creer", lambda self, spec: demandes.append(spec) or creer(self, spec)
+    )
+    assert (await lot({"nom": "a", "role": "web"}, reseauId=r.json()["id"])).status_code == 202
+    assert demandes[0].reseau_id.startswith("net-")
+    assert (await lot({"nom": "a"})).status_code == 409  # le nom est pris
+
+
+async def test_supprimer_une_vm_supprime_ses_instantanes(client, monkeypatch):
+    """Constaté sur un vrai OpenStack : l'image Glance survivait à la machine, introuvable."""
+    from synelia.modules.vms import service as vms_service
+
+    supprimees = []
+    corriger_amont(
+        monkeypatch,
+        vms_service,
+        "VmSimulee",
+        "VmOpenStack",
+        "supprimer_instantane",
+        lambda self, vm, i: supprimees.append(i),
+    )
+    vid = await _creer_vm(client, await _espace_demo(client), "ephemere")
+    r = await client.post(f"/v1/vms/{vid}/instantanes", json={"nom": "s"})
+    assert r.status_code == 202, r.text
+    r = await client.delete(f"/v1/vms/{vid}", params={"confirmation": "ephemere"})
+    assert r.status_code == 202, r.text
+    assert len(supprimees) == 1
+
+
 async def test_instantanes_vm(client):
     espace_id = await _espace_demo(client)
     vid = await _creer_vm(client, espace_id, "instantane")
     r = await client.post(f"/v1/vms/{vid}/instantanes", json={"nom": "snap-1", "avecMemoire": True})
+    assert r.status_code == 422 and r.json()["erreur"]["code"] == "non_porte"
+    r = await client.post(f"/v1/vms/{vid}/instantanes", json={"nom": "snap-1"})
     assert r.status_code == 202 and r.json()["statut"] == "done"
     r = await client.get(f"/v1/vms/{vid}/instantanes")
     assert r.status_code == 200
     snap = r.json()[0]
-    assert snap["nom"] == "snap-1"
+    vm = (await client.get(f"/v1/vms/{vid}")).json()
+    assert snap["nom"] == "snap-1" and snap["avecMemoire"] is False
+    if not sur_lab_reel():  # le simulé rend la taille du disque ; Glance, celle de l'image
+        assert snap["tailleGo"] == vm["diskGo"]
     snap_id = snap["id"]
     r = await client.post(
         f"/v1/vms/{vid}/instantanes/{snap_id}", params={"confirmation": "mauvais"}

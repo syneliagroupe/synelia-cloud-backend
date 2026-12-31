@@ -88,6 +88,12 @@ async def amorcer() -> bool:
         await semer_catalogue_reel(s)
         await s.flush()
 
+        from synelia.modules.admin.service import semer_socle_par_defaut
+        from synelia.modules.espaces.service import _ctx_amorcage_plateforme
+
+        await semer_socle_par_defaut(_ctx_amorcage_plateforme(s))
+        await s.flush()
+
         # Espace Cloud « plateforme » de la zone VPS partagée (réseau + LB Octavia public) :
         # même précédent, indépendant de SYNELIA_SEED_DEMO — cf. `espaces.service.semer_zone_vps`.
         # Exception connue et acceptée : sur un environnement neuf (jamais le cas sur dev01, la

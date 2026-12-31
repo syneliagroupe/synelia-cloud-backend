@@ -10,19 +10,18 @@ from synelia_contract import modeles as m
 from synelia_contract.rbac import permissions_effectives
 from synelia_db.modeles import Organisation, SessionAuth, Utilisateur
 from synelia_kernel import erreurs
-from synelia_kernel.chiffrement import chiffrer, dechiffrer
+from synelia_kernel.chiffrement import dechiffrer
 from synelia_kernel.dates import maintenant
-from synelia_kernel.ids import jeton_opaque, nouvel_id
+from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Ctx
+from synelia.deps.contexte import exiger_acces_temporaire, verifier_mfa_organisation
 from synelia.modules.auth import service as auth
 from synelia.modules.compte import cles_ssh
 from synelia.securite import (
     hacher_mot_de_passe,
-    nouveau_secret_totp,
-    uri_totp,
-    verifier_mot_de_passe,
+    politiques_securite,
     verifier_totp,
 )
 
@@ -94,7 +93,12 @@ async def choisir_organisation_active(ctx: Ctx, corps: m.MoiOrganisationActivePu
         # quelle organisation cliente), mais un identifiant inexistant filait quand même
         # jusqu'à l'insertion de la session, où la RLS Postgres le refusait en 500 brut.
         raise erreurs.validation("Organisation introuvable.", {"orgId": "inconnue"})
-    if corps.memoriser:
+    await verifier_mfa_organisation(ctx.session, p, corps.orgId)
+    await exiger_acces_temporaire(ctx.session, p, corps.orgId)
+    # Un client ouvert le temps d'un accès ne devient pas l'organisation des prochaines connexions.
+    if corps.memoriser and (
+        corps.orgId in p.roles_par_org or not ctx.reglages.acces_temporaire_requis
+    ):
         u.org_active_id = corps.orgId
     rep = await auth.ouvrir_session(
         ctx.session, u, ip=ctx.ip, user_agent=ctx.entete("user-agent"), org_id=corps.orgId
@@ -130,11 +134,18 @@ async def modifier_mes_preferences(ctx: Ctx, corps: m.Preferences) -> Any:
 @router.put("/mot-de-passe", response_model=m.MoiMotDePassePutResponse)
 async def changer_mon_mot_de_passe(ctx: Ctx, corps: m.MoiMotDePassePutRequest) -> Any:
     u = await _moi(ctx)
-    if not verifier_mot_de_passe(corps.actuel.get_secret_value(), u.mot_de_passe_hash):
+    if not await auth.verifier_mdp_limite(ctx, u, u.email, corps.actuel.get_secret_value()):
         raise erreurs.validation("Mot de passe actuel incorrect.", {"actuel": "incorrect"})
     if len(corps.nouveau.get_secret_value()) < 8:
         raise erreurs.validation("Mot de passe trop court.", {"nouveau": "8 caractères minimum"})
     u.mot_de_passe_hash = hacher_mot_de_passe(corps.nouveau.get_secret_value())
+    # Changer de mot de passe ferme les autres appareils ; celui-ci garde sa session.
+    courante = await ctx.session.get(SessionAuth, ctx.principal.session_id or "")
+    await auth.revoquer_sessions(
+        ctx.session,
+        SessionAuth.utilisateur_id == u.id,
+        SessionAuth.famille != (courante.famille if courante else ""),
+    )
     await journaliser(
         ctx, action="compte.mot_de_passe_change", cible_type="utilisateur", cible_id=u.id
     )
@@ -151,39 +162,12 @@ async def activer_mon_mfa(ctx: Ctx, corps: m.MoiMfaPostRequest) -> Any:
     if corps.methode != "totp":
         raise erreurs.non_porte("Seule la méthode TOTP est disponible pour l'instant.")
     u = await _moi(ctx)
-    secret = nouveau_secret_totp()
-    codes = [jeton_opaque(6)[:10] for _ in range(8)]
-    hachages = [hacher_mot_de_passe(c) for c in codes]
-    rep = {"secret": secret, "urlOtpauth": uri_totp(secret, u.email), "codesSecours": codes}
+    rep = auth.preparer_mfa(u)
     if corps.avecConfirmation:
-        # En attente dans `preferences` : ni la connexion ni un second facteur déjà actif ne
-        # changent avant `/moi/mfa/confirmation`.
-        u.preferences = {
-            **(u.preferences or {}),
-            "mfa_en_attente": {
-                "secret_chiffre": chiffrer(secret),
-                "codes_secours_hash": hachages,
-            },
-        }
         return {**rep, "aConfirmer": True}
     # Client d'avant la confirmation : il annonce « activée » dès cette réponse.
-    await _activer_mfa(ctx, u, chiffrer(secret), hachages)
+    await auth.activer_mfa(ctx, u)
     return rep
-
-
-async def _activer_mfa(ctx, u: Utilisateur, secret_chiffre: str, hachages: list[str]) -> None:
-    u.mfa_secret_chiffre = secret_chiffre
-    u.mfa_active = True
-    u.preferences = {**_sans_mfa(u), "codes_secours_hash": hachages}
-    await journaliser(ctx, action="compte.mfa_activee", cible_type="utilisateur", cible_id=u.id)
-
-
-def _sans_mfa(u: Utilisateur) -> dict[str, Any]:
-    return {
-        k: v
-        for k, v in (u.preferences or {}).items()
-        if k not in ("mfa_en_attente", "codes_secours_hash")
-    }
 
 
 @router.post("/mfa/confirmation", status_code=status.HTTP_204_NO_CONTENT)
@@ -196,7 +180,7 @@ async def confirmer_mon_mfa(ctx: Ctx, corps: m.MoiMfaConfirmationPostRequest) ->
         raise erreurs.validation(
             "Code invalide.", {"code": "Le code à six chiffres ne correspond pas."}
         )
-    await _activer_mfa(ctx, u, attente["secret_chiffre"], attente["codes_secours_hash"])
+    await auth.activer_mfa(ctx, u)
     return Response(status_code=204)
 
 
@@ -205,9 +189,15 @@ async def desactiver_mon_mfa(ctx: Ctx) -> Response:
     u = await _moi(ctx)
     if not u.mfa_active:
         raise erreurs.conflit("Le MFA n'est pas activé.", code="mfa_inactif")
+    for a in await auth.appartenances(ctx.session, u):
+        o = await ctx.session.get(Organisation, a["orgId"])
+        if politiques_securite(o.politiques if o else None)["mfa"].get("obligatoire"):
+            raise erreurs.conflit(
+                f"{a['nom']} impose le second facteur à ses membres.", code="mfa_obligatoire"
+            )
     u.mfa_active = False
     u.mfa_secret_chiffre = None
-    u.preferences = _sans_mfa(u)
+    u.preferences = auth.sans_mfa(u)
     await journaliser(ctx, action="compte.mfa_desactivee", cible_type="utilisateur", cible_id=u.id)
     return Response(status_code=204)
 
@@ -335,6 +325,7 @@ async def lister_mes_sessions(ctx: Ctx) -> Any:
             .where(
                 SessionAuth.utilisateur_id == u.id,
                 SessionAuth.revoquee_le.is_(None),
+                SessionAuth.mfa_validee.is_(True),
                 SessionAuth.expire_le > maintenant(),
             )
             .order_by(SessionAuth.cree_le.desc())

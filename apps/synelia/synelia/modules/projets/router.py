@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Response, status
 from synelia_contract import modeles as m
@@ -9,6 +9,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
+from synelia import cibles, cron
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
@@ -17,6 +18,7 @@ from synelia.modules.facturation.metrologie import mensuel
 from synelia.modules.modeles import service as modeles_service
 from synelia.modules.observabilite.mesures import series_ressource
 from synelia.modules.projets import hote_pve
+from synelia.modules.projets import installation as inst
 from synelia.modules.projets import service as s
 from synelia.travaux import demarrer_travail
 
@@ -46,7 +48,10 @@ def _mot_de_passe() -> str:
     return jeton_opaque(16)
 
 
-def _cout(ressources: m.Ressources) -> int:
+def _cout(projet: m.Projet, ressources: m.Ressources) -> int:
+    """Sur une VM dédiée, c'est la machine qui se paie : ses services n'ajoutent rien."""
+    if projet.cible == "vm":
+        return 0
     return mensuel(ressources.cpu, ressources.ramMo / 1024, ressources.diskGo)
 
 
@@ -64,16 +69,29 @@ def _sans_secrets(p: m.Projet) -> m.Projet:
     )
 
 
+async def _a_lire(ctx: Contexte, p: m.Projet) -> m.Projet:
+    """Sans ses secrets, avec le prix de sa machine dédiée : ses services, eux, sont à 0."""
+    machine = await s.machine_projet(ctx, p)
+    return _sans_secrets(p).model_copy(
+        update={"coutMachine": mensuel(*machine) if machine else None}
+    )
+
+
 @router_projets.get("/synthese", response_model=m.SyntheseProjets, response_model_exclude_none=True)
 async def obtenir_synthese_projets(ctx: Contexte = Depends(exige(None))) -> Any:
     projets = await s.depot_projet.tous(ctx)
     services = []
+    cout = 0
     for p in projets:
-        services += await s.depot_service.tous(ctx, parent_id=p.id)
+        du_projet = await s.depot_service.tous(ctx, parent_id=p.id)
+        services += du_projet
+        if p.cible != "vm":
+            cout += sum(x.coutMensuel or 0 for x in du_projet)
+        elif machine := await s.machine_projet(ctx, p):
+            cout += mensuel(*machine)
     domaines = await s.depot_domaine.tous(ctx)
     en_echec = len([x for x in services if x.statut == "failed"])
     a_verifier = len([d for d in domaines if d.certificat.etat != "actif"])
-    cout = sum(x.coutMensuel or 0 for x in services)
     return m.SyntheseProjets(
         projets=len(projets),
         services=len(services),
@@ -103,7 +121,7 @@ async def lister_projets(
     )
     # Masqués avant la recherche et le tri : leur résultat ne doit rien dire des valeurs.
     return filtrer_trier_paginer(
-        [_sans_secrets(p) for p in projets],
+        [await _a_lire(ctx, p) for p in projets],
         page,
         champs_recherche=s.depot_projet.champs_recherche,
         tri_defaut="nom",
@@ -157,7 +175,7 @@ async def creer_projet(
 async def obtenir_projet(
     projetId: str, ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True))
 ) -> Any:  # noqa: N803
-    return _sans_secrets(await s.depot_projet.obtenir(ctx, projetId))
+    return await _a_lire(ctx, await s.depot_projet.obtenir(ctx, projetId))
 
 
 @router_projets.patch("/{projetId}", response_model=m.Projet, response_model_exclude_none=True)
@@ -184,7 +202,7 @@ async def modifier_projet(
     await journaliser(
         ctx, action="projet.modification", cible_type="projet", cible_id=projetId, cible=p.nom
     )
-    return _sans_secrets(await s.depot_projet.obtenir(ctx, projetId))
+    return await _a_lire(ctx, await s.depot_projet.obtenir(ctx, projetId))
 
 
 @router_projets.delete(
@@ -226,7 +244,8 @@ def _source(projet: m.Projet, from_: m.Source2 | None) -> m.Source1 | None:
 def _cron(from_: m.Cron1 | None) -> m.Cron | None:
     if from_ is None:
         return None
-    return m.Cron(expression=from_.expression, commande=from_.commande)
+    expression = cron.normaliser(from_.expression) if from_.expression else None
+    return m.Cron(expression=expression, commande=from_.commande or None)
 
 
 def _file(from_: m.File1 | None) -> m.File | None:
@@ -265,27 +284,149 @@ def _refuser_exposition(corps: m.ServiceProjetCreation) -> None:
         )
 
 
-async def _ressources(
-    corps: m.ServiceProjetCreation, modele: m.ModeleApplicatif | None, site: Literal["ABJ", "GBM"]
-) -> tuple[m.Ressources, m.Emplacement1]:
+def _ressources(corps: m.ServiceProjetCreation, modele: m.ModeleApplicatif | None) -> m.Ressources:
     if corps.ressources and corps.ressources.cpu:
-        ressources = m.Ressources(
+        return m.Ressources(
             cpu=corps.ressources.cpu,
             ramMo=corps.ressources.ramMo or 512,
             diskGo=corps.ressources.diskGo or 10,
         )
-    elif modele:
-        ressources = m.Ressources(
+    if modele:
+        return m.Ressources(
             cpu=modele.ressources.cpu,
             ramMo=modele.ressources.ramMo,
             diskGo=modele.ressources.diskGo,
         )
-    else:
-        ressources = m.Ressources(cpu=0.5, ramMo=512, diskGo=10)
-    emplacement = m.Emplacement1(
-        site=site, backend="openstack-abj" if site == "ABJ" else "openstack-gbm"
+    return m.Ressources(cpu=0.5, ramMo=512, diskGo=10)
+
+
+async def _emplacement(ctx: Contexte, projet: m.Projet) -> m.Emplacement1:
+    """Où le projet s'exécute vraiment : la zone applicative partagée, pas l'Espace auquel il est
+    rattaché, qui peut être sur un autre site ou un autre socle."""
+    zone = ctx.reglages.vps_zone_espace_id if projet.cible == "vm" else None
+    b = await cibles.backend_de_l_espace(ctx, zone) if zone else None
+    b = b or await cibles.depot_backend.trouver(ctx, cibles.BACKEND_PAR_DEFAUT)
+    return m.Emplacement1(site=b.site if b else "ABJ", backend=b.code if b else "openstack-abj")
+
+
+async def _controler_modele(
+    ctx: Contexte, projet: m.Projet, corps: m.ServiceProjetCreation, modele: inst.Modele
+) -> None:
+    """Tout refus tombe avant la création de quoi que ce soit."""
+    if modele.vm_dediee and projet.cible != "vm":
+        raise erreurs.non_porte(
+            "Ce modèle demande plusieurs gigaoctets de mémoire pour lui seul : installez-le dans "
+            "un projet hébergé sur une VM dédiée."
+        )
+    if modele.image is None and _source(projet, corps.source) is None:
+        raise erreurs.validation(
+            "Ce modèle attend votre code : indiquez un dépôt Git public avec un Dockerfile, ou "
+            "une image déjà construite.",
+            {"source": "Obligatoire pour ce modèle."},
+        )
+    if modele.base:
+        await s.depot_service.exiger_nom_libre(ctx, _nom_compagne(corps), parent_id=projet.id)
+
+
+def _nom_compagne(corps: m.ServiceProjetCreation) -> str:
+    return f"{corps.nom}-db"
+
+
+async def _inscrire_base(
+    ctx: Contexte,
+    projet: m.Projet,
+    corps: m.ServiceProjetCreation,
+    ressources: m.Ressources,
+    emplacement: m.Emplacement1,
+    ident: str | None = None,
+) -> tuple[m.ServiceProjet, str]:
+    """La fiche d'une base et ses accès, sans la démarrer ; rend aussi son mot de passe."""
+    moteur, mdp, service_id = corps.moteur, _mot_de_passe(), nouvel_id()
+    version = corps.version or inst.VERSIONS.get(moteur or "")
+    port = s.MOTEUR_PORT.get(moteur or "", 5432)
+    utilisateur, nom_base = ident or s.utilisateur_base(corps.nom), ident or corps.nom
+    service = m.ServiceProjet(
+        id=service_id,
+        projetId=projet.id,
+        nom=corps.nom,
+        type="base",
+        environnement=corps.environnement,
+        statut="building",
+        ressources=ressources,
+        emplacement=emplacement,
+        derniereMaj=maintenant(),
+        coutMensuel=_cout(projet, ressources),
+        sieges=m.Sieges(attribues=0, souscrits=0),
+        source=_source(projet, corps.source),
+        portConteneur=corps.portConteneur or (port if moteur else PORT_DEFAUT),
+        moteur=moteur,
+        version=version,
+        exposeExterne=corps.exposeExterne,
     )
-    return ressources, emplacement
+    secrets = {"motDePasse": mdp, "utilisateur": utilisateur, "base": nom_base}
+    if moteur and version:
+        hote = s.hote_interne(service, projet)
+        # Redis n'a pas de base nommée ni de compte propre : `default` porte le mot de passe.
+        if moteur == "redis":
+            secrets |= {"utilisateur": "default", "base": ""}
+        service.base = m.Base1(
+            nom=nom_base, utilisateur=secrets["utilisateur"], hoteInterne=hote, port=port
+        )
+        secrets["uri"] = inst.uri_base(moteur, utilisateur, mdp, hote, port, nom_base)
+        secrets["recette"] = inst.recette_base(moteur, version, mdp).json()
+    await s.depot_service.creer(ctx, service, parent_id=projet.id, secrets=secrets)
+    return service, mdp
+
+
+async def _inscrire_modele(
+    ctx: Contexte,
+    projet: m.Projet,
+    corps: m.ServiceProjetCreation,
+    service: m.ServiceProjet,
+    modele: inst.Modele,
+) -> dict[str, str]:
+    """La base du modèle et ses variables. Rend les secrets du service."""
+    # Au moins un chiffre et une majuscule : Metabase l'exige.
+    mdp = f"{_mot_de_passe()}A1"
+    base, base_mdp = None, ""
+    if modele.base:
+        base, base_mdp = await _inscrire_base(
+            ctx,
+            projet,
+            m.ServiceProjetCreation(
+                nom=_nom_compagne(corps),
+                type="base",
+                environnement=corps.environnement,
+                moteur=modele.base[0],  # type: ignore[arg-type]
+                version=modele.base[1],
+            ),
+            inst.BASE_COMPAGNE,
+            service.emplacement,
+            inst.IDENT_BASE,
+        )
+    email = (ctx.principal.email if ctx.principal else None) or "admin@example.com"
+    acces = inst.Acces(
+        email=email,
+        mot_de_passe=mdp,
+        port=service.portConteneur or PORT_DEFAUT,
+        url=f"https://{s.domaine_service_vm(service.id)}"
+        if projet.cible in s.CIBLES_DOCKER
+        else None,
+        base_hote=s.hote_interne(base, projet) if base else "",
+        base_mdp=base_mdp,
+    )
+    variables = inst.variables_modele(modele, acces)
+    secrets = {
+        "recette": modele.recette.json(),
+        "variables": s.serialiser_variables(variables),
+        "base_compagne": base.id if base else "",
+    }
+    if modele.compte:
+        secrets |= {
+            "motDePasse": mdp,
+            "utilisateur": email if modele.compte == "email" else modele.compte,
+        }
+    return secrets
 
 
 @router_projets.post(
@@ -299,85 +440,56 @@ async def creer_service_projet(
 ) -> Any:  # noqa: N803
     projet = await _projet(ctx, projetId)
     _refuser_exposition(corps)
+    if corps.type == "cron" and not (corps.cron and corps.cron.expression):
+        raise erreurs.validation(
+            "Une tâche planifiée demande une expression cron.", champs={"cron.expression": "requis"}
+        )
     await s.depot_service.exiger_nom_libre(ctx, corps.nom, parent_id=projetId)
-    espace = await Depot("espace", m.EspaceCloud).obtenir(ctx, projet.espaceId)
-    site: Literal["ABJ", "GBM"] = "ABJ" if espace.site == "ABJ" else "GBM"
-    modele = await modeles_service.obtenir(ctx, corps.modeleSlug) if corps.modeleSlug else None
-    ressources, emplacement = await _ressources(corps, modele, site)
-    port = (
-        corps.portConteneur
-        or (
-            next((pt.conteneur for pt in modele.ports if pt.protocole == "http"), None)
-            if modele
-            else None
+    fiche = await modeles_service.obtenir(ctx, corps.modeleSlug) if corps.modeleSlug else None
+    modele = inst.MODELES.get(corps.modeleSlug or "")
+    ressources, emplacement = _ressources(corps, fiche), await _emplacement(ctx, projet)
+    if modele:
+        await _controler_modele(ctx, projet, corps, modele)
+        await s.exiger_place(ctx, projet, ressources)
+    if corps.type == "base" and not modele:
+        service, _ = await _inscrire_base(ctx, projet, corps, ressources, emplacement)
+    else:
+        if modele and modele.base:
+            ressources = inst.part_application(ressources)
+        port = (
+            next((x.conteneur for x in fiche.ports if x.protocole == "http"), None) if fiche else 0
         )
-        or (s.MOTEUR_PORT.get(corps.moteur or "") if corps.type == "base" else None)
-        or PORT_DEFAUT
-    )
-    service_id = nouvel_id()
-    service = m.ServiceProjet(
-        id=service_id,
-        projetId=projetId,
-        nom=corps.nom,
-        type=corps.type,
-        environnement=corps.environnement,
-        statut="building",
-        ressources=ressources,
-        emplacement=emplacement,
-        derniereMaj=maintenant(),
-        coutMensuel=_cout(ressources),
-        modeleSlug=corps.modeleSlug,
-        sieges=m.Sieges(attribues=0, souscrits=0),
-        source=_source(projet, corps.source),
-        portConteneur=port,
-        moteur=corps.moteur,
-        version=corps.version or (modele.version if modele else None),
-        base=m.Base1(
+        image = modele.image if modele else None
+        service = m.ServiceProjet(
+            id=nouvel_id(),
+            projetId=projetId,
             nom=corps.nom,
-            utilisateur=s.utilisateur_base(corps.nom),
-            hoteInterne=s.hote_interne(
-                m.ServiceProjet(
-                    id=service_id,
-                    projetId=projetId,
-                    nom=corps.nom,
-                    type=corps.type,
-                    environnement=corps.environnement,
-                    statut="building",
-                    ressources=ressources,
-                    emplacement=emplacement,
-                    derniereMaj=maintenant(),
-                    coutMensuel=0,
-                ),
-                projet,
-            ),
-            port=s.MOTEUR_PORT.get(corps.moteur or "", 5432),
+            type="application" if modele else corps.type,
+            environnement=corps.environnement,
+            statut="building",
+            ressources=ressources,
+            emplacement=emplacement,
+            derniereMaj=maintenant(),
+            coutMensuel=_cout(projet, ressources),
+            modeleSlug=corps.modeleSlug,
+            sieges=m.Sieges(attribues=0, souscrits=0),
+            source=m.Source1(type="image", ref=image) if image else _source(projet, corps.source),
+            portConteneur=(port if image else corps.portConteneur or port) or PORT_DEFAUT,
+            moteur=corps.moteur,
+            version=fiche.version if fiche and image else corps.version,
+            exposeExterne=corps.exposeExterne,
+            cron=_cron(corps.cron),
+            file=_file(corps.file),
         )
-        if corps.type == "base" and corps.moteur
-        else None,
-        exposeExterne=corps.exposeExterne,
-        cron=_cron(corps.cron),
-        file=_file(corps.file),
-    )
-    secrets = {"motDePasse": _mot_de_passe()}
-    if corps.type == "base":
-        utilisateur_bd = s.utilisateur_base(corps.nom)
-        secrets.update(
-            {
-                "utilisateur": utilisateur_bd,
-                "base": corps.nom,
-                "uri": f"{corps.moteur or 'postgresql'}://{utilisateur_bd}:{secrets['motDePasse']}@{service.base.hoteInterne}:{service.base.port}/{corps.nom}"
-                if service.base
-                else "",
-            }
-        )
-    await s.depot_service.creer(ctx, service, parent_id=projetId, secrets=secrets)
+        secrets = await _inscrire_modele(ctx, projet, corps, service, modele) if modele else {}
+        await s.depot_service.creer(ctx, service, parent_id=projetId, secrets=secrets)
     if corps.variables:
-        await s.definir_variables_service(ctx, service_id, corps.variables)
+        await s.definir_variables_service(ctx, service.id, corps.variables)
     await journaliser(
         ctx,
         action="service.creation",
         cible_type="projet_service",
-        cible_id=service_id,
+        cible_id=service.id,
         cible=corps.nom,
     )
     return await demarrer_travail(
@@ -385,7 +497,7 @@ async def creer_service_projet(
         "projet_service.create",
         corps.nom,
         cible_type="projet_service",
-        cible_id=service_id,
+        cible_id=service.id,
         entree=corps.model_dump(mode="json"),
         etapes=[
             {"nom": "Construire l'image", "dureeS": 5},
@@ -403,8 +515,14 @@ async def creer_service_projet(
 async def obtenir_service_projet(
     projetId: str, serviceId: str, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
-    await _projet(ctx, projetId)
-    return await s.depot_service.obtenir(ctx, serviceId)
+    projet = await _projet(ctx, projetId)
+    svc = await s.depot_service.obtenir(ctx, serviceId)
+    if svc.type != "cron":
+        return svc
+    try:
+        return svc.model_copy(update={"cron": await s.etat_cron(ctx, svc, projet)})
+    except erreurs.AppError:
+        return svc  # hôte injoignable : la fiche reste lisible, sans dernière exécution
 
 
 @router_projets.patch(
@@ -421,6 +539,7 @@ async def modifier_service_projet(
     projet = await _projet(ctx, projetId)
     svc = await s.depot_service.obtenir(ctx, serviceId)
     _refuser_exposition(corps)
+    inst.verifier_changement_base(svc, corps.moteur, corps.version)
     changements: dict[str, Any] = {}
     if corps.nom and corps.nom != svc.nom:
         await s.depot_service.exiger_nom_libre(ctx, corps.nom, parent_id=projetId)
@@ -432,7 +551,7 @@ async def modifier_service_projet(
             diskGo=corps.ressources.diskGo or svc.ressources.diskGo,
         )
         changements["ressources"] = ressources
-        changements["coutMensuel"] = _cout(ressources)
+        changements["coutMensuel"] = _cout(projet, ressources)
     if corps.source is not None:
         source = _source(projet, corps.source)
         if source and source != svc.source:
@@ -451,7 +570,10 @@ async def modifier_service_projet(
         if valeur is not None:
             changements[champ] = valeur
     if corps.cron is not None:
-        changements["cron"] = _cron(corps.cron)
+        nouveau = _cron(corps.cron)
+        if svc.cron and nouveau:  # un champ omis est gardé
+            nouveau = svc.cron.model_copy(update=nouveau.model_dump(exclude_none=True))
+        changements["cron"] = nouveau
     if corps.file is not None:
         changements["file"] = _file(corps.file)
     if corps.variables:
@@ -568,6 +690,10 @@ async def executer_service_projet(
             "L'exécution manuelle n'est possible que pour les services cron ou worker.",
             code="execution_non_supportee",
         )
+    if svc.type == "cron" and svc.statut != "running":
+        raise erreurs.conflit(
+            "Cette tâche n'est pas en service : démarrez-la d'abord.", code="service_arrete"
+        )
     await journaliser(
         ctx,
         action="service.execution",
@@ -577,7 +703,8 @@ async def executer_service_projet(
     )
     return await demarrer_travail(
         ctx,
-        "projet_service.create",
+        # Un worker tourne en continu : l'exécuter, c'est le relancer.
+        "projet_service.execution" if svc.type == "cron" else "projet_service.create",
         svc.nom,
         cible_type="projet_service",
         cible_id=serviceId,
@@ -801,7 +928,7 @@ async def creer_domaine_applicatif(
         verification=m.Verification(
             etat="attente", enregistrement=_enregistrement(hote, entree.adresse)
         ),
-        redirections=corps.redirections,
+        redirections=s.redirections(projet, hote, corps.redirections),
     )
     await s.depot_domaine.creer(ctx, domaine, parent_id=corps.serviceId)
     await s.depot_domaine.definir_statut(ctx, domaine.id, "en_verification")
@@ -853,7 +980,10 @@ async def modifier_domaine_applicatif(
                 etat="attente", enregistrement=_enregistrement(hote, entree.adresse)
             ).model_dump(mode="json"),
         }
-    for champ in ("chemin", "portConteneur", "https", "redirections"):
+    if corps.redirections is not None:
+        demandees = s.redirections(projet, changements.get("hote", d.hote), corps.redirections)
+        changements["redirections"] = [r.model_dump() for r in demandees or []]
+    for champ in ("chemin", "portConteneur", "https"):
         valeur = getattr(corps, champ, None)
         if valeur is not None:
             changements[champ] = valeur
