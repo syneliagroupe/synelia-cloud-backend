@@ -12,10 +12,16 @@ from synelia_kernel import erreurs
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.deps.pagination import filtrer_trier_paginer
+from synelia.deps.rbac import traverser_organisations
+from synelia.modules.admin.service import prevenir_admins
 from synelia.modules.auth import service as auth
 from synelia.modules.organisations import service
 
-router = APIRouter(prefix="/organisations", tags=["Organisations"])
+router = APIRouter(
+    prefix="/organisations",
+    tags=["Organisations"],
+    dependencies=[Depends(traverser_organisations)],
+)
 router_utilisateurs = APIRouter(prefix="/utilisateurs", tags=["Compte & organisation active"])
 
 
@@ -194,6 +200,16 @@ async def emprunter_identite_organisation(
             "dureeS": duree,
         },
     )
+    await prevenir_admins(
+        ctx,
+        o.id,
+        "Un membre de l'équipe Synelia accède à votre organisation",
+        [
+            f"{u.nom} a ouvert un accès à {o.nom} pour {duree // 60} minutes.",
+            f"Motif : {corps.motif}",
+            "Cet accès est inscrit dans votre journal d'audit.",
+        ],
+    )
     return rep
 
 
@@ -219,6 +235,17 @@ async def suspendre_organisation(
         org_id=o.id,
         details={"motif": corps.motif, "notifier": bool(corps.notifier)},
     )
+    if corps.notifier:
+        await prevenir_admins(
+            ctx,
+            o.id,
+            "L'accès à votre organisation est suspendu",
+            [
+                f"L'accès des membres de {o.nom} à Synelia Cloud est suspendu.",
+                f"Motif : {corps.motif}",
+                "Vos ressources continuent de tourner. Contactez le support Synelia pour rétablir l'accès.",
+            ],
+        )
     return await service.vers_contrat(ctx, o)
 
 
@@ -267,9 +294,12 @@ async def lister_utilisateurs(
 ) -> Any:
     q = (
         select(Utilisateur)
-        .join(Membership, Membership.utilisateur_id == Utilisateur.id)
-        .where(Membership.org_id == ctx.org_id)
-        .distinct()
+        # Pas de `DISTINCT` : Postgres ne compare pas les colonnes `json`.
+        .where(
+            Utilisateur.id.in_(
+                select(Membership.utilisateur_id).where(Membership.org_id == ctx.org_id)
+            )
+        )
     )
     if statut:
         q = q.where(Utilisateur.statut == statut)
