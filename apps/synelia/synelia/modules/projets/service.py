@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from datetime import timedelta
 from typing import Any
@@ -13,7 +14,7 @@ from synelia_db.modeles import Travail
 from synelia_fournisseurs import PiloteHote
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
-from synelia_kernel.ids import slug_court
+from synelia_kernel.ids import nouvel_id, slug_court
 from synelia_openstack import fournisseur
 from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
@@ -48,6 +49,10 @@ depot_domaine = Depot(
     champ_nom="hote",
     champs_recherche=("hote", "chemin"),
 )
+
+# L'environnement de déploiement d'un service (protection, historique), créé à son premier
+# déploiement : un service en a un et un seul, `parent_id` = le service.
+depot_env = Depot("environnement", m.Environnement)
 
 ZONE = "apps.synelia.cloud"
 INGRESS = [
@@ -114,6 +119,21 @@ def nom_conteneur_service_vm(service_id: str) -> str:
     avec un autre service de la même VM (`slug_court`, même garantie que
     `web_hebergement._slug_site`)."""
     return f"svc-{slug_court(service_id)}"
+
+
+def depot_images(service_id: str) -> str:
+    """Les images construites pour ce service, locales à l'hôte. Préfixe `localhost/` : une
+    image absente échoue au lieu d'être cherchée sur Docker Hub."""
+    return f"localhost/synelia/{nom_conteneur_service_vm(service_id)}"
+
+
+def commande_retirer_images(service_id: str, garder: int = 0) -> str:
+    """Par étiquette, jamais par identifiant : deux clients qui construisent le même dépôt
+    partagent l'image, pas l'étiquette. La plus récente d'abord ; celle en service résiste."""
+    return (
+        f"docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' {depot_images(service_id)}"
+        f" | tail -n +{garder + 1} | xargs -r docker rmi >/dev/null 2>&1 || true"
+    )
 
 
 def dossier_service_vm(service_id: str) -> str:
@@ -206,6 +226,7 @@ def construire_service_stack_vm(
     lignes_env = "\n".join(f"      - {_yaml(f'{k}={v}')}" for k, v in env.items())
     compose = f"""services:
   {nom}:
+    container_name: {nom}
     image: {_yaml(image)}
     restart: unless-stopped
 {"    environment:\n" + lignes_env if env else ""}
@@ -466,6 +487,46 @@ def _attendre_ssh_pret(
     )
 
 
+def _acces_ssh(secrets_projet: dict[str, Any], zone: dict[str, Any]) -> tuple[SshSimule, str, str]:
+    """(ssh, ip, clé privée) de la VM du projet : `424` franc en réel si l'accès manque, valeurs
+    factices en simulation (`SshSimule` n'ouvre aucune connexion)."""
+    ssh = amont_ssh()
+    cle_privee, ip = zone.get("ssh_prive"), secrets_projet.get("vm_ssh_ip")
+    if (not cle_privee or not ip) and isinstance(ssh, SshReel):
+        raise erreurs.amont_indisponible(
+            "projet (SSH)",
+            "Aucune IP de gestion SSH backend disponible pour la VM de ce projet : la zone "
+            "VPS n'est pas initialisée ou les secrets du projet sont incomplets.",
+        )
+    return ssh, ip or "127.0.0.1", cle_privee or "cle-simulee"
+
+
+async def preparer_hote_docker(ctx: Contexte, projet: m.Projet) -> None:
+    """L'hôte Docker du projet (VM dédiée ou hôte partagé), créé au besoin et prêt à servir."""
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        await hote_pve.assurer_hote(ctx, projet, COMPOSE_TRAEFIK_VM)
+        return
+    secrets = await _assurer_vm_projet(ctx, projet)
+    ssh, ip, cle = _acces_ssh(secrets, await web_heb.zone_vps_secrets(ctx))
+    await asyncio.to_thread(_attendre_docker_pret, ssh, ip, cle)
+
+
+async def executer_sur_hote(ctx: Contexte, projet: m.Projet, script: str) -> str:
+    """Un script `sh` en root sur l'hôte Docker du projet ; rend sa sortie standard. Par SSH il
+    passe par un fichier : l'erreur de `SshReel` cite la commande, qui porterait les variables
+    de construction du client."""
+    if await hote_pve.pilote_zone(ctx, PiloteHote):
+        return await hote_pve.executer(ctx, projet, script, delai_s=1800) or ""
+    ssh, ip, cle = _acces_ssh(
+        await depot_projet.secrets(ctx, projet.id), await web_heb.zone_vps_secrets(ctx)
+    )
+    chemin = f"{RACINE_DOCKER_VM_PROJET}/script-{nouvel_id()}.sh"
+    await asyncio.to_thread(ssh.ecrire_fichier, ip, cle, chemin, script)
+    return await asyncio.to_thread(
+        ssh.executer, ip, cle, f"sh {chemin}; rc=$?; rm -f {chemin}; exit $rc"
+    )
+
+
 async def _installer_service_vm(
     ctx: Contexte, service: m.ServiceProjet, projet: m.Projet, image: str
 ) -> None:
@@ -477,20 +538,7 @@ async def _installer_service_vm(
         return
     secrets_projet = await _assurer_vm_projet(ctx, projet)
     zone = await web_heb.zone_vps_secrets(ctx)
-    cle_privee = zone.get("ssh_prive")
-    ip = secrets_projet.get("vm_ssh_ip")
-    ssh = amont_ssh()
-    if not cle_privee or not ip:
-        if isinstance(ssh, SshReel):
-            raise erreurs.amont_indisponible(
-                "projet (SSH)",
-                "Aucune IP de gestion SSH backend disponible pour la VM de ce projet : la zone "
-                "VPS n'est pas initialisée ou les secrets du projet sont incomplets.",
-            )
-        # Simulation : `SshSimule` n'ouvre aucune connexion réelle, peu importe la valeur —
-        # rester instantané et sans réseau, comme le reste de la plateforme en mode simulé
-        # (la zone VPS partagée n'a aucune raison d'être configurée en environnement de test).
-        cle_privee, ip = cle_privee or "cle-simulee", ip or "127.0.0.1"
+    ssh, ip, cle_privee = _acces_ssh(secrets_projet, zone)
     env = env_projet(projet, service)
     if service.type == "base" and service.moteur:
         secrets_service = await depot_service.secrets(ctx, service.id)
@@ -560,17 +608,6 @@ async def _installer_service_pve(
     )
 
 
-async def _appliquer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> bool:
-    """Équivalent VM+Docker de `_appliquer_service_k8s` : installe réellement `service` comme
-    conteneur Docker Compose sur la VM dédiée du projet (provisionnée au besoin). Renvoie si
-    quelque chose tourne vraiment, même convention que le chemin k8s."""
-    image = image_service(service)
-    if not image:
-        return False
-    await _installer_service_vm(ctx, service, projet, image)
-    return True
-
-
 async def _arreter_service_vm(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> None:
     if await hote_pve.pilote_zone(ctx, PiloteHote):
         racine = dossier_service_vm(service.id)
@@ -610,20 +647,7 @@ async def journaux_service_vm(
     if not secrets_projet.get("vm_serveur_id"):
         return []  # jamais provisionnée réellement (aucun service n'a jamais tourné) : rien à lire
     zone = await web_heb.zone_vps_secrets(ctx)
-    cle_privee = zone.get("ssh_prive")
-    ip = secrets_projet.get("vm_ssh_ip")
-    ssh = amont_ssh()
-    if not cle_privee or not ip:
-        if isinstance(ssh, SshReel):
-            raise erreurs.amont_indisponible(
-                "projet (SSH)",
-                "Aucune IP de gestion SSH backend disponible pour la VM de ce projet : "
-                "impossible de lire ses journaux.",
-            )
-        # Simulation : `SshSimule` n'ouvre aucune connexion réelle, peu importe la valeur —
-        # même repli que `_installer_service_vm`.
-        cle_privee, ip = cle_privee or "cle-simulee", ip or "127.0.0.1"
-    conteneur = nom_conteneur_service_vm(service.id)
+    ssh, ip, cle_privee = _acces_ssh(secrets_projet, zone)
     sortie = await asyncio.to_thread(
         ssh.executer, ip, cle_privee, f"docker logs --tail {lignes} {conteneur} 2>&1"
     )
@@ -638,7 +662,8 @@ async def _supprimer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet:
             await hote_pve.executer(
                 ctx,
                 projet,
-                f"cd {racine} 2>/dev/null && docker compose down -v; rm -rf {racine} "
+                f"cd {racine} 2>/dev/null && docker compose down -v; "
+                f"{commande_retirer_images(service.id)}; rm -rf {racine} "
                 f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/service-{service.id}.yml",
             )
         except Exception:  # noqa: BLE001, S110 — hôte injoignable : on purge quand même la fiche
@@ -664,7 +689,8 @@ async def _supprimer_service_vm(ctx: Contexte, service: m.ServiceProjet, projet:
                 amont_ssh().executer,
                 ip,
                 cle_privee,
-                f"cd {racine} && docker compose down -v; rm -rf {racine} "
+                f"cd {racine} && docker compose down -v; "
+                f"{commande_retirer_images(service.id)}; rm -rf {racine} "
                 f"{RACINE_DOCKER_VM_PROJET}/traefik-dynamic/service-{service.id}.yml",
             )
         except Exception:  # noqa: BLE001, S110 — VM injoignable : on purge quand même la fiche service
@@ -727,6 +753,64 @@ def nom_k8s_service(service: m.ServiceProjet) -> str:
 
 
 PORT_DEFAUT_SERVICE = 8080
+TYPES_HTTP = ("application", "statique")  # doivent écouter sur leur port pour être en service
+
+_REF_IMAGE = re.compile(
+    r"[a-z0-9][a-zA-Z0-9._-]*(:\d+)?(/[a-zA-Z0-9._-]+)*(:[\w.-]+)?(@sha256:[0-9a-f]{64})?"
+)
+_URL_GIT = re.compile(r"https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._~-]+)+/?")
+_REF_GIT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/+-]*")
+
+
+def valider_source(
+    projet: m.Projet, type_: str, ref: str, branche: str | None = None, champ: str = "source"
+) -> None:
+    """Refuse ce qui ne pourra jamais se déployer, et ce qui sortirait du rôle d'une référence :
+    ces valeurs atteignent un script root, y compris sur l'hôte partagé entre organisations.
+    `localhost/…` y nomme les images construites pour les autres clients."""
+    if type_ == "image":
+        if (
+            not _REF_IMAGE.fullmatch(ref)
+            or ref.split("/", maxsplit=1)[0].split(":", maxsplit=1)[0] == "localhost"
+        ):
+            raise erreurs.validation("Référence d'image invalide.", {champ: ref[:200]})
+        return
+    if projet.cible not in CIBLES_DOCKER:
+        raise erreurs.non_porte(
+            "La construction depuis un dépôt Git demande un projet hébergé sur Docker (VM dédiée "
+            "ou hôte partagé). Sur Kubernetes, fournissez une image déjà construite."
+        )
+    if not _URL_GIT.fullmatch(ref):
+        raise erreurs.validation(
+            "Adresse de dépôt invalide : une URL `https://` publique, sans identifiants.",
+            {champ: ref[:200]},
+        )
+    if branche and (not _REF_GIT.fullmatch(branche) or ".." in branche):
+        raise erreurs.validation("Branche ou commit invalide.", {champ: branche[:200]})
+
+
+def script_verification(conteneur: str, port: int | None) -> str:
+    """`docker compose up` rend la main dès le démarrage : on regarde dix secondes que le
+    conteneur ne redémarre pas en boucle, puis (service HTTP) une minute qu'il écoute."""
+    ecoute = (
+        f"""ip=$(docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {conteneur} | cut -d' ' -f1)
+i=0
+until timeout 3 bash -c "</dev/tcp/$ip/{port}" 2>/dev/null; do
+  i=$((i+1)); [ $i -lt 30 ] || echec "Rien n'écoute sur le port {port}."
+  vivant; sleep 2
+done
+"""
+        if port
+        else ""
+    )
+    return f"""etat() {{ docker inspect -f '{{{{.State.Status}}}} {{{{.RestartCount}}}}' {conteneur} 2>/dev/null; }}
+echec() {{ echo "$1" >&2; docker logs --tail 5 {conteneur} 2>&1 | cut -c1-200 >&2; exit 1; }}
+vivant() {{ [ "$(etat)" = "$depart" ] || echec "Le conteneur ne reste pas démarré."; }}
+depart="running $(etat | cut -d' ' -f2)"
+i=0
+while [ $i -lt 5 ]; do vivant; sleep 2; i=$((i+1)); done
+{ecoute}"""
+
 
 # Image Docker officielle par moteur de base managée — utilisée quand un service
 # `base` n'a pas de `source` explicite (c'est le cas normal : une base se choisit par
@@ -831,32 +915,66 @@ def env_base(service: m.ServiceProjet, secrets: dict[str, str]) -> dict[str, str
     return {}
 
 
-async def _appliquer_service_k8s(ctx: Contexte, service: m.ServiceProjet, projet: m.Projet) -> bool:
-    """Déploie réellement `service` sur le cluster PaaS s'il a une image. Renvoie si
-    quelque chose tourne vraiment (pour choisir le statut final : `running`/`stopped`)."""
-    image = image_service(service)
-    if not image:
-        return False
+async def creer_namespace(projet: m.Projet) -> None:
+    # `k8s_client` est synchrone/bloquant : déchargé dans un thread pour ne pas geler la
+    # boucle asyncio (même garde que `synelia.modules.vms.service`).
+    await asyncio.to_thread(k8s().creer_namespace, namespace_projet(projet))
+
+
+async def _appliquer_service_k8s(
+    ctx: Contexte, service: m.ServiceProjet, projet: m.Projet, image: str
+) -> str:
+    """Déploie `image` sur le cluster PaaS et attend que le pod soit prêt ; rend l'image telle
+    que le nœud l'a résolue (empreinte)."""
     env = env_projet(projet, service)
     if service.type == "base" and service.moteur:
         secrets = await depot_service.secrets(ctx, service.id)
         env = {**env, **env_base(service, secrets)}
     port = service.portConteneur or (MOTEUR_PORT.get(service.moteur or "")) or PORT_DEFAUT_SERVICE
+    ns, nom = namespace_projet(projet), nom_k8s_service(service)
     # `k8s_client` (comme les appels `amont_*()` de la cible `vm`, cf. plus haut) est synchrone/
     # bloquant : même garde `asyncio.to_thread` pour ne pas geler la boucle asyncio.
-    await asyncio.to_thread(k8s().creer_namespace, namespace_projet(projet))
+    await creer_namespace(projet)
     await asyncio.to_thread(
         k8s().appliquer_deployment,
-        namespace_projet(projet),
-        nom_k8s_service(service),
+        ns,
+        nom,
         image,
         replicas=1,
         env=env,
         ports=[port],
         cpu=service.ressources.cpu,
         ram_mo=service.ressources.ramMo,
+        sonde_port=port if service.type in TYPES_HTTP else None,
+        # Une étiquette mobile déjà en cache sur le nœud ne redéploierait rien. Jamais pour une
+        # base : changer son gabarit recrée un pod sans volume.
+        toujours_tirer=service.type != "base" and "@" not in image,
     )
-    return True
+    if service.type == "cron":  # une commande planifiée se termine, c'est normal
+        return image
+    return await asyncio.to_thread(k8s().attendre_deployment, ns, nom) or image
+
+
+async def appliquer_image(
+    ctx: Contexte, service: m.ServiceProjet, projet: m.Projet, image: str
+) -> str:
+    """Met `image` en service et vérifie qu'elle tourne vraiment (`AppError` sinon, avec les
+    dernières lignes du conteneur). Rend l'image résolue."""
+    if projet.cible not in CIBLES_DOCKER:
+        return await _appliquer_service_k8s(ctx, service, projet, image)
+    await _installer_service_vm(ctx, service, projet, image)
+    if service.type != "cron":  # une commande planifiée se termine, c'est normal
+        port = service.portConteneur or PORT_DEFAUT_SERVICE if service.type in TYPES_HTTP else None
+        await executer_sur_hote(
+            ctx, projet, script_verification(nom_conteneur_service_vm(service.id), port)
+        )
+    return image
+
+
+async def image_courante(ctx: Contexte, service: m.ServiceProjet) -> str | None:
+    """Ce qui tourne ou doit retourner en service : la version du dernier déploiement (épinglée
+    ou construite), à défaut l'image de la fiche."""
+    return (await depot_service.secrets(ctx, service.id)).get("image") or image_service(service)
 
 
 async def _retirer_entrees(ctx: Contexte, filtre: Any) -> None:
@@ -949,16 +1067,25 @@ class ExecuteurDomaineRoutage(Executeur):
 
 @executeur("projet_service.create")
 class ExecuteurServiceCreate(Executeur):
-    """Sert aussi « démarrage » et « redémarrage » (même type de travail, cf. router)."""
+    """Sert aussi « démarrage » et « redémarrage » (même type de travail, cf. router) : ils
+    remettent en service la version déjà déployée. Sans elle (création, source changée), c'est
+    un déploiement, inscrit à l'historique."""
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        from synelia.modules.deploiements.service import deployer_source
+
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
         projet = await depot_projet.obtenir(ctx, service.projetId)
         try:
-            if projet.cible in CIBLES_DOCKER:
-                tourne = await _appliquer_service_vm(ctx, service, projet)
+            if service.type != "base" and service.source:
+                image = (await depot_service.secrets(ctx, service.id)).get("image")
+                if not image:
+                    await deployer_source(ctx, service, projet)
+                    return
             else:
-                tourne = await _appliquer_service_k8s(ctx, service, projet)
+                image = image_service(service)
+            if image:
+                await appliquer_image(ctx, service, projet, image)
         except Exception:
             # Le moteur de travaux marque déjà le travail `failed` (cf. `travaux/moteur.py`),
             # mais sans ceci le `ServiceProjet` restait affiché `building` indéfiniment — statut
@@ -966,7 +1093,7 @@ class ExecuteurServiceCreate(Executeur):
             # provisionnement (ex. Nova `NoValidHost`, vécu en direct sur ce lab).
             await depot_service.definir_statut(ctx, service.id, "failed")
             raise
-        await depot_service.definir_statut(ctx, service.id, "running" if tourne else "stopped")
+        await depot_service.definir_statut(ctx, service.id, "running" if image else "stopped")
 
 
 @executeur("projet_service.stopped")
@@ -974,7 +1101,7 @@ class ExecuteurServiceStopped(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
         projet = await depot_projet.obtenir(ctx, service.projetId)
-        image = image_service(service)
+        image = await image_courante(ctx, service)
         if image and projet.cible in CIBLES_DOCKER:
             await _arreter_service_vm(ctx, service, projet)
         elif image:
@@ -996,14 +1123,16 @@ class ExecuteurServiceDelete(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         service = await depot_service.obtenir(ctx, travail.cible_id or "")
         projet = await depot_projet.obtenir(ctx, service.projetId)
+        await _retirer_entrees(ctx, lambda d: d.serviceId == service.id)
         if projet.cible in CIBLES_DOCKER:
             await _supprimer_service_vm(ctx, service, projet)
         else:
-            await _retirer_entrees(ctx, lambda d: d.serviceId == service.id)
             await asyncio.to_thread(
                 k8s().supprimer_deployment, namespace_projet(projet), nom_k8s_service(service)
             )
         await depot_service.supprimer(ctx, travail.cible_id or "", logique=True)
+        for env in await depot_env.tous(ctx, parent_id=service.id):
+            await depot_env.supprimer(ctx, env.id, logique=True)
 
 
 @executeur("projet.delete")

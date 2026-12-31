@@ -129,9 +129,7 @@ async def creer_projet(
         # service ayant réellement quelque chose à exécuter (`_assurer_vm_projet`).
         pass
     else:
-        # `k8s_client` est synchrone/bloquant : déchargé dans un thread pour ne pas geler la
-        # boucle asyncio (même garde que `synelia.modules.vms.service`).
-        await asyncio.to_thread(s.k8s().creer_namespace, s.namespace_projet(projet))
+        await s.creer_namespace(projet)
     await journaliser(
         ctx, action="projet.creation", cible_type="projet", cible_id=projet.id, cible=projet.nom
     )
@@ -201,9 +199,10 @@ async def supprimer_projet(
     )
 
 
-def _source(from_: m.Source2 | None) -> m.Source1 | None:
+def _source(projet: m.Projet, from_: m.Source2 | None) -> m.Source1 | None:
     if from_ is None or not from_.type or not from_.ref:
         return None
+    s.valider_source(projet, from_.type, from_.ref, from_.branche)
     return m.Source1(type=from_.type, ref=from_.ref, branche=from_.branche)
 
 
@@ -303,7 +302,7 @@ async def creer_service_projet(
         coutMensuel=_cout(ressources),
         modeleSlug=corps.modeleSlug,
         sieges=m.Sieges(attribues=0, souscrits=0),
-        source=_source(corps.source),
+        source=_source(projet, corps.source),
         portConteneur=port,
         moteur=corps.moteur,
         version=corps.version or (modele.version if modele else None),
@@ -391,7 +390,7 @@ async def modifier_service_projet(
     corps: m.ServiceProjetCreation,
     ctx: Contexte = Depends(exige("app.deploy")),
 ) -> Any:  # noqa: N803
-    await _projet(ctx, projetId)
+    projet = await _projet(ctx, projetId)
     svc = await s.depot_service.obtenir(ctx, serviceId)
     changements: dict[str, Any] = {}
     if corps.nom and corps.nom != svc.nom:
@@ -406,7 +405,11 @@ async def modifier_service_projet(
         changements["ressources"] = ressources
         changements["coutMensuel"] = _cout(ressources)
     if corps.source is not None:
-        changements["source"] = _source(corps.source)
+        source = _source(projet, corps.source)
+        if source and source != svc.source:
+            changements["source"] = source
+            # La version en service ne vaut plus : le prochain démarrage déploie la nouvelle.
+            await s.depot_service.definir_secrets(ctx, serviceId, {"image": ""})
     for champ in (
         "type",
         "environnement",

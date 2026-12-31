@@ -114,7 +114,12 @@ class K8sWorkloadSimule:
         ports: list[int] | None = None,
         cpu: float | None = None,
         ram_mo: int | None = None,
+        sonde_port: int | None = None,
+        toujours_tirer: bool = False,
     ) -> None:
+        return None
+
+    def attendre_deployment(self, namespace: str, nom: str, attente_s: float = 300.0) -> str | None:
         return None
 
     def supprimer_deployment(self, namespace: str, nom: str) -> None:
@@ -335,6 +340,8 @@ class K8sWorkloadReel(K8sWorkloadSimule):
         ports: list[int] | None = None,
         cpu: float | None = None,
         ram_mo: int | None = None,
+        sonde_port: int | None = None,
+        toujours_tirer: bool = False,
     ) -> None:
         from kubernetes import client as k8s_client
 
@@ -357,9 +364,15 @@ class K8sWorkloadReel(K8sWorkloadSimule):
         conteneur = k8s_client.V1Container(
             name=nom,
             image=image,
+            image_pull_policy="Always" if toujours_tirer else None,
             env=[k8s_client.V1EnvVar(name=k, value=v) for k, v in (env or {}).items()],
             ports=[k8s_client.V1ContainerPort(container_port=p) for p in ports],
             resources=ressources,
+            readiness_probe=k8s_client.V1Probe(
+                tcp_socket=k8s_client.V1TCPSocketAction(port=sonde_port), period_seconds=5
+            )
+            if sonde_port
+            else None,
         )
         gabarit = k8s_client.V1PodTemplateSpec(
             metadata=k8s_client.V1ObjectMeta(labels={"app": nom}),
@@ -400,6 +413,41 @@ class K8sWorkloadReel(K8sWorkloadSimule):
                 core.replace_namespaced_service(nom, namespace, service)
             else:
                 raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
+
+    def attendre_deployment(self, namespace: str, nom: str, attente_s: float = 300.0) -> str | None:
+        """Attend que la dernière version du Deployment soit prête (celle d'avant sert encore
+        jusque-là) ; rend l'image résolue par le nœud (`depot@sha256:…`). Au-delà du délai :
+        `424` avec la raison du pod (`ImagePullBackOff`, `CrashLoopBackOff`…)."""
+        from kubernetes import client as k8s_client
+
+        api_client = self._api_client()
+        apps, core = k8s_client.AppsV1Api(api_client), k8s_client.CoreV1Api(api_client)
+        fin = time.monotonic() + attente_s
+        while True:
+            d = apps.read_namespaced_deployment(nom, namespace)
+            st, voulu = d.status, d.spec.replicas or 0
+            pods = core.list_namespaced_pod(namespace, label_selector=f"app={nom}").items
+            pods.sort(key=lambda p: p.metadata.creation_timestamp, reverse=True)
+            etats = (pods[0].status.container_statuses or []) if pods else []
+            if (
+                (st.observed_generation or 0) >= d.metadata.generation
+                and (st.updated_replicas or 0) >= voulu
+                and (st.available_replicas or 0) >= voulu
+                and (st.replicas or 0) == (st.updated_replicas or 0)
+            ):
+                resolue = etats[0].image_id if etats else ""
+                return resolue if "@sha256:" in (resolue or "") else None
+            attente = etats[0].state.waiting if etats and etats[0].state else None
+            if attente and attente.reason in {"InvalidImageName", "ErrImageNeverPull"}:
+                fin = 0  # ne se résoudra pas en attendant
+            if time.monotonic() > fin:
+                raison = (
+                    f"{attente.reason} : {attente.message or ''}" if attente else "pod non prêt"
+                )
+                raise erreurs.amont_indisponible(
+                    "kubernetes", f"Le déploiement n'est pas devenu disponible ({raison[:300]})."
+                )
+            time.sleep(3)
 
     def supprimer_deployment(self, namespace: str, nom: str) -> None:
         from kubernetes import client as k8s_client

@@ -36,3 +36,52 @@ def test_certificat_manquant_devient_un_424_pas_un_500(monkeypatch):
         K8sWorkloadReel()._construire_kubeconfig("cluster-1")  # noqa: SLF001
 
     assert exc_info.value.statut == 424
+
+
+def _pod(attente=None, image_id=""):
+    etat = SimpleNamespace(state=SimpleNamespace(waiting=attente), image_id=image_id)
+    return SimpleNamespace(
+        metadata=SimpleNamespace(creation_timestamp=1),
+        status=SimpleNamespace(container_statuses=[etat]),
+    )
+
+
+@pytest.mark.parametrize("pret", [True, False])
+def test_attendre_deployment_ne_croit_pas_l_ancienne_version(monkeypatch, pret):
+    """L'ancien pod sert encore pendant la mise à jour : « disponible » ne suffit pas."""
+    from kubernetes import client
+
+    ancienne = SimpleNamespace(
+        observed_generation=1, updated_replicas=1, available_replicas=1, replicas=1
+    )
+    nouvelle = SimpleNamespace(
+        observed_generation=2, updated_replicas=1, available_replicas=1, replicas=1
+    )
+    statuts = iter([ancienne, nouvelle if pret else ancienne])
+    deploiement = lambda *_: SimpleNamespace(  # noqa: E731
+        status=next(statuts, ancienne),
+        spec=SimpleNamespace(replicas=1),
+        metadata=SimpleNamespace(generation=2),
+    )
+    attente = SimpleNamespace(reason="ImagePullBackOff", message="introuvable")
+    pod = _pod(image_id="docker.io/x@sha256:abc") if pret else _pod(attente)
+    monkeypatch.setattr(
+        client, "AppsV1Api", lambda _: SimpleNamespace(read_namespaced_deployment=deploiement)
+    )
+    monkeypatch.setattr(
+        client,
+        "CoreV1Api",
+        lambda _: SimpleNamespace(list_namespaced_pod=lambda *a, **k: SimpleNamespace(items=[pod])),
+    )
+    monkeypatch.setattr(K8sWorkloadReel, "_api_client", lambda self: None)
+    horloge = iter(range(0, 1000, 10))
+    monkeypatch.setattr(
+        "synelia_openstack.k8s_workload.time",
+        SimpleNamespace(monotonic=lambda: next(horloge), sleep=lambda _: None),
+    )
+    if pret:
+        assert K8sWorkloadReel().attendre_deployment("ns", "x", 60) == "docker.io/x@sha256:abc"
+    else:
+        with pytest.raises(AppError, match="ImagePullBackOff") as exc_info:
+            K8sWorkloadReel().attendre_deployment("ns", "x", 60)
+        assert exc_info.value.statut == 424

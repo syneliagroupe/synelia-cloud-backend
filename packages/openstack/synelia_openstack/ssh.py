@@ -61,6 +61,9 @@ class SshReel(SshSimule):
         # par Nova (même contournement que la connexion SSH manuelle vers ctrl1/comp1).
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507
         client.connect(hote, username=utilisateur, pkey=cle, timeout=20, banner_timeout=20)
+        # Une construction d'image reste muette plusieurs minutes : sans rien sur le fil, un
+        # pare-feu intermédiaire oublie la connexion.
+        client.get_transport().set_keepalive(30)
         return client
 
     def ecrire_fichier(

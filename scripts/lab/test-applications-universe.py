@@ -341,18 +341,19 @@ def main() -> int:
         steps.append(Step("A-51", "GET variables (secret masqué N/A)", code == 200, f"HTTP {code}"))
 
     # --- Déploiement ---
-    code, env = _req(
-        "POST", "/environnements", token=token, org_id=org, body={"nom": f"qa-{suffix}"}
+    # L'environnement naît avec le premier déploiement du service.
+    code, envs = _req("GET", "/environnements", token=token, org_id=org)
+    env_id = next(
+        (e["id"] for e in (envs or {}).get("donnees") or [] if sid and e.get("appId") == sid), None
     )
-    env_id = env.get("id") if code == 201 else None
-    steps.append(Step("A-10", "POST /environnements", code == 201, f"HTTP {code}"))
+    steps.append(Step("A-10", "GET environnement du service", bool(env_id), f"HTTP {code}"))
     if env_id:
         code, dep = _req(
             "POST",
             "/deploiements",
             token=token,
             org_id=org,
-            body={"envId": env_id, "branche": "main", "commit": suffix, "message": "qa e2e"},
+            body={"envId": env_id, "image": "nginx:alpine", "message": "qa e2e"},
         )
         statut_dep = dep.get("statut") if dep else None
         if code == 202 and dep and statut_dep not in ("live", "done"):
@@ -370,13 +371,6 @@ def main() -> int:
                 code == 202 and statut_dep == "live",
                 f"statut={statut_dep} HTTP {code}",
             )
-        )
-        _req(
-            "DELETE",
-            f"/environnements/{env_id}",
-            token=token,
-            org_id=org,
-            body=None,
         )
 
     # --- Identifiants / journaux / métriques ---

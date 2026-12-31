@@ -106,7 +106,7 @@ def test_compose_ne_laisse_rien_injecter():
     compose, _ = s.construire_service_stack_vm(_service("svc-a"), image, env, 80, None, "r")
     assert hote_pve._FIN not in compose.splitlines()
     (service,) = yaml.safe_load(compose)["services"].values()
-    assert set(service) == {"image", "restart", "environment", "networks"}
+    assert set(service) == {"container_name", "image", "restart", "environment", "networks"}
     assert service["image"] == image
     assert service["environment"] == [f"A={env['A']}", f"B={env['B']}", "C=$${HOME}"]
 
