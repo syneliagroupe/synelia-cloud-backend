@@ -15,6 +15,7 @@ from synelia_openstack.registrar import CommandeIncertaine, RegistrarSimule
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, PauseHumaine, executeur, reprendre_apres_pause
+from synelia.travaux.worker_ctx import contexte_travail
 
 depot = Depot("web_domaine", m.Domaine, libelle="Domaine", champ_nom="nom")
 
@@ -141,22 +142,16 @@ async def exiger_enregistrement_termine(ctx: Contexte, domaine_id: str) -> None:
         )
 
 
-async def reprendre_suivis(ctx: Contexte) -> None:
+async def reprendre_suivis(ctx: Contexte, *, toutes_orgs: bool = False) -> None:
     """Relance le suivi des commandes en attente du registre, au plus une fois par
-    `DELAI_SUIVI` — à la lecture, comme `kubernetes.reconcilier_statut`.
-
-    ponytail: sans lecture, un transfert abouti reste affiché « en cours » ; l'appeler depuis
-    une tâche planifiée si cela gêne."""
-    ids = (
-        await ctx.session.execute(
-            select(Travail.id).where(
-                Travail.org_id == ctx.org_id,
-                Travail.type.in_(TYPES_ENREGISTREMENT),
-                Travail.statut == "running",
-            )
-        )
-    ).scalars()
-    for id_ in ids.all():
+    `DELAI_SUIVI` : à la lecture des domaines (là où aucune horloge ne tourne) et par la
+    tâche planifiée `domaine.suivi`, toutes organisations confondues."""
+    q = select(Travail.id).where(
+        Travail.type.in_(TYPES_ENREGISTREMENT), Travail.statut == "running"
+    )
+    if not toutes_orgs:
+        q = q.where(Travail.org_id == ctx.org_id)
+    for id_ in (await ctx.session.execute(q)).scalars().all():
         # Verrou de ligne : deux lectures simultanées ne reprennent pas deux fois le même suivi.
         travail = await ctx.session.get(
             Travail, id_, with_for_update={"skip_locked": True}, populate_existing=True
@@ -164,7 +159,14 @@ async def reprendre_suivis(ctx: Contexte) -> None:
         attente = (travail.contexte or {}).get("attente") if travail else None
         if not attente or depuis_iso(attente["verifieLe"]) + DELAI_SUIVI > maintenant():
             continue
-        await reprendre_apres_pause(ctx, travail, attente["etapeIndex"])
+        ctx_travail = contexte_travail(ctx.session, travail) if toutes_orgs else ctx
+        await reprendre_apres_pause(ctx_travail, travail, attente["etapeIndex"])
+
+
+@executeur("domaine.suivi")
+class ExecuteurDomaineSuivi(Executeur):
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        await reprendre_suivis(ctx, toutes_orgs=True)
 
 
 class ExecuteurEnregistrement(Executeur):

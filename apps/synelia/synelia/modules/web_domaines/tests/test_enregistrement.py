@@ -6,6 +6,7 @@ from datetime import date, timedelta
 import pytest
 from synelia.modules.web_domaines import service
 from synelia_kernel import erreurs
+from synelia_kernel.dates import maintenant
 from synelia_openstack.registrar import CommandeIncertaine, RegistrarSimule, Suivi
 
 TITULAIRE = {
@@ -99,6 +100,24 @@ async def test_transfert_reste_en_cours_jusqu_au_registre(client_org, registrar)
     assert d["provisionnement"] == "automatique" and d["expiration"] == "2031-05-04"
     assert (await _travail(client_org, travail))["statut"] == "done"
     assert registrar.commandes == [("a-transferer.com", "CODE-1")]
+
+
+async def test_suivi_par_la_tache_planifiee(client_org, registrar):
+    """Un transfert aboutit sans que personne n'ouvre ses domaines."""
+    from synelia import planification
+    from synelia.travaux.local import executer_un, reclamer
+    from synelia_db.session import fabrique
+
+    travail = await _transferer(client_org)
+    registrar.suivi = Suivi("termine")
+    quand = maintenant()
+    await planification.passer(quand)  # pose le point de départ
+    ouverts = await planification.passer(quand + timedelta(minutes=10))
+    async with fabrique()() as session:
+        for id_ in await reclamer(session, 50):
+            if id_ in ouverts:
+                await executer_un(id_)
+    assert (await _travail(client_org, travail))["statut"] == "done"
 
 
 async def test_suivi_espace(client_org, registrar, monkeypatch):
