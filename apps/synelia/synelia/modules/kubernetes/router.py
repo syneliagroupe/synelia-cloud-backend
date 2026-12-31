@@ -86,6 +86,8 @@ def _numero(version: str) -> tuple[int, int, int]:
 
 _NOEUDS_MAX = 50
 _LABEL = r"([a-z0-9.-]+/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?=[A-Za-z0-9_.-]{0,63}"
+# Le kubelet refuse de démarrer avec un label de ces domaines, hors `node.` et `kubelet.`.
+_LABEL_RESERVE = r"(?!(node|kubelet)\.kubernetes\.io/)([a-z0-9.-]+\.)?(kubernetes|k8s)\.io/.*"
 _TAINT = _LABEL + r":(NoSchedule|PreferNoSchedule|NoExecute)"
 
 
@@ -102,6 +104,8 @@ def _pool_valide(p: Any, pool: m.PoolWorkers, minimum: int = 1) -> m.PoolWorkers
         champs["flavor"] = "Un gabarit du catalogue, ou « 4 vCPU · 8 Go »."
     if any(not re.fullmatch(_LABEL, x) for x in pool.labels or ()):
         champs["labels"] = "Forme cle=valeur."
+    elif any(re.fullmatch(_LABEL_RESERVE, x) for x in pool.labels or ()):
+        champs["labels"] = "Les domaines kubernetes.io et k8s.io sont réservés."
     if any(not re.fullmatch(_TAINT, x) for x in pool.taints or ()):
         champs["taints"] = "Forme cle=valeur:NoSchedule."
     if champs:
