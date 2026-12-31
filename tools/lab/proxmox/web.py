@@ -81,11 +81,13 @@ def visite(hote: str, attendu: str = "", chemin: str = "/", delai: float = 180) 
 
 
 def absent(hote: str) -> None:
+    """L'entrée relit ses routes toutes les 5 s : d'ici là, elle peut attendre un serveur disparu."""
     for _ in range(10):
-        if (
-            httpx.get(f"http://{etat['vip']}/", headers={"Host": hote}, timeout=30).status_code
-            == 404
-        ):
+        try:
+            r = httpx.get(f"http://{etat['vip']}/", headers={"Host": hote}, timeout=5)
+        except httpx.TimeoutException:
+            continue
+        if r.status_code == 404:
             print(f"  http://{hote} : plus servi", flush=True)
             return
         time.sleep(2)
