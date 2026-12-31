@@ -46,6 +46,7 @@ gabarit g1.micro 1 1024 10
 gabarit g1.small 1 2048 10
 gabarit g1.medium 2 2048 20
 gabarit g1.large 2 4096 20 # le palier s2 des bases
+gabarit g1.xlarge 2 4096 40 # le même, quand son disque grandit
 for t in nvme ssd hdd archive; do
   openstack volume type show $t >/dev/null 2>&1 || openstack volume type create $t >/dev/null
 done

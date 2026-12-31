@@ -42,7 +42,7 @@ au moins les lignes « pas essayé ».
 | Load balancer avec poids et contrôle de santé | le trafic suit les poids | oui |
 | Tunnel IPsec | l'état affiché est celui de la passerelle de l'Espace (strongSwan, pas Neutron) et le trafic passe | oui, entre deux Espaces |
 | Cluster Kubernetes | les nœuds sont `Ready`, le kubeconfig fonctionne | pas essayé (sans Magnum) |
-| Plan de sauvegarde échu, puis test de reprise | la copie apparaît seule en 5 minutes ; la machine temporaire démarre, puis disparaît | @@REPRISE@@ |
+| Plan de sauvegarde échu, puis test de reprise | la copie apparaît seule en 5 minutes ; la machine temporaire démarre, puis disparaît | oui : copie, exercice, restauration |
 | Hébergement web, WordPress, Drive | le site répond, la copie se restaure | pas essayé |
 | Arrêter le worker pendant une création, le relancer | le travail finit en échec, aucun serveur ne reste | pas essayé |
 | Supprimer l'Espace | plus aucune ressource dans le projet | oui |

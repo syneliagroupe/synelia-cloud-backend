@@ -151,6 +151,13 @@ async def essai(app: Any) -> None:
     assert not PROXMOX or int(vu.split()[3][:-1]) >= 12
     assert lire(primaire, ip) == "1 2 3"
 
+    if not PROXMOX:  # disque seul : un autre gabarit, aux mêmes vCPU et mémoire
+        t = await modifier(tailleGo=30)
+        b, df = await base(), dans(primaire, "df -BG --output=size / | tail -1")
+        dire("disque agrandi :", t["statut"], b["tailleGo"], df)
+        assert t["statut"] == "done" and b["tailleGo"] == 30 and int(df.strip(" G")) >= 30, t
+        assert lire(primaire, ip) == "1 2 3"
+
     if PROXMOX:
         t = await modifier(version=SUIVANTE)
         b = await base()
