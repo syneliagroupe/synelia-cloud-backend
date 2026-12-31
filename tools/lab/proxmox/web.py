@@ -303,19 +303,7 @@ def services() -> None:
         assert sv["statut"] == "operationnel", sv
         visite(sv["domaine"], attendu, chemin)
         api("DELETE", f"/services/{sv['id']}", params={"confirmation": slug})
-        absent_ou_accueil(sv["domaine"], attendu, chemin)
-
-
-def absent_ou_accueil(hote: str, attendu: str, chemin: str) -> None:
-    """Résilié, le nom retombe sur rien, ou sur le site d'accueil de l'hébergement."""
-    fin = time.time() + 40
-    while time.time() < fin:
-        r = httpx.get(f"http://{etat['vip']}{chemin}", headers={"Host": hote}, timeout=30)
-        if attendu.lower() not in r.text.lower():
-            print(f"  http://{hote} : résilié ({r.status_code})", flush=True)
-            return
-        time.sleep(3)
-    raise AssertionError(f"{hote} sert encore l'application")
+        absent(sv["domaine"])
 
 
 def sauvegarde() -> None:
