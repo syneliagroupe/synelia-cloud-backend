@@ -11,6 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from synelia_kernel import erreurs
 from synelia_kernel.marque import marquer
 from synelia_openstack.compute import ComputeOpenStack
 from synelia_testing import connexion_lab, sur_lab_reel
@@ -152,3 +153,26 @@ def test_lab_nova_glance_reels():
     assert capacite is not None and capacite["hosts"] >= 1, (
         "capacité hyperviseurs illisible sur lab réel"
     )
+
+
+@pytest.mark.parametrize("statut", ["completed", "error"])
+def test_migration_jugee_sur_son_etat_pas_sur_la_machine(statut: str) -> None:
+    """Nova accepte la demande puis peut la refuser ; la machine, elle, reste `ACTIVE`."""
+    ancienne = SimpleNamespace(id="1", status="completed", dest_compute="comp1")
+    faites = [ancienne]
+    c = SimpleNamespace(
+        compute=SimpleNamespace(
+            hypervisors=lambda: ["comp1", "comp2"],
+            migrations=lambda **_: list(faites),
+            live_migrate_server=lambda *_, **__: faites.insert(
+                0, SimpleNamespace(id="2", status=statut, dest_compute="comp2")
+            ),
+        )
+    )
+    compute = ComputeOpenStack()
+    compute._c = lambda: c
+    if statut == "completed":
+        assert compute.migrer("srv") == "comp2"
+    else:
+        with pytest.raises(erreurs.AppError, match="n'a pas abouti"):
+            compute.migrer("srv")

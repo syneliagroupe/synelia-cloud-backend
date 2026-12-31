@@ -486,10 +486,6 @@ def test_migrer_sans_second_hote_echoue_franchement():
     class _ConnexionUnSeulHote:
         class compute:
             @staticmethod
-            def get_server(serveur_id):
-                return SimpleNamespace(compute_host="seul-hote", hypervisor_hostname=None)
-
-            @staticmethod
             def hypervisors():
                 return [SimpleNamespace(name="seul-hote")]
 

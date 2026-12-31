@@ -489,42 +489,43 @@ class ComputeOpenStack(ComputeSimule):
         c.compute.confirm_server_resize(serveur_id)
 
     def migrer(self, serveur_id: str) -> str:
-        """Migration à chaud réelle (Nova `live_migrate_server`) : sans ceci, `vm.migrate`
-        ne vérifiait jamais qu'un second hôte compute existait et n'appelait jamais Nova —
-        les 4 étapes du catalogue (`Choisir un hôte compatible`, `Transférer la mémoire
-        vive`, `Basculer l'exécution`, `Libérer l'hôte source`) passaient `ok` en quelques
-        secondes sans le moindre impact amont (cf. mémoire `vm-migrate-fake-success-bug`,
-        même motif que `vm-snapshot-restore-fake-success-bug`). Ce lab n'a qu'un seul
-        hyperviseur compute : `candidats` est alors vide et on échoue franchement (424)
-        plutôt que de simuler un déplacement qui n'a jamais eu lieu — c'est la vraie limite
-        de la plateforme que cette migration est censée buter dessus, pas un succès fabriqué."""
+        """Migration à chaud ; rend l'hôte d'arrivée, choisi par l'ordonnanceur de Nova. Nova
+        accepte la demande avant de la vérifier, et la machine reste `ACTIVE` si elle échoue :
+        seul l'état de la migration dit si le déplacement a eu lieu."""
+        import time
+
         from synelia_kernel import erreurs
 
-        c = self._c()
-        srv = c.compute.get_server(serveur_id)
-        hote_actuel = getattr(srv, "compute_host", None) or getattr(
-            srv, "hypervisor_hostname", None
-        )
-        candidats = [h.name for h in c.compute.hypervisors() if h.name != hote_actuel]
-        if not candidats:
-            raise erreurs.amont_indisponible(
-                "nova",
-                "Aucun second hôte compute compatible n'est disponible pour une migration "
-                "à chaud (le lab ne compte qu'un seul hyperviseur).",
-            )
-        cible = candidats[0]
         from synelia_openstack.erreurs import traduire
 
-        try:
-            c.compute.live_migrate_server(serveur_id, host=cible, block_migration="auto")
-            c.compute.wait_for_server(c.compute.get_server(serveur_id), status="ACTIVE", wait=600)
-        except Exception as exc:
-            from synelia_kernel import erreurs as _e
+        c = self._c()
 
-            if isinstance(exc, _e.AppError):
+        def migrations() -> list[Any]:
+            return list(c.compute.migrations(server_id=serveur_id, migration_type="live-migration"))
+
+        try:
+            if len(list(c.compute.hypervisors())) < 2:
+                raise erreurs.amont_indisponible(
+                    "nova", "Aucun autre hôte n'est disponible pour une migration à chaud."
+                )
+            deja = {m.id for m in migrations()}
+            c.compute.live_migrate_server(serveur_id, block_migration="auto")
+            fin = time.monotonic() + 600
+            while time.monotonic() < fin:
+                m = next((m for m in migrations() if m.id not in deja), None)
+                if m and m.status == "completed":
+                    return str(m.dest_compute)
+                # Sans hôte valide, Nova peut rendre la machine sans ouvrir de migration.
+                if m and m.status in ("error", "failed", "cancelled"):
+                    break
+                time.sleep(2)
+        except Exception as exc:
+            if isinstance(exc, erreurs.AppError):
                 raise
             raise traduire(exc, "Machine virtuelle") from None
-        return cible
+        raise erreurs.amont_indisponible(
+            "nova", "La migration à chaud n'a pas abouti : la machine reste sur son hôte."
+        )
 
     def instantane(
         self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
