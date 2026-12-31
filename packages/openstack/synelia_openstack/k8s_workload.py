@@ -729,9 +729,16 @@ class K8sWorkloadReel(K8sWorkloadSimule):
             if not pods:
                 return ""
             pod = max(pods, key=lambda p: p.metadata.creation_timestamp)
-            return core.read_namespaced_pod_log(
-                pod.metadata.name, namespace, tail_lines=lignes, timestamps=True
+            # Les octets bruts : le client rend sinon leur écriture Python (« b'…\\n' »), d'une
+            # seule ligne que personne ne sait dater.
+            reponse = core.read_namespaced_pod_log(
+                pod.metadata.name,
+                namespace,
+                tail_lines=lignes,
+                timestamps=True,
+                _preload_content=False,
             )
+            return reponse.data.decode(errors="replace")
         except k8s_client.exceptions.ApiException as exc:
             if exc.status in {400, 404}:  # conteneur en attente de démarrage, pod parti
                 return ""

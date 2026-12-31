@@ -425,7 +425,7 @@ def copie(base: dict, dans: Callable[[str], str]) -> None:
     script dans le conteneur de la base."""
     sql = 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc '
     dans(sql + "'CREATE TABLE IF NOT EXISTS t (n INT); INSERT INTO t VALUES (42)'")
-    plan = {"nom": "essai-base", "scope": {"type": "service", "valeur": base["id"]}}
+    plan = {"nom": f"copie-{base['id'][-12:]}", "scope": {"type": "service", "valeur": base["id"]}}
     plan |= {"frequence": "quotidien", "mode": "complete", "retentionJours": 7}
     plan |= {"destinations": [{"type": "local"}]}
     plan = api("POST", "/sauvegarde/plans", json=plan)
@@ -519,7 +519,9 @@ def projet_k8s() -> None:
     for x in (pg, n8n):
         api("POST", f"{s}/{x['id']}/demarrage")
     connecter()
-    print("  journaux :", str(api("GET", f"{s}/{n8n['id']}/journaux"))[:200], flush=True)
+    lignes = api("GET", f"{s}/{n8n['id']}/journaux")["lignes"]
+    assert lignes, "journaux vides"
+    print("  journaux :", lignes[-1], flush=True)
 
     fin = time.time() + 130
     while not (d := api("GET", f"{s}/{horloge['id']}")["cron"]).get("derniereExecution"):
