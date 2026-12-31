@@ -15,7 +15,7 @@ from typing import Any
 from invites import dire, jusqu_a, machines
 from portail import fermer_espace, image, ouvrir_espace, principal
 
-os.environ["SYNELIA_TRAVAUX_WORKER"] = "true"
+os.environ |= {"SYNELIA_TRAVAUX_WORKER": "true", "SYNELIA_TRAVAUX_EN_LIGNE": "0"}
 BASE = Path(os.environ["SYNELIA_DATABASE_URL"].partition(":///")[2])
 
 
