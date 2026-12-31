@@ -436,7 +436,12 @@ async def test_bucket_journaux_acces_refuses(client_org, amont):
 async def test_buckets_liste_mesuree(client_org, amont):
     b = await _bucket(client_org)
     amont.nom_reel = f"{b['orgId']}-sauvegardes".lower().replace("_", "-")
+    # Le nom qu'un client S3 doit employer, partout où le bucket est rendu.
+    fiche = (await client_org.get(f"/v1/buckets/{b['id']}")).json()
+    modifie = (await _regler(client_org, b, classe="froid")).json()
+    assert {b["nomReel"], fiche["nomReel"], modifie["nomReel"]} == {amont.nom_reel}
     r = await client_org.get("/v1/buckets")
+    assert r.json()["donnees"][0]["nomReel"] == amont.nom_reel
     assert (r.json()["donnees"][0]["tailleGo"], r.json()["donnees"][0]["objets"]) == (2.5, 7)
 
 

@@ -394,14 +394,14 @@ async def creer_bucket(
     await journaliser(
         ctx, action="bucket.creation", cible_type="bucket", cible_id=bucket.id, cible=bucket.nom
     )
-    return await depot_bucket.obtenir(ctx, bucket.id)
+    return await service.presenter(ctx, await depot_bucket.obtenir(ctx, bucket.id))
 
 
 @router_buckets.get("/{bucketId}", response_model=m.Bucket, response_model_exclude_none=True)
 async def obtenir_bucket(
     bucketId: str, ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True))
 ) -> Any:  # noqa: N803
-    return await depot_bucket.obtenir(ctx, bucketId)
+    return await service.presenter(ctx, await depot_bucket.obtenir(ctx, bucketId))
 
 
 @router_buckets.patch("/{bucketId}", response_model=m.Bucket, response_model_exclude_none=True)
@@ -432,7 +432,7 @@ async def modifier_bucket(
         cible_id=bucketId,
         details=corps.model_dump(mode="json", exclude_none=True),
     )
-    return await depot_bucket.obtenir(ctx, bucketId)
+    return await service.presenter(ctx, await depot_bucket.obtenir(ctx, bucketId))
 
 
 @router_buckets.delete("/{bucketId}", response_model=None, status_code=status.HTTP_204_NO_CONTENT)

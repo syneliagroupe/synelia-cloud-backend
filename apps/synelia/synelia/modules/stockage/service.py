@@ -189,8 +189,14 @@ def appliquer_reglages(
         amont.arreter_replication(nom_reel)
 
 
+async def presenter(ctx: Contexte, b: m.Bucket) -> m.Bucket:
+    """Ajoute le nom réel, celui qu'un client S3 doit employer."""
+    return b.model_copy(update={"nomReel": await nom_reel_bucket_existant(ctx, b.id, b.nom)})
+
+
 async def mesurer(ctx: Contexte, buckets: list[m.Bucket]) -> list[m.Bucket]:
     """Pose le volume et le nombre d'objets mesurés. La liste reste lisible sans l'amont."""
+    buckets = [await presenter(ctx, b) for b in buckets]
     if not buckets:
         return buckets
     try:
@@ -198,13 +204,12 @@ async def mesurer(ctx: Contexte, buckets: list[m.Bucket]) -> list[m.Bucket]:
     except erreurs.AppError as exc:
         logger.warning("tailles des buckets illisibles : %s", exc)
         return buckets
-    mesures = []
-    for b in buckets:
-        t = tailles.get(await nom_reel_bucket_existant(ctx, b.id, b.nom))
-        mesures.append(
-            b.model_copy(update={"tailleGo": t["taille_go"], "objets": t["objets"]}) if t else b
-        )
-    return mesures
+    return [
+        b.model_copy(update={"tailleGo": t["taille_go"], "objets": t["objets"]})
+        if (t := tailles.get(b.nomReel or ""))
+        else b
+        for b in buckets
+    ]
 
 
 def iops_pour(classe: str) -> int:
