@@ -460,7 +460,7 @@ class ComputeOpenStack(ComputeSimule):
             raise traduire(exc, "Machine virtuelle") from None
 
     def supprimer_marques(self, marque: str, projet_id: str | None = None) -> None:
-        """Supprime les serveurs nés sous cette marque (`synelia_kernel.marque`). Nova ne filtre
+        """Supprime les serveurs et les images nés sous cette marque (`synelia_kernel.marque`). Nova ne filtre
         pas sur les métadonnées : on relit celles du projet, ou de tous s'il est inconnu."""
         from synelia_openstack.erreurs import traduire
 
@@ -478,6 +478,9 @@ class ComputeOpenStack(ComputeSimule):
         for s in serveurs:
             if porte((s.metadata or {}).get("synelia_travail"), marque):
                 self.supprimer_serveur(s.id)
+        for i in list(c.image.images()):
+            if porte((i.properties or {}).get("synelia_travail"), marque):
+                c.image.delete_image(i.id, ignore_missing=True)
 
     def redimensionner(self, serveur_id: str, gabarit_id: str) -> None:
         """Nova accepte la demande avant de chercher un hôte ; faute de place, la machine revient à
@@ -564,7 +567,12 @@ class ComputeOpenStack(ComputeSimule):
         from synelia_kernel import erreurs
 
         c = self._connexion_pour(identifiants)
-        image_id = c.compute.get_server(serveur_id).create_image(c.compute, nom)
+        image_id = c.compute.get_server(serveur_id).create_image(
+            # Toujours posée : l'image hérite sinon des propriétés de celle du serveur.
+            c.compute,
+            nom,
+            metadata={"synelia_travail": marque_courante.get() or ""},
+        )
         fin = time.monotonic() + 3600
         statut = "queued"
         while statut in ("queued", "saving", "importing") and time.monotonic() < fin:

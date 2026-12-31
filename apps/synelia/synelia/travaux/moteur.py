@@ -114,6 +114,8 @@ class Executeur:
     # valide elle-même cet identifiant en route ne doit pas le poser : on supprimerait un serveur
     # connu (`projets.hote_pve.assurer_hote` nettoie derrière lui).
     cree_serveurs: bool = False
+    # Rejouer une étape interrompue ne double ni n'abîme rien : le worker la reprend seul au boot.
+    reprise_sure: bool = False
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         ms = reglages().simulation_duree_etape_ms

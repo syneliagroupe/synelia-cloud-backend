@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -146,6 +147,40 @@ async def test_volumes_de_donnees_copies_avec_la_machine(c, monkeypatch):
     )
     r = await c.delete(f"{V}/sauvegarde/points/{p['id']}", params={"confirmation": "vm-a"})
     assert r.status_code == 204 and len(supprimes) == 1
+
+
+async def test_worker_tue_entre_la_machine_et_ses_volumes(c, monkeypatch):
+    """L'image de la machine est faite, pas la copie de son disque de données : la reprise la
+    prenait pour une copie entière, et la restauration rendait la machine sans ses données."""
+    espace = await _espace(c)
+    vm = await _creer_vm(c, espace, "vm-a")
+    volume = {"espaceId": espace, "nom": "data", "tailleGo": 20, "classe": "ssd"}
+    assert (await c.post(f"{V}/volumes", json=volume)).status_code == 202
+    vol = (await c.get(f"{V}/volumes")).json()["donnees"][0]["id"]
+    await _donnees(vol, attachedTo=vm)
+    plan = await _creer_plan(c, _plan(vm, immutable=False))
+    monkeypatch.setenv("SYNELIA_TRAVAUX_EN_LIGNE", "0")
+    monkeypatch.setenv("SYNELIA_TRAVAUX_WORKER", "1")
+    r = await c.post(f"{V}/sauvegarde/plans/{plan['id']}/execution")
+    assert r.status_code == 202, r.text
+
+    def mourir(*_a, **_k):
+        raise asyncio.CancelledError  # échappe à `except Exception`, comme un SIGKILL
+
+    jetees = []
+    monkeypatch.setattr(VmSimulee, "supprimer_instantane", lambda _s, _v, i: jetees.append(i))
+    with monkeypatch.context() as mp:
+        mp.setattr(BlockStorageSimule, "creer_snapshot", mourir)
+        async with fabrique()() as s:
+            ids = await local.reclamer(s, 10)
+        with pytest.raises(asyncio.CancelledError):
+            await local.executer_un(ids[0])
+    async with fabrique()() as s:
+        assert await local.reprendre_orphelins(s) == 1
+        assert await local.reclamer(s, 10) == ids  # repris seul, sans que personne relance
+    await local.executer_un(ids[0])
+    [p] = await _points(c)
+    assert p["tailleGo"] == 24.0 and len(jetees) == 1  # disque système et données
 
 
 async def test_expiration(c, monkeypatch):

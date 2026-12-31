@@ -115,10 +115,13 @@ class BlockStorageOpenStack(BlockStorageSimule):
             raise traduire(exc, "Volume") from None
 
     def supprimer_marques(self, marque: str, projet_id: str | None = None) -> None:
-        """Supprime les volumes nés sous cette marque, détachés d'abord."""
+        """Supprime les instantanés et les volumes nés sous cette marque, détachés d'abord."""
         c = self._c()
         if not projet_id or not c.has_service("block-storage"):
             return
+        for s in list(c.block_storage.snapshots(all_projects=True, project_id=projet_id)):
+            if porte((s.metadata or {}).get("synelia_travail"), marque):
+                self.supprimer_snapshot(s.id)
         for v in list(c.block_storage.volumes(all_projects=True, project_id=projet_id)):
             if porte((v.metadata or {}).get("synelia_travail"), marque):
                 for a in v.attachments or []:
@@ -197,7 +200,12 @@ class BlockStorageOpenStack(BlockStorageSimule):
         # l'instantané (« Invalid volume: ... status must be available »), ce qui rendrait le
         # chemin de sauvegarde réel inutilisable dans le cas même qu'il est censé couvrir.
         c = self._connexion(identifiants)
-        snap = c.block_storage.create_snapshot(volume_id=volume_id, name=nom, force=True)
+        snap = c.block_storage.create_snapshot(
+            volume_id=volume_id,
+            name=nom,
+            force=True,
+            metadata={"synelia_travail": marque_courante.get() or ""},
+        )
         snap = self._attendre_ou_retirer(c, snap, c.block_storage.delete_snapshot)
         return {"id": snap.id, "statut": snap.status}
 

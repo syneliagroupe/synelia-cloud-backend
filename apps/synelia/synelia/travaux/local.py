@@ -30,8 +30,9 @@ log = journal("travaux.local")
 async def reprendre_orphelins(session: Any) -> int:
     """Au boot : un travail resté `running` **sans** `attente` dans son contexte a été
     interrompu par un redémarrage du worker précédent — il n'y a qu'un réplica, donc s'il
-    redémarre, rien n'exécute plus ce travail. Ne **jamais** le relancer automatiquement : un
-    `vm.resize` à moitié fait n'est pas idempotent. `contexte` est une colonne JSON (pas JSONB,
+    redémarre, rien n'exécute plus ce travail. Ne pas le relancer automatiquement (un `vm.resize`
+    à moitié fait n'est pas idempotent), sauf si son exécuteur le dit sûr (`reprise_sure`) et au
+    plus deux fois : il est peut-être ce qui tue le worker. `contexte` est une colonne JSON (pas JSONB,
     voir `packages/db/synelia_db/modeles/travaux.py`) : le filtre `attente` se fait en Python,
     quelques lignes au plus."""
     lignes = (
@@ -42,13 +43,22 @@ async def reprendre_orphelins(session: Any) -> int:
         if (travail.contexte or {}).get("attente"):
             continue
         taches = [dict(t) for t in travail.taches or []]
+        ex = moteur.executeur_pour(travail.type)
+        if ex.reprise_sure and (travail.essai or 0) < 3 and not moteur.annulation_demandee(travail):  # noqa: PLR2004
+            for t in taches:
+                if t.get("statut") == "running":
+                    t["statut"] = "pending"
+            travail.taches = taches
+            travail.statut = "queued"
+            n += 1
+            continue
         for t in taches:
             if t.get("statut") == "running":
                 t["statut"] = "failed"
                 t["message"] = "Interrompu par un redémarrage du worker"
         travail.taches = taches
         index = moteur.point_de_reprise(travail)
-        if moteur.executeur_pour(travail.type).cree_serveurs and index < len(taches):
+        if ex.cree_serveurs and index < len(taches):
             travail.contexte = {**travail.contexte, "etape_interrompue": index}
         if moteur.annulation_demandee(travail):
             travail.contexte = {**travail.contexte, "compensation_due": True}

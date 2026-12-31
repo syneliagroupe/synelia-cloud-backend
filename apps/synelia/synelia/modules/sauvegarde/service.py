@@ -18,8 +18,10 @@ from synelia_kernel.chiffrement import dechiffrer
 from synelia_kernel.dates import iso, maintenant
 from synelia_kernel.ids import nouvel_id
 from synelia_kernel.journal import journal
+from synelia_kernel.marque import marquer
 
 from synelia import push
+from synelia.cibles import supprimer_serveurs_marques
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.modules.projets import copies_base
@@ -288,6 +290,7 @@ async def _copier(
         "type": type_cible(cible),
         "nature": "snapshot",
         "taille_go": 0.0,
+        "entiere": False,
         "snapshot_ids": [],
         "volume_ids": [],
     }
@@ -447,6 +450,7 @@ async def prevenir_echec(ctx: Contexte, travail: Travail, lien: str) -> None:
 @executeur("backup.run")
 class ExecuteurSauvegarde(Executeur):
     compensable = True
+    reprise_sure = True  # une copie entamée est jetée, une copie finie gardée
 
     async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
         plan = await depot.obtenir(ctx, travail.cible_id or "")
@@ -472,10 +476,18 @@ class ExecuteurSauvegarde(Executeur):
 
             echecs: list[str] = []
             for cible in await cibles(ctx, plan.scope, plan.id):
-                if cible.id in copies:
-                    continue  # reprise après un arrêt du worker
+                marque = f"{travail.id}/{index}/{cible.id}"
+                if (travail.essai or 0) > 1:  # reprise après un arrêt du worker
+                    if (faite := copies.get(cible.id)) and faite.get("entiere", True):
+                        continue
+                    if faite:
+                        await _supprimer_copie(ctx, copies.pop(cible.id))
+                    if not isinstance(cible, m.ServiceProjet):
+                        await supprimer_serveurs_marques(ctx, cible.espaceId, marque)
                 try:
-                    await _copier(ctx, plan, cible, noter)
+                    with marquer(marque):
+                        await _copier(ctx, plan, cible, noter)
+                    await noter({**copies[cible.id], "entiere": True})
                     if reserve := copies[cible.id].get("avertissement"):
                         echecs.append(f"{cible.nom} : {reserve}")
                 except Exception as exc:  # noqa: BLE001 — une machine en échec ne prive pas les autres
@@ -544,6 +556,14 @@ class ExecuteurSauvegarde(Executeur):
         await prevenir_echec(ctx, travail, "/app/sauvegarde")
         await self._jeter(ctx, travail, "rebuts")
         await self._jeter(ctx, travail, "copies")
+        if plan := await depot.trouver(ctx, travail.cible_id or ""):
+            espaces = {
+                c.espaceId
+                for c in await cibles(ctx, plan.scope, plan.id)
+                if not isinstance(c, m.ServiceProjet)
+            }
+            for espace_id in espaces:  # la copie en cours quand le worker est mort
+                await supprimer_serveurs_marques(ctx, espace_id, travail.id)
 
     async def _jeter(self, ctx: Contexte, travail: Travail, cle: str) -> None:
         while restantes := travail.contexte.get(cle):

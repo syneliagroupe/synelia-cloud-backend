@@ -93,7 +93,14 @@ def test_serveur_marque_a_la_creation_et_retrouve_par_sa_marque(monkeypatch):
         servers=lister,
     )
     compute = ComputeOpenStack()
-    connexion = SimpleNamespace(compute=nova, current_project_id="plateforme")
+    images = [
+        SimpleNamespace(id="img-a", properties={"synelia_travail": "t1/2"}),
+        SimpleNamespace(id="img-b", properties={}),
+    ]
+    glance = SimpleNamespace(
+        images=lambda: images, delete_image=lambda i, ignore_missing: supprimes.append(i)
+    )
+    connexion = SimpleNamespace(compute=nova, image=glance, current_project_id="plateforme")
     monkeypatch.setattr(compute, "_c", lambda: connexion)
     monkeypatch.setattr(compute, "supprimer_serveur", supprimes.append)
     with marquer("t1/1"):
@@ -102,7 +109,7 @@ def test_serveur_marque_a_la_creation_et_retrouve_par_sa_marque(monkeypatch):
     assert crees[0]["metadata"]["synelia_travail"] == "t1/1"
     assert "synelia_travail" not in crees[1]["metadata"]
     compute.supprimer_marques("t1", "projet")
-    assert set(supprimes) == {"a"}
+    assert set(supprimes) == {"a", "img-a"}
     assert [f["project_id"] for f in filtres] == ["projet", "plateforme"]
 
 
@@ -194,7 +201,7 @@ def test_instantane_attend_un_glance_lent_et_ne_laisse_pas_d_image(
             raise r
         return SimpleNamespace(status=r)
 
-    serveur = SimpleNamespace(create_image=lambda *_: "img")
+    serveur = SimpleNamespace(create_image=lambda *_, metadata: "img")
     c = SimpleNamespace(
         compute=SimpleNamespace(get_server=lambda _: serveur),
         image=SimpleNamespace(
