@@ -17,8 +17,8 @@ for n in comp1 comp2; do
     for u in root stack; do
       d=$(eval echo ~$u)/.ssh
       install -d -m 700 -o $u -g $u "$d"
-      install -m 600 -o $u -g $u "$t/labo" "$d/id_ed25519"
-      printf "Host 172.16.0.* comp*\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n" > "$d/config"
+      install -m 600 -o $u -g $u "$t/labo" "$d/labo"
+      printf "Host 172.16.0.* comp*\n  IdentityFile ~/.ssh/labo\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n" > "$d/config"
       chown $u: "$d/config"
     done
     grep -qf "$t/labo.pub" /opt/stack/.ssh/authorized_keys 2>/dev/null ||

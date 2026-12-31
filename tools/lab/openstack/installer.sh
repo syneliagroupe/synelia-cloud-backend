@@ -10,7 +10,7 @@ ip=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update -q
-apt-get install -yq git curl lvm2 rsync iptables sudo python3-dev build-essential
+apt-get install -yq git curl lvm2 rsync iptables sudo crudini python3-dev build-essential
 if [ ! -f /swap ]; then
   fallocate -l 6G /swap && chmod 600 /swap && mkswap /swap && echo '/swap none swap sw 0 0' >> /etc/fstab
 fi
