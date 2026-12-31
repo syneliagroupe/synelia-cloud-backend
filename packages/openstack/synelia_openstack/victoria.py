@@ -36,7 +36,7 @@ _FENETRES: dict[str, tuple[int, int]] = {
 
 class VictoriaSimule:
     def lien_logs(self, recherche: str | None = None) -> str:
-        base = os.environ.get(ENV_LOGS_URL, "https://victorialogs.synelia.cloud")
+        base = os.environ.get(ENV_LOGS_URL) or "https://victorialogs.synelia.cloud"
         # `recherche` est un texte libre côté utilisateur (peut contenir `&`, `#`, espaces…) :
         # non échappé, il tronquait ou corrompait silencieusement le lien de sortie généré
         # (vérifié en direct : `?recherche=error & disk#1 100%` produisait un lien
