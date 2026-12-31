@@ -3,6 +3,7 @@
 Le client est l'admin plateforme (super_admin) : on crée une organisation puis on y
 travaille via `X-Organisation-Id` pour sceller les opérations sur les membres de celle-ci."""
 
+import pyotp
 from synelia_kernel import courriel
 from synelia_testing import inscrire_et_verifier
 
@@ -233,7 +234,7 @@ async def test_cycle_invitation(client):
 
 
 async def test_second_facteur_exige_pour_un_membre(client):
-    oid, email = await _creer_org(client)
+    oid, _ = await _creer_org(client)
     h = _headers(oid)
     mem = (await client.get("/v1/membres", headers=h)).json()["donnees"][0]
     assert mem["mfaExigee"] is False
@@ -262,7 +263,7 @@ async def test_invitation_porte_l_exigence_et_la_relance_change_le_lien(client, 
     oid, _ = await _creer_org(client)
     r = await client.post(
         "/v1/invitations",
-        json={"email": "Nov@invite.ci", "role": "operator", "mfaExigee": True},
+        json={"email": "Nov@invite.ci", "role": "operator", "scopeType": "org", "mfaExigee": True},
         headers=_headers(oid),
     )
     assert r.status_code == 201 and r.json()["mfaExigee"] is True, r.text
@@ -271,3 +272,41 @@ async def test_invitation_porte_l_exigence_et_la_relance_change_le_lien(client, 
     ancien, nouveau = (lien.rsplit("/", 1)[-1] for lien in liens)
     assert (await client.get(f"/v1/auth/invitations/{ancien}")).status_code == 404
     assert (await client.get(f"/v1/auth/invitations/{nouveau}")).status_code == 200
+
+
+async def test_membre_configure_a_la_connexion_le_second_facteur_exige(client):
+    """Sans ce parcours, exiger le second facteur d'un compte qui n'en a pas l'enfermait dehors."""
+    session = await inscrire_et_verifier(
+        client,
+        "seul@membre.ci",
+        "Seul Membre",
+        "Membre!2026",
+        organisation={"nom": "Organisation MFA", "pays": "CI"},
+    )
+    h = {"Authorization": f"Bearer {session['accessToken']}"}
+    mem = (await client.get("/v1/membres", headers=h)).json()["donnees"][0]
+    r = await client.patch(f"/v1/membres/{mem['id']}", json={"mfaExigee": True}, headers=h)
+    assert r.status_code == 200, r.text
+
+    ids = {"email": "seul@membre.ci", "motDePasse": "Membre!2026"}
+    rep = (await client.post("/v1/auth/connexion", json=ids)).json()
+    assert rep["mfaRequis"] and rep["enrolementMfa"] and "accessToken" not in rep
+    defi = rep["defiMfa"]
+
+    r = await client.post("/v1/auth/mfa", json={"defiMfa": defi, "code": "000000"})
+    assert r.status_code == 422, r.text
+    r = await client.post("/v1/auth/mfa/enrolement", json={"defiMfa": defi})
+    assert r.status_code == 201, r.text
+    secret = r.json()["secret"]
+    code = pyotp.TOTP(secret).now()
+    r = await client.post("/v1/auth/mfa", json={"defiMfa": defi, "code": code})
+    assert r.status_code == 200 and r.json()["accessToken"], r.text
+    h = {"Authorization": f"Bearer {r.json()['accessToken']}"}
+
+    # Exigé : on ne le retire pas. Actif : le mot de passe seul ne permet pas de le remplacer.
+    r = await client.delete("/v1/moi/mfa", headers=h)
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "mfa_exigee", r.text
+    rep = (await client.post("/v1/auth/connexion", json=ids)).json()
+    assert rep["mfaRequis"] and not rep["enrolementMfa"]
+    r = await client.post("/v1/auth/mfa/enrolement", json={"defiMfa": rep["defiMfa"]})
+    assert r.status_code == 409 and r.json()["erreur"]["code"] == "mfa_deja_actif", r.text

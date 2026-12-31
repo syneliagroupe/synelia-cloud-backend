@@ -8,11 +8,21 @@ from sqlalchemy import select
 from synelia_contract import rbac
 from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, SessionAuth, Utilisateur
+from synelia_kernel.chiffrement import chiffrer, dechiffrer
 from synelia_kernel.config import reglages
 from synelia_kernel.dates import dans, maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
-from synelia.securite import emettre_acces, hacher_jeton, mfa_imposee, politiques_securite
+from synelia.securite import (
+    emettre_acces,
+    hacher_jeton,
+    hacher_mot_de_passe,
+    mfa_imposee,
+    nouveau_secret_totp,
+    politiques_securite,
+    uri_totp,
+    verifier_totp,
+)
 
 
 def utilisateur_contrat(u: Utilisateur) -> dict[str, Any]:
@@ -128,6 +138,8 @@ async def ouvrir_session(
             "expiresIn": 300,
             "mfaRequis": True,
             "defiMfa": s.mfa_defi,
+            # Exigé sans être configuré : `/auth/mfa/enrolement` avant de saisir un code.
+            "enrolementMfa": not u.mfa_active,
             "utilisateur": utilisateur_contrat(u),
         }
     acces = emettre_acces(
@@ -145,6 +157,40 @@ async def ouvrir_session(
     }
 
 
+def preparer_mfa(u: Utilisateur) -> dict[str, Any]:
+    """Secret et codes de secours, mis en attente : ni la connexion ni un second facteur déjà
+    actif ne changent avant `activer_mfa_en_attente`."""
+    secret = nouveau_secret_totp()
+    codes = [jeton_opaque(6)[:10] for _ in range(8)]
+    u.preferences = {
+        **(u.preferences or {}),
+        "mfa_en_attente": {
+            "secret_chiffre": chiffrer(secret),
+            "codes_secours_hash": [hacher_mot_de_passe(c) for c in codes],
+        },
+    }
+    return {"secret": secret, "urlOtpauth": uri_totp(secret, u.email), "codesSecours": codes}
+
+
+def sans_mfa(u: Utilisateur) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in (u.preferences or {}).items()
+        if k not in ("mfa_en_attente", "codes_secours_hash")
+    }
+
+
+def activer_mfa_en_attente(u: Utilisateur, code: str) -> bool:
+    """Un premier code valide active le secret en attente ; sinon rien ne change."""
+    attente = (u.preferences or {}).get("mfa_en_attente")
+    if not attente or not verifier_totp(dechiffrer(attente["secret_chiffre"]), code):
+        return False
+    u.mfa_secret_chiffre = attente["secret_chiffre"]
+    u.mfa_active = True
+    u.preferences = {**sans_mfa(u), "codes_secours_hash": attente["codes_secours_hash"]}
+    return True
+
+
 async def valider_defi(session, defi: str) -> SessionAuth | None:
     s = (
         await session.execute(
@@ -156,11 +202,10 @@ async def valider_defi(session, defi: str) -> SessionAuth | None:
     return s
 
 
+async def mfa_imposee_par(session, u: Utilisateur, org_id: str) -> bool:
+    o = await session.get(Organisation, org_id)
+    return bool(o) and mfa_imposee(o.politiques, u.email)
+
+
 async def mfa_exigee(session, u: Utilisateur, org_id: str | None) -> bool:
-    if u.mfa_active:
-        return True
-    if org_id:
-        o = await session.get(Organisation, org_id)
-        if o and mfa_imposee(o.politiques, u.email):
-            return True
-    return False
+    return bool(u.mfa_active or (org_id and await mfa_imposee_par(session, u, org_id)))

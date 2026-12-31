@@ -130,6 +130,8 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
     assert u is not None
     secret = dechiffrer(u.mfa_secret_chiffre) if u.mfa_secret_chiffre else None
     totp_valide = secret is not None and verifier_totp(secret, corps.code)
+    enrolement = not u.mfa_active and service.activer_mfa_en_attente(u, corps.code)
+    totp_valide = totp_valide or enrolement
     code_secours_utilise = None
     if not totp_valide:
         # `POST /moi/mfa` génère et présente huit codes de secours à usage unique
@@ -165,7 +167,10 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
         cible_id=u.id,
         cible=u.email,
         org_id=s.org_id,
-        details={"codeSecoursUtilise": code_secours_utilise is not None},
+        details={
+            "codeSecoursUtilise": code_secours_utilise is not None,
+            "enrolement": enrolement,
+        },
     )
     return {
         "accessToken": acces,
@@ -177,6 +182,34 @@ async def valider_mfa(ctx: CtxPublic, corps: m.AuthMfaPostRequest) -> Any:
         "roleActif": s.role,
         "mfaRequis": False,
     }
+
+
+@router.post(
+    "/mfa/enrolement",
+    response_model=m.AuthMfaEnrolementPostResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def enroler_mfa_connexion(ctx: CtxPublic, corps: m.AuthMfaEnrolementPostRequest) -> Any:
+    """Second facteur exigé d'un compte qui n'en a pas : il le configure avec son défi."""
+    s = await service.valider_defi(ctx.session, corps.defiMfa)
+    if s is None or s.expire_le < maintenant():
+        raise erreurs.non_authentifie("Défi MFA inconnu ou expiré.")
+    u = await ctx.session.get(Utilisateur, s.utilisateur_id)
+    assert u is not None
+    if u.mfa_active:
+        # Le mot de passe seul ne doit jamais permettre de remplacer un facteur actif.
+        raise erreurs.conflit("Ce compte a déjà un second facteur.", code="mfa_deja_actif")
+    rep = service.preparer_mfa(u)
+    await journaliser(
+        ctx,
+        action="auth.mfa_enrolement",
+        acteur=(u.id, u.email),
+        cible_type="utilisateur",
+        cible_id=u.id,
+        cible=u.email,
+        org_id=s.org_id,
+    )
+    return rep
 
 
 @router.post("/rafraichir", response_model=m.Session, response_model_exclude_none=True)
