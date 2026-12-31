@@ -227,6 +227,99 @@ async def test_cycle_facture_une_fois_le_mois_precedent(auto, courriels):
     assert c["statut"] == "termine" and c["facturesEmises"] == len(factures)
 
 
+@pytest.mark.parametrize("espace_supprime", [False, True])
+async def test_avance_deduite_des_factures(auto, courriels, monkeypatch, espace_supprime):
+    """Premier mois partiel couvert, reste reporté sur la facture suivante, même si l'Espace payé
+    d'avance n'existe plus. Chaque franc ne sert qu'une fois."""
+    from types import SimpleNamespace
+
+    from synelia.modules.facturation import avance, paystack, service
+
+    usage = {"2026-12": 10_000, "2027-01": 50_000}
+    vraie = metrologie.consommation
+
+    async def _consommation(ctx, periode, *a, **k):
+        cons = await vraie(ctx, periode, *a, **k)
+        ht = usage[periode] if ctx.org_id in (org, autre) else 0
+        return {**cons, "total": ht, "postes": [dict.fromkeys(metrologie.FAMILLES, 1)]}
+
+    monkeypatch.setattr(metrologie, "consommation", _consommation)
+    org = await _org("Avance", tenant_plan=None, cree_le=_le(2026, 12, 20))
+    autre = await _org("Sans avance", tenant_plan=None)
+    espace = nouvel_id()
+    async with fabrique()() as s:
+        ctx = SimpleNamespace(session=s)
+        await service.crediter(ctx, org, "Prépaiement Paystack", 53_100)
+        await service.crediter(
+            ctx, org, "Paiement facture SYN-1", 999
+        )  # un règlement, pas un solde
+        s.add(Ressource(id=espace, org_id=org, type="espace", nom="EC-ABJ-01", donnees={}))
+        retenue = service.Ecriture(
+            id=nouvel_id(), orgId=org, libelle="Avance", type=avance.RETENUE, montant=53_100
+        ).model_dump()
+        s.add(
+            Ressource(
+                id=retenue["id"], org_id=org, type="ecriture", parent_id=espace, donnees=retenue
+            )
+        )
+        await s.commit()
+
+    async def etat() -> tuple[int, int]:
+        """(solde, part encore réservée à l'Espace)"""
+        async with fabrique()() as s:
+            ctx = paystack._ContexteService(session=s, reglages=reglages(), org_id_force=org)
+            reserve = (await s.get(Ressource, retenue["id"])).donnees["montant"]
+            return await service.solde_credit(ctx), reserve
+
+    await _passer(_le(2026, 12, 31, 14))
+    [t] = [t for t in await _passer(_le(2027, 1, 1, 2)) if t.type == "facturation.cycle"]
+    f = {f["orgId"]: f for f in await _factures("2026-12")}
+    assert (f[org]["sousTotal"], f[org]["total"], f[org]["avanceDeduite"]) == (
+        10_000,
+        11_800,
+        11_800,
+    )
+    assert (f[org]["statut"], f[org]["moyen"]) == ("payee", "prepaye")
+    assert cycle._annonce(f[org]).endswith("Vous n'avez rien à payer.")
+    assert "avanceDeduite" not in f[autre] and f[autre]["statut"] == "emise"
+    assert await etat() == (41_300, 41_300)
+
+    # Rejouer le cycle ne déduit pas une seconde fois.
+    async with fabrique()() as s:
+        await s.execute(update(Travail).where(Travail.id == t.id).values(statut="running"))
+        if espace_supprime:
+            await s.execute(
+                update(Ressource).where(Ressource.id == espace).values(supprime_le=maintenant())
+            )
+        await s.commit()
+    await local.executer_un(t.id)
+    assert await etat() == (41_300, 41_300)
+
+    await _passer(_le(2027, 2, 1, 2))
+    f = {f["orgId"]: f for f in await _factures("2027-01")}[org]
+    # L'horloge simulée a pu dépasser l'échéance : due, relancée ou non.
+    assert (f["total"], f["avanceDeduite"]) == (59_000, 41_300) and f["statut"] != "payee"
+    assert "Net à payer : 17700 XOF." in cycle._annonce(f)
+    assert await etat() == (0, 41_300 if espace_supprime else 0)
+
+    async with fabrique()() as s:
+        ctx = paystack._ContexteService(session=s, reglages=reglages(), org_id_force=org)
+        contenu = (await service.pdf_facture(ctx, f["id"]))[1]
+        assert b"-41 300 FCFA" in contenu and b"17 700 FCFA" in contenu
+
+    # Seul le net solde la facture.
+    async def payer(montant: int) -> bool:
+        ref = paystack.generer_reference(org, f["id"])
+        return await paystack.enregistrer_paiement(
+            org, f["id"], montant, moyen="carte", reference=ref
+        )
+
+    assert not await payer(59_000)
+    assert await payer(17_700)
+    assert {f["orgId"]: f for f in await _factures("2027-01")}[org]["statut"] == "payee"
+    assert (await etat())[0] == 0
+
+
 async def test_cycle_rattrape_un_mois_manque(auto, courriels):
     a = await _org("Alpha")
     await _passer(_le(2026, 9, 20))

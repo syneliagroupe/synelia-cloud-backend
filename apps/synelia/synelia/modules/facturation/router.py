@@ -208,12 +208,12 @@ async def initier_paiement_paystack(
     return {
         "reference": paystack.generer_reference(ctx.org_id, factureId),
         "clePublique": cle_publique,
-        "montant": facture.total,
+        "montant": service.net_a_payer(facture),
         "devise": facture.devise,
         "email": u.email if u else ctx.principal.email if ctx.principal else "",
         # XOF n'a pas de sous-unité mais l'API Paystack attend systématiquement le montant
         # x100 — vérifié en sandbox : envoyer la valeur brute la divise par cent à l'affichage.
-        "montantMineur": facture.total * 100,
+        "montantMineur": service.net_a_payer(facture) * 100,
         "canaux": ["card", "mobile_money"],
         "simule": paystack.simule(),
     }

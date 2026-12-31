@@ -34,6 +34,7 @@ from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps.contexte import Principal
 from synelia.modules.facturation.cycle import _prevenir
+from synelia.modules.facturation.service import net_a_payer
 
 log = journal("paystack")
 
@@ -173,16 +174,16 @@ async def enregistrer_paiement(
                     return False
                 if await _reference_deja_au_journal(session, org_id, facture_id, reference):
                     return True
-                if montant is not None and montant != facture.total:
+                if montant is not None and montant != net_a_payer(facture):
                     log.warning(
                         "paystack.montant_incoherent",
                         facture_id=facture_id,
-                        attendu=facture.total,
+                        attendu=net_a_payer(facture),
                         recu=montant,
                     )
                     return False
             solde = facture is not None and facture.statut in STATUTS_PAYABLES
-            montant = montant if montant is not None else (facture.total if facture else 0)
+            montant = montant if montant is not None else (net_a_payer(facture) if facture else 0)
             if solde:
                 assert facture is not None
                 libelle = f"Paiement Paystack facture {facture.numero}"
@@ -235,7 +236,7 @@ async def enregistrer_paiement(
                     facture.model_dump(mode="json"),
                     f"Paiement reçu : facture {facture.numero}",
                     f"Nous avons bien reçu le paiement de la facture {facture.numero}, d'un "
-                    f"montant de {facture.total} {facture.devise}.",
+                    f"montant de {net_a_payer(facture)} {facture.devise}.",
                 )
             return True
     finally:
