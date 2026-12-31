@@ -5,6 +5,7 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 export BASE=${BASE:-/root/web-lab}
 mkdir -p "$BASE"
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 cd "$(dirname "$0")/../../.."
 set -a
 . "${LABO_ENV:-/root/synelia-lab.env}"
