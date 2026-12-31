@@ -79,11 +79,13 @@ async def essai(app: Any) -> None:
         "pools": [pool(1)],
         "modules": [],
     }
-    await faire("POST", "/kubernetes", json=corps)
 
     async def cluster() -> dict:
         d = (await appel("GET", "/kubernetes?parPage=200")).json()["donnees"]
-        return next(x for x in d if x["nom"] == "Essai")
+        return next((x for x in d if x["nom"] == "Essai"), {})
+
+    if not await cluster():
+        await faire("POST", "/kubernetes", json=corps)
 
     async def en_service() -> bool:
         return (await cluster())["statut"] == "running"
@@ -116,6 +118,31 @@ async def essai(app: Any) -> None:
     await jusqu_a("nginx répond par le load balancer", servi, 180)
     dire("service publié :", ip)
     k("delete", "svc", "temoin")
+
+    pvc = {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "donnees"},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "1Gi"}},
+        },
+    }
+    fichier = KC.with_name("pvc.json")
+    fichier.write_text(json.dumps(pvc))
+    k("apply", "-f", str(fichier))
+
+    async def lie() -> bool:
+        return k("get", "pvc", "donnees", "-o", "jsonpath={.status.phase}") == "Bound"
+
+    await jusqu_a("un volume Cinder répond à la demande du cluster", lie, 300)
+    k("delete", "pvc", "donnees")
+
+    async def rendu() -> bool:
+        return not json.loads(k("get", "pv", "-o", "json"))["items"]
+
+    await jusqu_a("le volume est rendu", rendu, 180)
+    dire("volume créé puis rendu par le cluster")
 
     await faire("PATCH", fiche + "/pools/Web", json=pool(2))
     await prets(3, DEPART)
