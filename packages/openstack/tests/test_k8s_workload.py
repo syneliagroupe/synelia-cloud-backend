@@ -9,11 +9,12 @@ pour le même motif)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from synelia_kernel.erreurs import AppError
-from synelia_openstack.k8s_workload import K8sWorkloadReel
+from synelia_openstack.k8s_workload import ETIQUETTE_ORG, ETIQUETTE_RESSOURCE, K8sWorkloadReel
 
 
 class HttpException(Exception):
@@ -85,6 +86,28 @@ def test_attendre_deployment_ne_croit_pas_l_ancienne_version(monkeypatch, pret):
         with pytest.raises(AppError, match="ImagePullBackOff") as exc_info:
             K8sWorkloadReel().attendre_deployment("ns", "x", 60)
         assert exc_info.value.statut == 424
+
+
+def test_le_collecteur_lit_les_etiquettes_posees_sur_les_pods(monkeypatch):
+    from kubernetes import client
+
+    poses = []
+    api = SimpleNamespace(
+        create_namespaced_deployment=lambda ns, d: poses.append(d),
+        create_namespaced_service=lambda ns, s: None,
+    )
+    monkeypatch.setattr(K8sWorkloadReel, "_api_client", lambda self: None)
+    monkeypatch.setattr(K8sWorkloadReel, "_retirer_cronjob", lambda self, *a: None)
+    monkeypatch.setattr(client, "AppsV1Api", lambda _: api)
+    monkeypatch.setattr(client, "CoreV1Api", lambda _: api)
+    etiquettes = {ETIQUETTE_ORG: "org-a", ETIQUETTE_RESSOURCE: "svc-1"}
+    K8sWorkloadReel().appliquer_deployment("ns", "web", "nginx", etiquettes=etiquettes)
+    [d] = poses
+    assert d.spec.template.metadata.labels == {**etiquettes, "app": "web"}
+    assert d.spec.selector.match_labels == {"app": "web"}  # immuable une fois posé
+
+    collecteur = Path(__file__).parents[3] / "docs/runbooks/journaux-vector.yaml"
+    assert all(e in collecteur.read_text() for e in etiquettes)
 
 
 @pytest.mark.parametrize("reussit", [True, False])
