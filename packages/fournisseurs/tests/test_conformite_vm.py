@@ -109,6 +109,11 @@ class FauxPve:
                 self.archives = [a for a in self.archives if a["volid"] != unquote("/".join(p[5:]))]
                 return ok()
             vmid = req.url.params.get("vmid")
+            if p[3] == "local-lvm":
+                etats = self.vms[int(vmid)]["etats"]
+                return ok(
+                    [{"volid": f"local-lvm:vm-{vmid}-state-{n}", "size": 5 * 2**30} for n in etats]
+                )
             return ok([a for a in self.archives if a["vmid"] == vmid])
         if p[0] == "nodes" and p[2:] == ["qemu"] and req.method == "POST":
             self.restaurations.append(corps["archive"])
@@ -188,9 +193,13 @@ class FauxPve:
             return ok({"result": [{"name": "lo"}, {"name": "eth0", "ip-addresses": ips}]})
         if reste == ["snapshot"] and req.method == "POST":
             vm["snaps"].add(corps["snapname"])
+            vm.setdefault("etats", {})[corps["snapname"]] = corps.get("vmstate") == "1"
             return tache()
         if reste == ["snapshot"] and req.method == "GET":
             return ok([{"name": n} for n in vm["snaps"]] + [{"name": "current"}])
+        if reste[:1] == ["snapshot"] and reste[2:] == ["config"]:
+            etat = vm["etats"][reste[1]]
+            return ok({"vmstate": f"local-lvm:vm-{vmid}-state-{reste[1]}"} if etat else {})
         if reste[:1] == ["snapshot"] and len(reste) == 2 and req.method == "DELETE":
             vm["snaps"].discard(reste[1])
             return tache()
@@ -236,6 +245,9 @@ def test_cycle_de_vie(pil: v.PiloteVm) -> None:
 
     pil.redimensionner(vm.id, next(g for g in pil.gabarits() if g.vcpu == 4))
     ref = pil.instantane(vm.id, "avant maj")
+    taille, memoire = pil.details_instantane(vm.id, ref)
+    assert taille >= 0 and memoire is False
+    pil.cartes_reseau(vm.id, 2)
     pil.restaurer(vm.id, ref)
     assert pil.instantane_utilisable(vm.id, ref)
     pil.supprimer_instantane(vm.id, ref)
@@ -549,3 +561,77 @@ def test_proxmox_volume_est_un_disque_de_vm() -> None:
     vol.detacher(volid, vm)
     vol.supprimer(volid)
     assert not any(str(x).startswith(volid) for x in conf.values())
+
+
+def test_proxmox_cartes_reseau_et_instantane_avec_memoire() -> None:
+    pve, faux = _proxmox()
+    vm = pve.creer(v.SpecVm("w", "9000", GABARIT, reseau_id="vnet1")).id
+    vmid = int(vm.split("/")[1])
+    # `net1` porte l'IP publique : ni touchée, ni comptée.
+    faux.vms[vmid]["config"].update(net1="virtio,bridge=vmbr1", ipconfig1="ip=1.2.3.4/28")
+    pve.cartes_reseau(vm, 3)
+    conf = faux.vms[vmid]["config"]
+    assert conf["net2"] == conf["net3"] == "virtio,bridge=vnet1,firewall=1"
+    assert conf["ipconfig2"] == "ip=dhcp" and "net4" not in conf
+    assert faux.appels[-2][1].endswith("/status/reboot")  # cloud-init relit au démarrage
+    pve.cartes_reseau(vm, 1)
+    retrait = [c for m_, ch, c in faux.appels if ch.endswith("/config") and "delete" in c]
+    assert retrait == [{"delete": "net2,ipconfig2,net3,ipconfig3"}]
+
+    ref = pve.instantane(vm, "chaud", memoire=True)
+    assert pve.details_instantane(vm, ref) == (5.0, True)
+
+
+def test_openstack_cartes_reseau(monkeypatch) -> None:
+    """Nova et Neutron réduits à ce que `cartes_reseau` appelle."""
+    from types import SimpleNamespace as N
+
+    from synelia_openstack.compute import ComputeOpenStack
+
+    cartes = [N(port_id="b", net_id="n", fixed_ips=[{"ip_address": "10.0.0.9"}])]
+    groupes = {"b": ["sg-web"]}
+    porte_ip: set[str] = set()
+
+    def creer(serveur, net_id):
+        pid = f"a{len(cartes)}"
+        groupes[pid] = ["default"]
+        cartes.insert(0, N(port_id=pid, net_id=net_id, fixed_ips=[]))  # Nova trie à sa façon
+
+    def retirer(port_id, server):
+        cartes[:] = [c for c in cartes if c.port_id != port_id]
+
+    port = lambda i: N(id=i, security_group_ids=groupes[i])  # noqa: E731
+    c = N(
+        compute=N(
+            server_interfaces=lambda s: list(cartes),
+            create_server_interface=creer,
+            delete_server_interface=retirer,
+        ),
+        network=N(
+            get_port=port,
+            ports=lambda device_id: [port(x.port_id) for x in cartes],
+            update_port=lambda i, security_group_ids: groupes.update({i: security_group_ids}),
+            ips=lambda port_id: [1] if port_id in porte_ip else [],
+        ),
+    )
+    nova = ComputeOpenStack()
+    monkeypatch.setattr(nova, "_c", lambda: c)
+    monkeypatch.setattr(nova, "ip_privee_serveur", lambda s: "10.0.0.9")
+    nova.cartes_reseau("s", 3)
+    assert len(cartes) == 3 and set(map(tuple, groupes.values())) == {("sg-web",)}
+    porte_ip.add("a1")
+    with pytest.raises(erreurs.AppError) as e:
+        nova.cartes_reseau("s", 1)
+    assert e.value.statut == 409 and len(cartes) == 3
+    nova.cartes_reseau("s", 2)
+    assert {x.port_id for x in cartes} == {"b", "a1"}
+
+
+def test_openstack_ip_publique_sans_port_echoue(monkeypatch) -> None:
+    from synelia_fournisseurs.openstack import ReseauOpenStack
+
+    pil = ReseauOpenStack()
+    monkeypatch.setattr(pil._id, "associer_ip_flottante", lambda ip, vm: None)
+    with pytest.raises(erreurs.AppError) as e:
+        pil.associer_ip("fip", "srv")
+    assert e.value.statut == 424

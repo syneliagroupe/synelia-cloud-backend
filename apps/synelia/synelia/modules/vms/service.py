@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 from sqlalchemy import select
 from synelia_contract import modeles as m
@@ -68,12 +69,132 @@ def _cles(entre: dict, cle_admin: dict) -> tuple[str, ...]:
     )
 
 
-def ip_privee(vm: m.Vm) -> str:
-    return f"10.{hash(vm.nom) % 250}.0.{hash(vm.os) % 250 + 2}"
+# Rien d'autre n'a jamais été posé sur une machine : tout écart à ce matériel, hors nombre de
+# cartes réseau, est refusé plutôt qu'écrit sur la fiche.
+MATERIEL_DEFAUT = m.MateielVirtuel(scsiControllers=1, nics=1, usb=False, secureBoot=False)
+_LIBELLES_MATERIEL = {
+    "scsiControllers": "contrôleurs SCSI",
+    "usb": "redirection USB",
+    "secureBoot": "Secure Boot",
+    "videoMo": "mémoire vidéo",
+    "vtpm": "vTPM",
+}
 
 
-def ip_publique(vm: m.Vm) -> str:
-    return f"196.202.{hash(vm.nom) % 250}.{hash(vm.os) % 250 + 2}"
+def verifier_cartes(nics: int) -> None:
+    if not 1 <= nics <= 8:
+        raise erreurs.validation(
+            "Nombre de cartes réseau hors limites.", champs={"nics": "De 1 à 8 cartes."}
+        )
+
+
+def verifier_materiel(voulu: m.MateielVirtuel) -> None:
+    refuses = [
+        libelle
+        for champ, libelle in _LIBELLES_MATERIEL.items()
+        if (getattr(voulu, champ) or 0) != (getattr(MATERIEL_DEFAUT, champ) or 0)
+    ]
+    if refuses:
+        raise erreurs.non_porte(
+            f"Réglage non disponible : {', '.join(refuses)}. Seul le nombre de cartes réseau "
+            "se modifie."
+        )
+    verifier_cartes(voulu.nics)
+
+
+# ── Adresses : celles que l'amont donne, ou aucune ───────────────────────
+_ATTENTE_IP_S = 120.0  # un invité Proxmox met une minute à démarrer puis à répondre
+_PAS_IP_S = 5.0
+
+
+async def attendre_ips_privees(p, serveurs: list[str]) -> dict[str, str]:
+    """Les adresses privées que l'amont connaît, serveur par serveur, dans un délai commun. Un
+    serveur absent du résultat n'a pas encore d'adresse connue : la lecture de la fiche la
+    complétera (`_ips_sinceres`), on n'en invente pas."""
+    trouvees: dict[str, str] = {}
+    fin = time.monotonic() + _ATTENTE_IP_S
+    while True:
+        for sid in serveurs:
+            if sid not in trouvees and (ip := await p.ip_privee(sid)):
+                trouvees[sid] = ip
+        if len(trouvees) == len(set(serveurs)) or time.monotonic() >= fin:
+            return trouvees
+        await asyncio.sleep(_PAS_IP_S)
+
+
+async def _attribuer_ip_publique(ctx: Contexte, vm: m.Vm, travail: Travail) -> str:
+    """Réserve une IP publique et l'attache à la VM ; rend l'adresse. Rejouable : l'IP déjà
+    réservée par un essai précédent de ce travail est reprise, pas doublée."""
+    from synelia.modules.reseau import service as reseau
+
+    ip_id = travail.contexte.get("ip_publique_id")
+    if not ip_id:
+        amont_ip = await reseau.reserver_ip_amont(ctx, vm.espaceId)
+        ip = await reseau.depot_ip.creer(
+            ctx,
+            m.IpPublique(id=nouvel_id(), espaceId=vm.espaceId, adresse=amont_ip["adresse"]),
+            secrets={"ip_flottante_id": amont_ip["id"], "reservee_avec_vm": vm.id},
+        )
+        ip_id = ip.id
+        travail.contexte = {**travail.contexte, "ip_publique_id": ip_id}
+        await journaliser(
+            ctx, action="ip.reservation", cible_type="ip_publique", cible_id=ip_id, cible=ip.adresse
+        )
+        # Visible tout de suite : l'attachement peut durer (redémarrage sur Proxmox) et une
+        # autre réservation ne doit pas tirer la même adresse entre-temps.
+        await ctx.session.commit()
+    await reseau.associer_ip_amont(ctx, ip_id, vm.id, "vm")
+    ip = await reseau.depot_ip.modifier(ctx, ip_id, {"attachedTo": vm.id, "attachedLabel": vm.nom})
+    return ip.adresse
+
+
+async def _rendre_ips_publiques(ctx: Contexte, vm_id: str, ip_id: str | None = None) -> None:
+    """Après la disparition du serveur : l'IP réservée avec la VM est libérée avec elle, celle
+    que le client a réservée à part lui reste, détachée."""
+    from synelia.modules.reseau import service as reseau
+
+    for ip in await reseau.depot_ip.tous(
+        ctx, filtre=lambda i: i.attachedTo == vm_id or i.id == ip_id
+    ):
+        secrets = await reseau.depot_ip.secrets(ctx, ip.id)
+        if secrets.get("reservee_avec_vm") == vm_id:
+            await reseau.liberer_ip_amont(ctx, ip.id)
+            await reseau.depot_ip.supprimer(ctx, ip.id)
+            await journaliser(
+                ctx,
+                action="ip.liberation",
+                cible_type="ip_publique",
+                cible_id=ip.id,
+                cible=ip.adresse,
+            )
+        else:
+            await reseau.depot_ip.remplacer(
+                ctx, ip.id, ip.model_copy(update={"attachedTo": None, "attachedLabel": None})
+            )
+
+
+async def _ips_sinceres(ctx: Contexte, vm: m.Vm, p, sid: str) -> m.Vm:
+    """Complète l'adresse privée que l'amont ne connaissait pas à la création, et retire une
+    adresse publique qui ne correspond à aucune IP attachée à la VM (fiches d'avant la
+    réservation réelle : l'adresse y était calculée, et facturée)."""
+    ips = list(vm.ips)
+    if any(i.type == "publique" for i in ips):
+        from synelia.modules.reseau.service import depot_ip
+
+        reelles = {
+            i.adresse for i in await depot_ip.tous(ctx, filtre=lambda i: i.attachedTo == vm.id)
+        }
+        ips = [i for i in ips if i.type != "publique" or i.adresse in reelles]
+    if vm.statut == "running" and not any(i.type == "privee" for i in ips):
+        try:
+            privee = await p.ip_privee(sid)
+        except Exception:  # noqa: BLE001 — amont muet cette fois : la fiche reste lisible
+            privee = None
+        if privee and privee not in {i.adresse for i in ips}:
+            ips.insert(0, m.Ip(adresse=privee, type="privee"))
+    if ips == vm.ips:
+        return vm
+    return await depot.modifier(ctx, vm.id, {"ips": [i.model_dump() for i in ips]})
 
 
 async def serveur_id(ctx: Contexte, vm_id: str, travail: Travail | None = None) -> str:
@@ -230,7 +351,8 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
     if not sid:
         return vm
     try:
-        statut_amont = await (await pilote_vm(ctx, vm.espaceId)).statut(sid)
+        p = await pilote_vm(ctx, vm.espaceId)
+        statut_amont = await p.statut(sid)
     except Exception:  # noqa: BLE001
         # Une panne/latence Keystone-Nova transitoire (`ServiceUnavailable`…) ne doit pas faire
         # échouer toute une liste de VMs pour un incident ponctuel d'amont — même esprit que le
@@ -246,7 +368,7 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
     nouveau = _mapper_statut(statut_amont)
     if nouveau and nouveau != vm.statut:
         return await depot.definir_statut(ctx, vm.id, nouveau)
-    return vm
+    return await _ips_sinceres(ctx, vm, p, sid)
 
 
 ETAPES_SUPPRESSION = [
@@ -362,26 +484,62 @@ class ExecuteurVmCreate(Executeur):
             c = dict(travail.contexte)
             c["serveur_id"] = srv.id
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv.id})
-            c["ip_privee"] = srv.ip_privee or ip_privee(vm)
+            c["ip_privee"] = srv.ip_privee
             travail.contexte = c
             return f"Serveur amont {srv.id} créé"
+        if index == 3:  # « Attacher les cartes réseau »
+            return await self._reseau(ctx, travail)
         return None
 
-    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+    async def _reseau(self, ctx: Contexte, travail: Travail) -> str | None:
         vm = await depot.obtenir(ctx, travail.cible_id or "")
         entre = travail.entree or {}
-        ips = [m.Ip(adresse=travail.contexte.get("ip_privee") or ip_privee(vm), type="privee")]
-        if entre.get("ipPubliqueDemandee"):
-            ips.append(m.Ip(adresse=ip_publique(vm), type="publique"))
+        sid = await serveur_id(ctx, vm.id, travail)
+        p = await pilote_vm(ctx, vm.espaceId)
+        # L'adresse privée d'abord : sur Proxmox la suite redémarre l'invité, qui doit donc
+        # avoir fini de démarrer.
+        if not travail.contexte.get("ip_privee"):
+            ip = (await attendre_ips_privees(p, [sid])).get(sid)
+            travail.contexte = {**travail.contexte, "ip_privee": ip}
+        nics = (entre.get("hardware") or {}).get("nics") or 1
+        if nics > 1:
+            await p.cartes_reseau(sid, nics)
+            await depot.modifier(
+                ctx,
+                vm.id,
+                {"hardware": MATERIEL_DEFAUT.model_copy(update={"nics": nics}).model_dump()},
+            )
+        if not entre.get("ipPubliqueDemandee"):
+            return None
+        if nics > 1:  # l'invité vient peut-être de redémarrer, et l'IP publique le redemande
+            await attendre_ips_privees(p, [sid])
+        adresse = await _attribuer_ip_publique(ctx, vm, travail)
+        travail.contexte = {**travail.contexte, "ip_publique": adresse}
+        return f"IP publique {adresse} attachée"
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        ips = [
+            m.Ip(adresse=travail.contexte[cle], type=type_)
+            for cle, type_ in (("ip_privee", "privee"), ("ip_publique", "publique"))
+            if travail.contexte.get(cle)
+        ]
         await depot.modifier(
             ctx, travail.cible_id or "", {"statut": "running", "ips": [i.model_dump() for i in ips]}
         )
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
-        sid = await serveur_id(ctx, travail.cible_id or "", travail)
-        if sid and sid != (travail.cible_id or ""):
-            await (await pilote_de_vm(ctx, travail.cible_id or "")).supprimer(sid)
-        await depot.definir_statut(ctx, travail.cible_id or "", "error")
+        vm_id = travail.cible_id or ""
+        await depot.definir_statut(ctx, vm_id, "error")
+        sid = await serveur_id(ctx, vm_id, travail)
+        if sid and sid != vm_id:
+            await (await pilote_de_vm(ctx, vm_id)).supprimer(sid)
+        await _rendre_ips_publiques(ctx, vm_id, travail.contexte.get("ip_publique_id"))
+        # La fiche ne référence plus rien : sans cela la relecture prendrait la VM pour une
+        # orpheline et la supprimerait, et la relance reprendrait un serveur détruit.
+        await depot.definir_secrets(ctx, vm_id, {"serveur_id": ""})
+        await depot.modifier(ctx, vm_id, {"ips": [], "hardware": MATERIEL_DEFAUT.model_dump()})
+        oublies = {"serveur_id", "ip_privee", "ip_publique", "ip_publique_id"}
+        travail.contexte = {k: v for k, v in travail.contexte.items() if k not in oublies}
 
 
 @executeur("vm.compose")
@@ -405,7 +563,7 @@ class ExecuteurVmCompose(Executeur):
             groupes_neutron = await _groupes_securite_neutron(ctx, entre.get("groupesSecurite"))
             cle_admin = await assurer_cle_ssh_zone(ctx)
             p = await pilote_vm(ctx, espace_id)
-            serveurs = []
+            serveurs: list[dict] = []
             for mac in entre.get("machines") or []:
                 quantite = mac.get("quantite") or 1
                 for i in range(quantite):
@@ -435,14 +593,24 @@ class ExecuteurVmCompose(Executeur):
                             "ramGo": mac["ramGo"],
                             "diskGo": mac["diskGo"],
                             "nics": mac.get("nics") or 1,
-                            "ip_privee": srv.ip_privee
-                            or ip_privee_mac(machine_nom, mac["imageId"]),
+                            "ip_privee": srv.ip_privee,
                             "backupPlanId": mac.get("backupPlanId"),
                         }
                     )
-            c = dict(travail.contexte)
-            c["serveurs"] = serveurs
-            travail.contexte = c
+                    # À chaque serveur : si le suivant échoue, `compenser` détruit celui-ci.
+                    travail.contexte = {**travail.contexte, "serveurs": list(serveurs)}
+            ips = await attendre_ips_privees(
+                p, [s["serveur_id"] for s in serveurs if not s["ip_privee"]]
+            )
+            for srv in serveurs:
+                if srv["nics"] > 1:
+                    await p.cartes_reseau(srv["serveur_id"], srv["nics"])
+            travail.contexte = {
+                **travail.contexte,
+                "serveurs": [
+                    {**s, "ip_privee": s["ip_privee"] or ips.get(s["serveur_id"])} for s in serveurs
+                ],
+            }
             return f"{len(serveurs)} serveurs amont créés"
         return None
 
@@ -461,11 +629,9 @@ class ExecuteurVmCompose(Executeur):
                 vcpu=srv["vcpu"],
                 ramGo=srv["ramGo"],
                 diskGo=srv["diskGo"],
-                ips=[m.Ip(adresse=srv["ip_privee"], type="privee")],
+                ips=[m.Ip(adresse=srv["ip_privee"], type="privee")] if srv["ip_privee"] else [],
                 statut="running",
-                hardware=m.MateielVirtuel(
-                    scsiControllers=1, nics=srv["nics"], usb=False, secureBoot=False
-                ),
+                hardware=MATERIEL_DEFAUT.model_copy(update={"nics": srv["nics"]}),
                 site=site,
                 backupPlanId=srv.get("backupPlanId"),
             )
@@ -479,10 +645,6 @@ class ExecuteurVmCompose(Executeur):
                 await p.supprimer(srv["serveur_id"])
             except Exception:  # noqa: BLE001, S110 — best effort, une machine du lot ne bloque pas les autres
                 pass
-
-
-def ip_privee_mac(nom: str, image_id: str) -> str:
-    return f"10.{hash(nom) % 250}.0.{hash(image_id) % 250 + 2}"
 
 
 @executeur("vm.power.start")
@@ -602,14 +764,19 @@ class ExecuteurVmSnapshot(Executeur):
         sid = await serveur_id(ctx, vm.id, travail)
         p = await pilote_vm(ctx, vm.espaceId)
         p.exiger(v_port.INSTANTANE, "Instantané de machine")
-        image_id = await p.instantane(sid, nom)
+        image_id = await p.instantane(sid, nom, memoire=bool(entre.get("avecMemoire")))
+        try:
+            taille_go, avec_memoire = await p.details_instantane(sid, image_id)
+        except Exception:
+            await p.supprimer_instantane(sid, image_id)  # sans fiche, personne ne le retrouverait
+            raise
         inst = m.InstantaneVm(
             id=nouvel_id(),
             vmId=vm.id,
             nom=nom,
             cree=maintenant(),
-            tailleGo=1.0,
-            avecMemoire=bool(entre.get("avecMemoire")),
+            tailleGo=taille_go,
+            avecMemoire=avec_memoire,
             description=entre.get("description"),
         )
         await instantane_depot.creer(ctx, inst, parent_id=vm.id, secrets={"image_id": image_id})
@@ -617,8 +784,22 @@ class ExecuteurVmSnapshot(Executeur):
 
 @executeur("vm.hardware")
 class ExecuteurVmHardware(Executeur):
+    """La fiche ne change qu'une fois l'amont passé : un refus la laisse telle quelle."""
+
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        if index != 0:
+            return None
+        vm = await depot.obtenir(ctx, travail.cible_id or "")
+        nics = (travail.entree or {})["nics"]
+        await (await pilote_vm(ctx, vm.espaceId)).cartes_reseau(
+            await serveur_id(ctx, vm.id, travail), nics
+        )
+        return f"{nics} carte(s) réseau"
+
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        await depot.definir_statut(ctx, travail.cible_id or "", "running")
+        nics = (travail.entree or {})["nics"]
+        materiel = MATERIEL_DEFAUT.model_copy(update={"nics": nics})
+        await depot.modifier(ctx, travail.cible_id or "", {"hardware": materiel.model_dump()})
 
 
 @executeur("vm.restore")
@@ -667,6 +848,7 @@ class ExecuteurVmDelete(Executeur):
         sid = await serveur_id(ctx, travail.cible_id or "", travail)
         if sid and sid != (travail.cible_id or ""):
             await (await pilote_de_vm(ctx, travail.cible_id or "")).supprimer(sid)
+        await _rendre_ips_publiques(ctx, travail.cible_id or "")
         await depot.supprimer(ctx, travail.cible_id or "", logique=True)
 
 

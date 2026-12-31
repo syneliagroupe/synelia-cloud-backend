@@ -505,6 +505,67 @@ class ComputeOpenStack(ComputeSimule):
     def instantane(self, serveur_id: str, nom: str) -> str:
         return self._c().compute.create_server_image(serveur_id, nom, wait=True).id
 
+    def taille_image_go(self, image_id: str) -> float:
+        """Taille réelle de l'image dans Glance, en Go."""
+        return round((self._c().image.get_image(image_id).size or 0) / 2**30, 2)
+
+    def cartes_reseau(self, serveur_id: str, nombre: int) -> None:
+        """Porte le serveur à `nombre` interfaces sur son réseau privé. Les nouvelles prennent
+        les groupes de sécurité de la carte principale (Nova poserait le groupe `default`).
+        Jamais retirées : la carte principale et celle qui porte une IP publique."""
+        from synelia_kernel import erreurs
+
+        from synelia_openstack.erreurs import traduire
+
+        c = self._c()
+        try:
+            cartes = list(c.compute.server_interfaces(serveur_id))
+            if not cartes:
+                raise erreurs.amont_indisponible("nova", "La machine n'a aucune carte réseau.")
+            # L'ordre de `os-interface` n'est pas celui de l'attachement ; `addresses` l'est.
+            ip = self.ip_privee_serveur(serveur_id)
+            principale = next(
+                (k for k in cartes if any(f["ip_address"] == ip for f in k.fixed_ips or [])),
+                cartes[0],
+            )
+            if nombre > len(cartes):
+                for _ in range(nombre - len(cartes)):
+                    c.compute.create_server_interface(serveur_id, net_id=principale.net_id)
+                groupes = c.network.get_port(principale.port_id).security_group_ids
+                for port in list(c.network.ports(device_id=serveur_id)):
+                    if port.id != principale.port_id:
+                        c.network.update_port(port.id, security_group_ids=groupes)
+            elif nombre < len(cartes):
+                libres = [
+                    k.port_id
+                    for k in cartes
+                    if k is not principale and not list(c.network.ips(port_id=k.port_id))
+                ]
+                retirees = set(libres[: len(cartes) - nombre])
+                if len(retirees) < len(cartes) - nombre:
+                    raise erreurs.conflit(
+                        "Une carte porte une IP publique : détachez-la avant.", "carte_occupee"
+                    )
+                for port_id in retirees:
+                    c.compute.delete_server_interface(port_id, server=serveur_id)
+                self._attendre_retrait(c, serveur_id, retirees)
+        except erreurs.AppError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise traduire(exc, "Machine virtuelle") from None
+
+    def _attendre_retrait(self, c, serveur_id: str, ports: set[str], delai_s: float = 120) -> None:  # type: ignore[no-untyped-def]
+        """Nova accepte le retrait (202) puis l'exécute : on ne l'annonce qu'une fois fait."""
+        import time
+
+        from synelia_kernel import erreurs
+
+        fin = time.monotonic() + delai_s
+        while ports & {k.port_id for k in c.compute.server_interfaces(serveur_id)}:
+            if time.monotonic() > fin:
+                raise erreurs.amont_indisponible("nova", "Retrait de carte réseau non terminé.")
+            time.sleep(2)
+
     def restaurer(self, serveur_id: str, image_id: str) -> None:
         """Restaure `serveur_id` depuis l'instantané Glance `image_id` (`rebuild_server`) —
         remplace le disque du serveur en place, sans en recréer un nouveau (IP, volumes de

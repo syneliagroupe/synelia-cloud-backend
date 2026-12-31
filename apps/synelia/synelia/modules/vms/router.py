@@ -6,13 +6,15 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
-from synelia_fournisseurs import ImageOs, traduire
+from synelia_fournisseurs import ImageOs, PiloteReseau, traduire
+from synelia_fournisseurs.reseau import IP_DEDIEE
 from synelia_fournisseurs.vm import CONSOLE, JOURNAUX, TAILLE_LIBRE
 from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
 from synelia.audit import journaliser
+from synelia.cibles import pilote_espace
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import verifier_quota
 from synelia.modules.vms import service
@@ -20,8 +22,6 @@ from synelia.modules.vms.service import depot, instantane_depot, pilote_vm, reco
 from synelia.travaux import demarrer_travail
 
 router = APIRouter(prefix="/vms", tags=["Machines virtuelles"])
-
-_MATERIEL_DEFAUT = m.MateielVirtuel(scsiControllers=1, nics=1, usb=False, secureBoot=False)
 
 _SERIES = [
     ("cpu", "%"),
@@ -139,6 +139,14 @@ async def lister_vms(  # noqa: PLR0917
     response_model_exclude_none=True,
 )
 async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create_delete"))) -> Any:
+    if corps.hardware:
+        service.verifier_materiel(corps.hardware)
+    if corps.ipPubliqueDemandee:
+        # Même droit que `POST /ips` : créer une VM ne doit pas le contourner.
+        await exige("network.manage")(ctx)
+        (await pilote_espace(ctx, corps.espaceId, PiloteReseau)).exiger(
+            IP_DEDIEE, "IP publique dédiée"
+        )
     espace = await verifier_quota(
         ctx, corps.espaceId, corps.vcpu or 0, corps.ramGo or 0, corps.diskGo or 0
     )
@@ -155,7 +163,7 @@ async def creer_vm(corps: m.VmCreation, ctx: Contexte = Depends(exige("vm.create
         diskGo=disk_go,
         ips=[],
         statut="creating",
-        hardware=corps.hardware or _MATERIEL_DEFAUT,
+        hardware=service.MATERIEL_DEFAUT,  # celui demandé est écrit une fois posé par le travail
         site=corps.site or espace.site,
         tags=corps.tags,
         flavor=flavor,
@@ -359,9 +367,7 @@ async def modifier_materiel_vm(
     vmId: str, corps: m.MateielVirtuel, ctx: Contexte = Depends(exige("vm.hardware.update"))
 ) -> Any:  # noqa: N803
     vm = await _vm(ctx, vmId)
-    if corps.scsiControllers != vm.hardware.scsiControllers:
-        raise erreurs.non_porte("La modification des contrôleurs SCSI n'est pas supportée à chaud.")
-    await depot.modifier(ctx, vmId, {"hardware": corps.model_dump()})
+    service.verifier_materiel(corps)
     await journaliser(
         ctx, action="vm.materiel", cible_type="vm", cible_id=vmId, details=corps.model_dump()
     )
@@ -371,6 +377,7 @@ async def modifier_materiel_vm(
         vm.nom,
         cible_type="vm",
         cible_id=vmId,
+        entree=corps.model_dump(mode="json"),
         etapes=[
             {"nom": "Appliquer la configuration matérielle", "dureeS": 12},
             {"nom": "Redémarrer si nécessaire", "dureeS": 18},
@@ -497,6 +504,7 @@ async def creer_vms_en_lot(
             raise erreurs.validation(
                 "Image système inconnue.", champs={"imageId": "Identifiant inexistant."}
             )
+        service.verifier_cartes(mac.nics or 1)
         gabarits[mac.nom] = _gabarit_pour_specs(
             mac.vcpu, mac.ramGo, mac.diskGo, flore, TAILLE_LIBRE in p.capacites
         )
@@ -534,6 +542,10 @@ async def creer_instantane_vm(
     ctx: Contexte = Depends(exige("backup.plan.write")),
 ) -> Any:  # noqa: N803
     vm = await _vm(ctx, vmId)
+    if corps.avecMemoire and not (await pilote_vm(ctx, vm.espaceId)).instantane_memoire:
+        raise erreurs.non_porte(
+            "Ce socle ne fige que les disques : demandez l'instantané sans la mémoire vive."
+        )
     await journaliser(ctx, action="vm.instantane", cible_type="vm", cible_id=vmId, cible=vm.nom)
     return await demarrer_travail(
         ctx,
