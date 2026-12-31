@@ -75,12 +75,17 @@ def visite(hote: str, attendu: str = "", chemin: str = "/", delai: float = 180) 
         except httpx.HTTPError as exc:
             vu = exc  # type: ignore[assignment]
         time.sleep(3)
-    raise AssertionError(f"{hote}{chemin} : {getattr(vu, 'status_code', vu)} {getattr(vu, 'text', '')[:300]}")
+    raise AssertionError(
+        f"{hote}{chemin} : {getattr(vu, 'status_code', vu)} {getattr(vu, 'text', '')[:300]}"
+    )
 
 
 def absent(hote: str) -> None:
     for _ in range(10):
-        if httpx.get(f"http://{etat['vip']}/", headers={"Host": hote}, timeout=30).status_code == 404:
+        if (
+            httpx.get(f"http://{etat['vip']}/", headers={"Host": hote}, timeout=30).status_code
+            == 404
+        ):
             print(f"  http://{hote} : plus servi", flush=True)
             return
         time.sleep(2)
@@ -179,13 +184,23 @@ def imports() -> None:
         t = api("POST", chemin + "/export", json={"format": "sql"})
         detail = json.dumps(t, ensure_ascii=False)
         archive = detail.split("Archive déposée : ")[1].split('"')[0]
-        api("POST", chemin + "/import", json={"archiveId": archive}, params={"confirmation": "essai"})
+        api(
+            "POST",
+            chemin + "/import",
+            json={"archiveId": archive},
+            params={"confirmation": "essai"},
+        )
         print("  import :", s["moteur"], flush=True)
 
 
 def sftp() -> None:
     h = api("GET", heb())
-    corps = {"utilisateur": "labo", "motDePasse": "Essai-lab-1", "protocoles": ["sftp"], "racine": "/"}
+    corps = {
+        "utilisateur": "labo",
+        "motDePasse": "Essai-lab-1",
+        "protocoles": ["sftp"],
+        "racine": "/",
+    }
     api("POST", heb() + "/comptes-fichiers", json=corps)
     a = h["acces"]
     import paramiko
@@ -239,16 +254,21 @@ def projet(cible: str) -> None:
     esp = liste("/espaces")[0]["id"]
     zone = api("GET", "/zone-applicative")
     assert cible in zone["ciblesDisponibles"], zone
-    p = api("POST", "/projets", json={"nom": f"lab-{cible.replace('_', '-')}", "espaceId": esp, "cible": cible})
+    nom = f"lab-{cible.replace('_', '-')}"
+    p = next((x for x in liste("/projets") if x["nom"] == nom), None)
+    p = p or api("POST", "/projets", json={"nom": nom, "espaceId": esp, "cible": cible})
     v = {"cle": "WHOAMI_NAME", "valeur": f"projet {cible}", "portee": "runtime"}
     v |= {"environnements": ["production"], "secret": False}
     api("PUT", f"/projets/{p['id']}/variables", json={"variables": [v]})
     s = f"/projets/{p['id']}/services"
     corps = {"type": "application", "environnement": "production", "portConteneur": 80}
     source = {"type": "image", "ref": "traefik/whoami:v1.11"}
-    api("POST", s, json={**corps, "nom": "web", "source": source})
     pg = {"nom": "pg", "type": "base", "environnement": "production"}
-    api("POST", s, json={**pg, "moteur": "postgresql", "version": "17"})
+    deja = {x["nom"] for x in liste(s)}  # reprise après une étape interrompue
+    if "web" not in deja:
+        api("POST", s, json={**corps, "nom": "web", "source": source})
+    if "pg" not in deja:
+        api("POST", s, json={**pg, "moteur": "postgresql", "version": "17"})
     web = next(x for x in liste(s) if x["nom"] == "web")
     assert {x["statut"] for x in liste(s)} == {"running"}, liste(s)
     from synelia.modules.projets.service import domaine_service_vm

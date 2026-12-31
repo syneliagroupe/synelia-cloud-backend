@@ -383,7 +383,7 @@ networks:
   synelia:
     name: synelia
 """
-    routage = f"""http:
+    routage = """http:
   routers:
     # Le site d'accueil répond à tout nom que l'entrée envoie ici sans application dédiée : le
     # nom provisoire, mais aussi le domaine du client, qui sinon rendait 404.
@@ -533,9 +533,7 @@ def _contenus_bases(mdp_bases: dict[str, str] | None) -> dict[str, str]:
     redis_conf = (
         # Pas de `bind 127.0.0.1` : dans un conteneur, il ferme redis aux sites eux-mêmes. Le port
         # n'est pas publié, seul le réseau Docker de la VM le joint.
-        "port 6379\n"
-        f"requirepass {mdp_bases.get('redis', '')}\n"
-        "save ''\nappendonly no\n"
+        f"port 6379\nrequirepass {mdp_bases.get('redis', '')}\nsave ''\nappendonly no\n"
     )
     return {
         f"{_RACINE_DOCKER}/bases/mariadb-init/01-root.sql": init_sql,
