@@ -126,6 +126,10 @@ class IdentiteOpenStack(IdentiteSimule):
         return {"reseau_id": net.id, "sous_reseau_id": sub.id, "routeur_id": rtr.id}
 
     def supprimer_reseau(self, reseau_id: str, routeur_id: str) -> None:
+        self.supprimer_routeur(routeur_id)
+        self._conn().network.delete_network(reseau_id, ignore_missing=True)
+
+    def supprimer_routeur(self, routeur_id: str) -> None:
         c = self._conn()
         rtr = c.network.find_router(routeur_id, ignore_missing=True)
         if rtr is not None:
@@ -135,7 +139,6 @@ class IdentiteOpenStack(IdentiteSimule):
                         rtr, subnet_id=port.fixed_ips[0]["subnet_id"]
                     )
             c.network.delete_router(rtr, ignore_missing=True)
-        c.network.delete_network(reseau_id, ignore_missing=True)
 
     def creer_reseau_secondaire(self, projet_id: str | None, nom: str, cidr: str) -> dict[str, Any]:
         """Réseau interne supplémentaire au sein d'un projet déjà existant : network + subnet

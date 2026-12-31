@@ -1557,6 +1557,42 @@ class Erreur(BaseModel):
     ] = None
 
 
+class Etape1(BaseModel):
+    cle: str
+    nom: str
+    statut: Annotated[
+        Literal["a_venir", "en_cours", "reussi", "echoue", "absent", "non_execute"],
+        Field(
+            description="`absent` : ce socle n’a pas cette fonction, elle n’est pas vendue. `non_execute` : une étape dont elle dépend a échoué."
+        ),
+    ]
+    detail: str | None = None
+    dureeS: int | None = None
+
+
+class EssaiSocle(BaseModel):
+    """
+    Essai de mise en service : un échantillon de vraies ressources créées, vérifiées puis supprimées sur le socle.
+    """
+
+    id: Annotated[str, Field(description="Identifiant du travail `socle.essai`.")]
+    backendId: str
+    statut: Literal["en_cours", "reussi", "echoue", "interrompu"]
+    lanceLe: AwareDatetime
+    termineLe: AwareDatetime | None = None
+    dureeS: int | None = None
+    message: Annotated[str | None, Field(description="Ce qui a échoué ou interrompu l’essai.")] = (
+        None
+    )
+    resteANettoyer: Annotated[
+        bool,
+        Field(
+            description="Des ressources d’essai n’ont pas pu être retirées ; la suppression est retentée."
+        ),
+    ]
+    etapes: list[Etape1]
+
+
 class Ligne(BaseModel):
     libelle: str
     quantite: float
@@ -2480,6 +2516,26 @@ class MiseAJourSite(BaseModel):
     compatibilitePhp: str | None = None
 
 
+class MiseEnService(BaseModel):
+    """
+    Absente, le socle servait déjà avant l’essai de mise en service : il reste ouvert.
+    """
+
+    statut: Annotated[
+        Literal["a_tester", "ouverte", "forcee"],
+        Field(
+            description="`a_tester` : aucun client ne voit ce socle. `ouverte` : l’essai a réussi. `forcee` : ouvert malgré un essai en échec."
+        ),
+    ]
+    le: AwareDatetime | None = None
+    par: Annotated[
+        str | None, Field(description="E-mail de qui a lancé l’essai ou forcé l’ouverture.")
+    ] = None
+    motif: Annotated[
+        str | None, Field(description="Pourquoi le socle a été ouvert malgré l’échec.")
+    ] = None
+
+
 class Dependance(BaseModel):
     nom: str
     type: Literal["base", "cache", "file", "stockage"]
@@ -2673,7 +2729,7 @@ class OffreCreation(BaseModel):
     populaire: bool | None = None
 
 
-class Etape1(BaseModel):
+class Etape2(BaseModel):
     cle: str
     libelle: str
     description: str | None = None
@@ -2692,7 +2748,7 @@ class Onboarding(BaseModel):
     masque: Annotated[
         bool | None, Field(description="L’utilisateur a demandé à ne plus voir le guide.")
     ] = None
-    etapes: list[Etape1]
+    etapes: list[Etape2]
     pctComplete: Annotated[float, Field(ge=0.0, le=100.0)]
 
 
@@ -4542,6 +4598,15 @@ class AdminBackendsBackendIdPatchRequest(BaseModel):
     connexion: ConnexionBackendSaisie | None = None
 
 
+class AdminBackendsBackendIdEssaisGetResponse(RootModel[list[EssaiSocle]]):
+    root: list[EssaiSocle]
+
+
+class AdminBackendsBackendIdOuverturePostRequest(BaseModel):
+    motif: str
+    confirmation: Annotated[str, Field(description="Code exact du socle.")]
+
+
 class AdminBackendsBackendIdPlagesIpGetResponse(RootModel[list[PlageIp]]):
     root: list[PlageIp]
 
@@ -5825,7 +5890,7 @@ class SecuriteSessionsDeleteResponse(BaseModel):
     revoquees: int
 
 
-class Etape2(BaseModel):
+class Etape3(BaseModel):
     nom: str | None = None
     ok: bool | None = None
     detail: str | None = None
@@ -5833,7 +5898,7 @@ class Etape2(BaseModel):
 
 class SecuriteSsoTestPostResponse(BaseModel):
     succes: bool
-    etapes: list[Etape2] | None = None
+    etapes: list[Etape3] | None = None
     correlationId: str | None = None
 
 
@@ -6521,6 +6586,7 @@ class Backend(BaseModel):
     ] = None
     connexion: ConnexionBackend | None = None
     affectation: AffectationBackend | None = None
+    miseEnService: MiseEnService | None = None
 
 
 class BackendCreation(BaseModel):

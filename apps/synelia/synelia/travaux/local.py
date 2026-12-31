@@ -100,12 +100,11 @@ async def purger_interrompus() -> int:
 
 
 async def purge_des_interrompus(arret: asyncio.Event) -> None:
-    """Tâche compagne de `boucle` : au boot, puis toutes les 5 min tant qu'il en reste. Seul un
-    boot en crée de nouveaux."""
+    """Tâche compagne de `boucle` : au boot, puis toutes les 5 min. Un boot en crée de nouveaux,
+    un essai de socle dont le nettoyage a échoué aussi."""
     while not arret.is_set():
         try:
-            if not await purger_interrompus():
-                return
+            await purger_interrompus()
         except Exception:  # noqa: BLE001
             log.error("travaux.purge_echouee", exc_info=True)
         with contextlib.suppress(TimeoutError):
