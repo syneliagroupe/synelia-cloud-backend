@@ -66,7 +66,7 @@ async def espace_avec_vm(
             "offerId": offre["id"],
             "site": site,
             "cidr": cidr,
-            "quota": {"vcpu": 16, "ramGo": 32, "stockageTo": 2},
+            "quota": {"vcpu": 64, "ramGo": 128, "stockageTo": 4},
             "backendId": backend_id,
         },
     )

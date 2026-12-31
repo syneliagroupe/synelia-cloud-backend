@@ -889,7 +889,7 @@ async def demo(session, org: Organisation, admin: Utilisateur) -> None:
         offreNom="Espace Pro",
         site="ABJ",
         cidr="10.20.0.0/16",
-        quota=m.Quota(vcpu=8, ramGo=32, stockageTo=1),
+        quota=m.Quota(vcpu=64, ramGo=128, stockageTo=4),
         usage=m.Quota(vcpu=0, ramGo=0, stockageTo=0),
         projets=1,
         statut="active",
