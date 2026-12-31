@@ -27,6 +27,7 @@ from synelia_openstack import acme
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
+from synelia.modules.facturation import achats
 from synelia.modules.projets import entree_dev01, hote_pve
 from synelia.modules.web_dns import service as web_dns
 from synelia.modules.web_domaines import service as web_domaines
@@ -189,6 +190,7 @@ async def verifier_commande(ctx: Contexte, corps: m.CertificatCommande) -> None:
             "signature externe n'est pas prise en charge.",
             {"csr": "Laissez ce champ vide."},
         )
+    achats.exiger_duree(corps.dureeAnnees)
     demandes = [corps.hote, *(corps.hotesSupplementaires or [])]
     for n in demandes:
         if len(n) > 253 or not _NOM_DNS.fullmatch(n.lower()):
@@ -430,6 +432,9 @@ class _Emission(Executeur):
                 "algorithme": acme.ALGORITHME,
             },
         )
+        annees = (travail.entree or {}).get("dureeAnnees") or 1
+        libelle = f"Certificat {c.type.upper()} {c.hote}"
+        await achats.noter(ctx, travail, "certificat", c.id, libelle, c.prixAnnuel, annees)
 
 
 PROPAGATION_ESSAIS, PROPAGATION_PAS_S = 20, 6

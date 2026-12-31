@@ -23,7 +23,7 @@ from synelia_kernel.journal import journal
 from synelia import push
 from synelia.audit import journaliser
 from synelia.deps.contexte import Contexte
-from synelia.modules.facturation import metrologie
+from synelia.modules.facturation import achats, metrologie
 from synelia.modules.facturation.service import (
     CycleFacturation,
     depot_cycle,
@@ -100,6 +100,7 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
         for famille, montant in montants.items()
         if montant
     ]
+    lignes += await achats.lignes(ctx_org, periode)
     sous_total = sum(ligne["total"] for ligne in lignes)
     total = argent.ttc(sous_total)
     # Déduite du TTC et non du HT : la TVA reste due sur tout ce qui est facturé.
