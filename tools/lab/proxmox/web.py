@@ -302,8 +302,38 @@ def services() -> None:
         sv = next(x for x in liste("/services") if x["nom"] == slug)
         assert sv["statut"] == "operationnel", sv
         visite(sv["domaine"], attendu, chemin)
+        if slug == "prestashop":
+            connexion_prestashop(sv)
         api("DELETE", f"/services/{sv['id']}", params={"confirmation": slug})
         absent(sv["domaine"])
+
+
+def connexion_prestashop(sv: dict) -> None:
+    """Le compte annoncé ouvre l'administration : une installation interrompue laisse la vitrine
+    debout, sans aucun compte."""
+    ident = api("GET", f"/services/{sv['id']}/identifiants-admin")
+    dossier = ident["url"].rstrip("/").rsplit("/", 1)[1]
+    with httpx.Client(
+        base_url=f"https://{etat['vip']}",
+        headers={"Host": sv["domaine"]},
+        verify=False,  # noqa: S501 — pas d'ACME dans le labo
+        timeout=60,
+    ) as nav:
+        r = nav.post(
+            f"/{dossier}/index.php?controller=AdminLogin",
+            data={
+                "ajax": 1,
+                "controller": "AdminLogin",
+                "submitLogin": 1,
+                "email": ident["utilisateur"],
+                "passwd": ident["motDePasse"],
+            },
+        )
+    assert r.status_code == 200 and r.json().get("hasErrors") is False, (
+        r.status_code,
+        r.text[:600],
+    )
+    print("  prestashop : compte annoncé connecté", flush=True)
 
 
 def sauvegarde() -> None:
