@@ -34,10 +34,12 @@ relancer() {
 case "$1" in
   relancer) relancer ;;
   prepare)
-    if ! command -v psql >/dev/null; then
-      apt-get install -y -q postgresql >/dev/null
-      runuser -u postgres -- psql -qc "CREATE ROLE labo LOGIN PASSWORD 'labo'"
-      runuser -u postgres -- createdb -O labo labo
+    if [[ $SYNELIA_DATABASE_URL == *labo@127.0.0.1/labo ]]; then
+      command -v psql >/dev/null || apt-get install -y -q postgresql >/dev/null
+      systemctl start postgresql@17-main || systemctl start postgresql
+      for _ in $(seq 30); do runuser -u postgres -- pg_isready -q && break; sleep 1; done
+      runuser -u postgres -- psql -qc "CREATE ROLE labo LOGIN PASSWORD 'labo'" || true
+      runuser -u postgres -- createdb -O labo labo || true
     fi
     relancer
     uv run python -u tools/lab/proxmox/web.py socle
