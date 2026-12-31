@@ -2,6 +2,7 @@
 # Joue `portail.py` : API réelle, socle Proxmox réel ; OpenStack reste simulé.
 # `./portail.sh api` lance l'API sur :4000 au lieu de l'essai (admin@synelia.cloud / Synelia!2026).
 # `./portail.sh k8s [ha|modules]` : un cluster Kubernetes, de la création à la suppression.
+# `./portail.sh bases postgresql 16 17` : bases managées, de la création à la montée de version.
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -12,4 +13,5 @@ export SYNELIA_ENV=test SYNELIA_FOURNISSEUR=simule SYNELIA_SIMULER_SOCLES=0 SYNE
 export SYNELIA_DATABASE_URL="sqlite+aiosqlite:///$base/api.sqlite3"
 [ "${1:-}" = api ] && exec uv run synelia api --hote 0.0.0.0 --port 4000
 [ "${1:-}" = k8s ] && exec uv run python -u tools/lab/proxmox/k8s.py "${@:2}"
+[ "${1:-}" = bases ] && exec uv run python -u tools/lab/proxmox/bases.py "${@:2}"
 exec uv run python -u tools/lab/proxmox/portail.py
