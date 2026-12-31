@@ -1,4 +1,4 @@
-"""Facturation : exécuteur du cycle mensuel, grand-livre (écritures), démo."""
+"""Facturation : grand-livre (écritures), SLA, export, démo. Cycle et relances : `cycle.py`."""
 
 from __future__ import annotations
 
@@ -6,14 +6,12 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Membership, Organisation, Ressource, Travail, Utilisateur
-from synelia_kernel import argent, courriel
+from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import nouvel_id
 
-from synelia import push
 from synelia.demo import peupleur
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -74,17 +72,6 @@ async def crediter(ctx: Contexte, org_id: str, libelle: str, montant: int) -> No
     )
     ctx.session.add(r)
     await ctx.session.flush()
-
-
-async def prochain_numero(ctx: Contexte, annee: int) -> str:
-    """Numéro séquentiel `SYN-{année}-{n:06d}` par année, toutes organisations confondues."""
-    q = (
-        select(func.count())
-        .select_from(Ressource)
-        .where(Ressource.type == "facture", Ressource.supprime_le.is_(None))
-    )
-    total = int((await ctx.session.execute(q)).scalar_one())
-    return f"SYN-{annee}-{total + 1:06d}"
 
 
 # Composant -> types de travaux (`Travail.cible_type`) qui le concernent. Sert à calculer
@@ -154,113 +141,6 @@ async def revenu_mensuel(ctx: Contexte, org_id: str) -> tuple[int, int]:
     return ca, int(sum(p["vcpu"] for p in lignes))
 
 
-async def construire_facture(ctx: Contexte, org_id: str, periode: str) -> dict[str, Any]:
-    # Vu depuis une autre organisation (cycle plateforme sur plusieurs org) : la consommation
-    # doit être celle de `org_id`, pas celle de l'organisation active dans `ctx`.
-    from synelia.modules.organisations.service import contexte_pour  # évite un cycle d'imports
-
-    ctx_org = contexte_pour(ctx, org_id)
-    cons = await metrologie.consommation(ctx_org, periode)
-    conso_total = int(cons["total"])
-
-    numero = await prochain_numero(ctx, int(periode.split("-", maxsplit=1)[0]))
-    offre = await offre_souscrite(ctx, org_id)
-
-    lignes = []
-    if offre is not None:
-        lignes.append(
-            {
-                "libelle": f"Abonnement {offre.nom} ({periode})",
-                "ref": offre.code,
-                "quantite": 1,
-                "pu": offre.prix,
-                "total": offre.prix,
-            }
-        )
-    # La consommation se détaille par famille : même découpage que la ventilation du portail.
-    parts = {"Calcul": 0, "Stockage": 0, "Réseau": 0}
-    for p in await metrologie.postes(ctx_org):
-        for famille in parts:
-            parts[famille] += p[famille]
-    base = sum(parts.values())
-    montants = {f: round(conso_total * v / base) if base else 0 for f, v in parts.items()}
-    montants["Calcul"] += conso_total - sum(montants.values())
-    for famille, montant in montants.items():
-        if montant:
-            lignes.append(
-                {
-                    "libelle": f"{famille} — consommation {periode}",
-                    "ref": periode,
-                    "quantite": 1,
-                    "pu": montant,
-                    "total": montant,
-                }
-            )
-    if not conso_total:
-        lignes.append(
-            {
-                "libelle": f"Consommation {periode}",
-                "ref": periode,
-                "quantite": 1,
-                "pu": 0,
-                "total": 0,
-            }
-        )
-    sous_total = sum(ligne["total"] for ligne in lignes)
-    facture_id = nouvel_id()
-    facture = {
-        "id": facture_id,
-        "orgId": org_id,
-        "numero": numero,
-        "periode": periode,
-        "lignes": lignes,
-        "sousTotal": sous_total,
-        "tvaPct": float(argent.TVA_CI_PCT),
-        "total": argent.ttc(sous_total),
-        "devise": "XOF",
-        "statut": "emise",
-        # Bug réel corrigé : un `nouvel_id()` frais ici pointait vers un id inexistant, le
-        # téléchargement PDF de toute facture générée par un cycle rendait 404.
-        "pdfUrl": f"/v1/facturation/factures/{facture_id}/pdf",
-        "echeance": (
-            date(int(periode.split("-", maxsplit=1)[0]), int(periode.split("-")[1]), 1)
-            + timedelta(days=31)
-        ).isoformat(),
-    }
-    r = Ressource(
-        id=facture["id"], org_id=org_id, type="facture", nom=numero, statut="emise", donnees=facture
-    )
-    ctx.session.add(r)
-    await ctx.session.flush()
-    await _notifier_facture_emise(ctx, org_id, facture)
-    return facture
-
-
-async def _notifier_facture_emise(ctx: Contexte, org_id: str, facture: dict[str, Any]) -> None:
-    """Best-effort : prévient les org_admin par courriel qu'une nouvelle facture est disponible.
-    Une panne d'envoi ne doit jamais faire échouer le cycle de facturation."""
-    destinataires = (
-        await ctx.session.execute(
-            select(Utilisateur)
-            .join(Membership, Membership.utilisateur_id == Utilisateur.id)
-            .where(Membership.org_id == org_id, Membership.role == "org_admin")
-        )
-    ).scalars()
-    for u in destinataires:
-        await courriel.envoyer(
-            u.email,
-            f"Nouvelle facture {facture['numero']} — Synelia Cloud",
-            f"Bonjour {u.nom},",
-            [
-                f"Votre facture {facture['numero']} pour la période {facture['periode']} "
-                f"est disponible, d'un montant de {facture['total']} {facture['devise']}.",
-                f"Échéance : {facture['echeance']}.",
-            ],
-            bouton_texte="Voir la facture",
-            bouton_url=f"{ctx.reglages.url_frontend}/app/facturation/factures/{facture['id']}",
-        )
-
-
 BUCKET_EXPORTS = "synelia-exports-facturation"
 
 
@@ -305,51 +185,6 @@ class ExecuteurFacturationExport(Executeur):
             amont_objet().deposer_objet, BUCKET_EXPORTS, cle, contenu, content_type
         )
         travail.contexte = {**travail.contexte, "export_bucket": BUCKET_EXPORTS, "export_cle": cle}
-
-
-@executeur("facturation.cycle")
-class ExecuteurCycleFacturation(Executeur):
-    async def terminer(self, ctx: Contexte, travail) -> None:
-        periode = str(travail.contexte.get("periode") or "")
-        org_ids = travail.contexte.get("org_ids") or None
-        if not periode:
-            return
-        q = select(Organisation).where(Organisation.statut == "active")
-        if org_ids:
-            q = q.where(Organisation.id.in_(org_ids))
-        orgs = (await ctx.session.execute(q)).scalars().all()
-        previous = mois_precedent(periode)
-        emises = 0
-        montant_total = 0
-        echecs: list[dict[str, str]] = []
-        for org in orgs:
-            try:
-                facture = await construire_facture(ctx, org.id, previous)
-            except Exception as exc:  # noqa: BLE001 — une organisation en échec ne bloque pas le cycle
-                echecs.append({"orgId": org.id, "erreur": str(exc)})
-                continue
-            emises += 1
-            montant_total += int(facture["total"])
-            await push.notifier(
-                ctx.session,
-                f"Facture {facture.get('numero', '')} émise",
-                f"{int(facture['total'])} {facture.get('devise', 'XOF')}, échéance {facture.get('echeance', '')}",
-                {"factureId": facture.get("id"), "lien": "/app/facturation"},
-                org_id=org.id,
-                action="invoice.view",
-            )
-        if await depot_cycle.trouver(ctx, periode):
-            await depot_cycle.modifier(
-                ctx,
-                periode,
-                {
-                    "statut": "termine",
-                    "organisations": len(orgs),
-                    "facturesEmises": emises,
-                    "montantTotal": montant_total,
-                    "echecs": echecs,
-                },
-            )
 
 
 @peupleur

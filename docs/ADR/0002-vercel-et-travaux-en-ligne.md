@@ -16,5 +16,5 @@ ni Temporal, ni Valkey, ni un worker long-vécu, et n'atteint pas le lab OpenSta
   qu'avec sa configuration. Vercel = bac à sable fonctionnel du contrat, pas la production IaaS.
 
 ## Conséquences
-La production reste l'image Docker (`synelia api|worker|scheduler`) sur Dokploy/Kubernetes, près du lab,
+La production reste l'image Docker (`synelia api|worker`) sur Dokploy/Kubernetes, près du lab,
 avec Postgres + Temporal + Valkey (`docker-compose.yml`). Vercel sert le frontend et les préversions.

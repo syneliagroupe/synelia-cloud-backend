@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Response, status
 from synelia_contract import modeles as m
+from synelia_kernel import erreurs
 from synelia_kernel.ids import nouvel_id
 
+from synelia import fichiers
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige
+from synelia.modules.conformite import service
 from synelia.modules.conformite.service import (
     ETAPES_AUDIT,
+    REFERENTIEL_321,
     _corriger_anomalie,
     anomalies,
-    attestations,
     rapports,
 )
 from synelia.travaux import demarrer_travail
@@ -80,10 +84,11 @@ async def lister_attestations(
     periode: str | None = None,
     ctx: Contexte = Depends(exige("compliance.export", lecture=True)),
 ) -> Any:  # noqa: A002
-    return await attestations.tous(
-        ctx,
-        filtre=lambda a: (not type or a.type == type) and (not periode or a.periode == periode),
-    )
+    return [
+        a
+        for a in await service.lister_attestations(ctx)
+        if (not type or a.type == type) and (not periode or a.periode == periode)
+    ]
 
 
 @router.post(
@@ -97,7 +102,9 @@ async def generer_attestation(
     corps: m.AttestationsAttestationIdPostRequest,
     ctx: Contexte = Depends(exige("compliance.export")),
 ) -> Any:  # noqa: N803
-    attestation = await attestations.obtenir(ctx, attestationId)
+    attestation = await service.obtenir_attestation(ctx, attestationId)
+    if attestation.motifIndisponible:
+        raise erreurs.conflit(attestation.motifIndisponible, code="attestation_indisponible")
     await demarrer_travail(
         ctx,
         "attestation.generate",
@@ -114,7 +121,15 @@ async def generer_attestation(
         cible_id=attestationId,
         cible=attestation.titre,
     )
-    return await attestations.obtenir(ctx, attestationId)
+    return await service.obtenir_attestation(ctx, attestationId)
+
+
+@router.get("/attestations/{attestationId}/document")
+async def telecharger_attestation(
+    attestationId: str, ctx: Contexte = Depends(exige("compliance.export", lecture=True))
+) -> Response:  # noqa: N803
+    contenu = await service.lire_document(ctx, attestationId)
+    return fichiers.telechargement(contenu, f"attestation-{attestationId}.pdf", "application/pdf")
 
 
 @router.get(
@@ -126,9 +141,16 @@ async def lister_rapports_conformite(
     referentiel: str | None = None,
     ctx: Contexte = Depends(exige("compliance.export", lecture=True)),
 ) -> Any:
-    return await rapports.tous(
-        ctx, filtre=lambda r: not referentiel or r.referentiel == referentiel
-    )
+    return await service.lister_rapports(ctx, referentiel)
+
+
+@router.get("/conformite/rapports/{rapportId}/document")
+async def telecharger_rapport_conformite(
+    rapportId: str, ctx: Contexte = Depends(exige("compliance.export", lecture=True))
+) -> Response:  # noqa: N803
+    await rapports.obtenir(ctx, rapportId)
+    contenu = await service.lire_document(ctx, rapportId)
+    return fichiers.telechargement(contenu, f"rapport-{rapportId[:8]}.pdf", "application/pdf")
 
 
 @router.post(
@@ -140,6 +162,15 @@ async def lister_rapports_conformite(
 async def generer_rapport_conformite(
     corps: m.ConformiteRapportsPostRequest, ctx: Contexte = Depends(exige("compliance.export"))
 ) -> Any:
+    if corps.referentiel != REFERENTIEL_321:
+        raise erreurs.non_porte(
+            f"La plateforme ne mesure rien qui permette un rapport « {corps.referentiel} ». Seul "
+            f"le référentiel {REFERENTIEL_321} est proposé."
+        )
+    if not re.fullmatch(r"\d{4}(-(0[1-9]|1[0-2]))?", corps.periode):
+        raise erreurs.validation(
+            "Période attendue : AAAA ou AAAA-MM.", {"periode": "AAAA ou AAAA-MM"}
+        )
     rapport_id = nouvel_id()
     await journaliser(
         ctx,

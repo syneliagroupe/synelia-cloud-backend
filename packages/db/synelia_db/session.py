@@ -27,6 +27,7 @@ _fabrique: async_sessionmaker[AsyncSession] | None = None
 # 64 bits Postgres, aucune collision connue avec un autre usage de ce cluster).
 CLE_VERROU_SCHEMA = 7_130_001
 CLE_VERROU_AMORCAGE = 7_130_002
+CLE_VERROU_FACTURATION = 7_130_003
 
 
 def engine() -> AsyncEngine:
