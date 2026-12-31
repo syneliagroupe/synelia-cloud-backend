@@ -16,11 +16,13 @@ from synelia_kernel.ids import jeton_opaque, nouvel_id
 
 from synelia.audit import journaliser
 from synelia.deps import Ctx
+from synelia.deps.contexte import verifier_mfa_organisation
 from synelia.modules.auth import service as auth
 from synelia.modules.compte import cles_ssh
 from synelia.securite import (
     hacher_mot_de_passe,
     nouveau_secret_totp,
+    politiques_securite,
     uri_totp,
     verifier_mot_de_passe,
     verifier_totp,
@@ -94,6 +96,7 @@ async def choisir_organisation_active(ctx: Ctx, corps: m.MoiOrganisationActivePu
         # quelle organisation cliente), mais un identifiant inexistant filait quand même
         # jusqu'à l'insertion de la session, où la RLS Postgres le refusait en 500 brut.
         raise erreurs.validation("Organisation introuvable.", {"orgId": "inconnue"})
+    await verifier_mfa_organisation(ctx.session, p, corps.orgId)
     if corps.memoriser:
         u.org_active_id = corps.orgId
     rep = await auth.ouvrir_session(
@@ -135,6 +138,13 @@ async def changer_mon_mot_de_passe(ctx: Ctx, corps: m.MoiMotDePassePutRequest) -
     if len(corps.nouveau.get_secret_value()) < 8:
         raise erreurs.validation("Mot de passe trop court.", {"nouveau": "8 caractères minimum"})
     u.mot_de_passe_hash = hacher_mot_de_passe(corps.nouveau.get_secret_value())
+    # Changer de mot de passe ferme les autres appareils ; celui-ci garde sa session.
+    courante = await ctx.session.get(SessionAuth, ctx.principal.session_id or "")
+    await auth.revoquer_sessions(
+        ctx.session,
+        SessionAuth.utilisateur_id == u.id,
+        SessionAuth.famille != (courante.famille if courante else ""),
+    )
     await journaliser(
         ctx, action="compte.mot_de_passe_change", cible_type="utilisateur", cible_id=u.id
     )
@@ -205,6 +215,12 @@ async def desactiver_mon_mfa(ctx: Ctx) -> Response:
     u = await _moi(ctx)
     if not u.mfa_active:
         raise erreurs.conflit("Le MFA n'est pas activé.", code="mfa_inactif")
+    for a in await auth.appartenances(ctx.session, u):
+        o = await ctx.session.get(Organisation, a["orgId"])
+        if politiques_securite(o.politiques if o else None)["mfa"].get("obligatoire"):
+            raise erreurs.conflit(
+                f"{a['nom']} impose le second facteur à ses membres.", code="mfa_obligatoire"
+            )
     u.mfa_active = False
     u.mfa_secret_chiffre = None
     u.preferences = _sans_mfa(u)
@@ -335,6 +351,7 @@ async def lister_mes_sessions(ctx: Ctx) -> Any:
             .where(
                 SessionAuth.utilisateur_id == u.id,
                 SessionAuth.revoquee_le.is_(None),
+                SessionAuth.mfa_validee.is_(True),
                 SessionAuth.expire_le > maintenant(),
             )
             .order_by(SessionAuth.cree_le.desc())

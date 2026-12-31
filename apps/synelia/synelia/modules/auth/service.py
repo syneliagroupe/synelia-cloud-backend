@@ -2,17 +2,32 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from synelia_contract import rbac
 from synelia_db import rls
 from synelia_db.modeles import Membership, Organisation, SessionAuth, Utilisateur
 from synelia_kernel.config import reglages
-from synelia_kernel.dates import dans, maintenant
+from synelia_kernel.dates import dans, depuis_iso, maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
-from synelia.securite import emettre_acces, hacher_jeton, politiques_securite
+from synelia.securite import (
+    emettre_acces,
+    hacher_jeton,
+    politiques_securite,
+    role_effectif_equipe,
+    roles_par_org,
+)
+
+DEFI_MFA_DUREE_S = 300
+MFA_ECHECS_MAX = 5
+MFA_ECHECS_FENETRE_S = 900
+# Une réponse de `/auth/rafraichir` peut se perdre en route : le client rejoue alors le jeton
+# qu'il a encore. Pendant ce délai c'est une reprise, au-delà c'est une réutilisation.
+GRACE_RAFRAICHISSEMENT_S = 30
+MOT_DE_PASSE_MIN = 8
 
 
 def utilisateur_contrat(u: Utilisateur) -> dict[str, Any]:
@@ -30,7 +45,8 @@ def utilisateur_contrat(u: Utilisateur) -> dict[str, Any]:
 
 
 async def appartenances(session, u: Utilisateur) -> list[dict[str, Any]]:
-    """Liste **toutes** les organisations de l'utilisateur, pas seulement celle active dans la
+    """Liste **toutes** les organisations de l'utilisateur (une appartenance limitée à une
+    ressource y donne la lecture seule), pas seulement celle active dans la
     session courante — cf. `rls.sans_org` : sans lever temporairement la RLS de `memberships`
     ici, un utilisateur multi-organisation ne verrait jamais ses autres organisations dans le
     sélecteur (`/select-organisation`, la bascule de la barre supérieure)."""
@@ -39,20 +55,67 @@ async def appartenances(session, u: Utilisateur) -> list[dict[str, Any]]:
             await session.execute(
                 select(Membership, Organisation)
                 .join(Organisation, Organisation.id == Membership.org_id)
-                .where(Membership.utilisateur_id == u.id, Membership.scope_type == "org")
+                .where(Membership.utilisateur_id == u.id)
+                .order_by(Membership.cree_le)
             )
         ).all()
+    roles = roles_par_org([m for m, _ in lignes])
     return [
         {
             "orgId": o.id,
             "nom": o.nom,
             "secteur": o.secteur,
-            "role": m.role,
+            "role": roles[o.id],
             "logoUrl": o.logo_url,
             "defaut": o.id == u.org_active_id,
         }
-        for m, o in lignes
+        for o in {o.id: o for _, o in lignes}.values()
     ]
+
+
+def est_equipe(u: Utilisateur) -> bool:
+    return role_effectif_equipe(u.equipe) in rbac.ROLES_EQUIPE
+
+
+def choisir_organisation(
+    apps: list[dict[str, Any]], u: Utilisateur, demandee: str | None = None
+) -> str | None:
+    """L'organisation de la session : la demandée, l'active, puis la première. Un membre
+    retiré n'y revient pas par son ancienne organisation active ; l'équipe les ouvre toutes."""
+    connues = {a["orgId"] for a in apps}
+    for org in (demandee, u.org_active_id):
+        if org and (org in connues or est_equipe(u)):
+            return org
+    return apps[0]["orgId"] if apps else None
+
+
+async def revoquer_sessions(session, *filtres) -> None:
+    """Révoque les sessions encore ouvertes qui répondent aux filtres, dans toutes les
+    organisations (la RLS de `sessions_auth` cacherait les autres que l'active)."""
+    async with rls.sans_org(session):
+        await session.execute(
+            update(SessionAuth)
+            .where(SessionAuth.revoquee_le.is_(None), *filtres)
+            .values(revoquee_le=maintenant())
+            .execution_options(synchronize_session="fetch")
+        )
+
+
+async def appliquer_session_unique(session, s: SessionAuth) -> None:
+    """Une seule session par utilisateur et par organisation quand la politique l'exige. À
+    l'ouverture, ou après le second facteur s'il est demandé. La famille est épargnée : ce
+    sont les rotations de la même session."""
+    if not s.org_id:
+        return
+    o = await session.get(Organisation, s.org_id)
+    politiques = politiques_securite(o.politiques if o else None).get("session", {})
+    if politiques.get("sessionUniqueParUtilisateur"):
+        await revoquer_sessions(
+            session,
+            SessionAuth.utilisateur_id == s.utilisateur_id,
+            SessionAuth.org_id == s.org_id,
+            SessionAuth.famille != s.famille,
+        )
 
 
 def role_dans(apps: list[dict[str, Any]], org_id: str | None, u: Utilisateur) -> str:
@@ -79,7 +142,7 @@ async def ouvrir_session(
     """Crée la ligne de session et renvoie la `Session` du contrat (ou le défi MFA)."""
     r = reglages()
     apps = await appartenances(session, u)
-    org = org_id or u.org_active_id or (apps[0]["orgId"] if apps else None)
+    org = choisir_organisation(apps, u, org_id)
     role = role_dans(apps, org, u)
     politiques_session: dict[str, Any] = {}
     if org:
@@ -105,27 +168,20 @@ async def ouvrir_session(
         mfa_validee=mfa_validee,
         mfa_defi=None if mfa_validee else nouvel_id(),
     )
-    session.add(s)
-    if mfa_validee and org and politiques_session.get("sessionUniqueParUtilisateur"):
-        # une seule session active par utilisateur (et par organisation) quand exigé
-        for autre in (
-            await session.execute(
-                select(SessionAuth).where(
-                    SessionAuth.utilisateur_id == u.id,
-                    SessionAuth.org_id == org,
-                    SessionAuth.revoquee_le.is_(None),
-                    SessionAuth.id != s.id,
-                )
-            )
-        ).scalars():
-            autre.revoquee_le = maintenant()
+    # Changer d'organisation ouvre la session de la nouvelle depuis une transaction scellée sur
+    # l'ancienne : la RLS refuserait la ligne.
+    async with rls.sans_org(session):
+        session.add(s)
+        await session.flush()
     u.dernier_login_le = maintenant()
-    if org and not u.org_active_id:
+    if org and choisir_organisation(apps, u) != u.org_active_id:
         u.org_active_id = org
     await session.flush()
+    if mfa_validee:
+        await appliquer_session_unique(session, s)
     if not mfa_validee:
         return {
-            "expiresIn": 300,
+            "expiresIn": DEFI_MFA_DUREE_S,
             "mfaRequis": True,
             "defiMfa": s.mfa_defi,
             "utilisateur": utilisateur_contrat(u),
@@ -149,11 +205,24 @@ async def valider_defi(session, defi: str) -> SessionAuth | None:
     s = (
         await session.execute(
             select(SessionAuth).where(
-                SessionAuth.mfa_defi == defi, SessionAuth.mfa_validee.is_(False)
+                SessionAuth.mfa_defi == defi,
+                SessionAuth.mfa_validee.is_(False),
+                SessionAuth.revoquee_le.is_(None),
+                SessionAuth.expire_le > maintenant(),
+                SessionAuth.cree_le > maintenant() - timedelta(seconds=DEFI_MFA_DUREE_S),
             )
         )
     ).scalar_one_or_none()
     return s
+
+
+def mfa_echecs(u: Utilisateur) -> dict[str, Any]:
+    """Codes refusés dans la fenêtre en cours : `{nombre, depuis}`. Compté par compte et non
+    par défi, puisqu'un nouveau défi s'obtient à chaque connexion."""
+    e = (u.preferences or {}).get("mfa_echecs")
+    if e and depuis_iso(e["depuis"]) > maintenant() - timedelta(seconds=MFA_ECHECS_FENETRE_S):
+        return e
+    return {"nombre": 0, "depuis": maintenant().isoformat()}
 
 
 async def mfa_exigee(session, u: Utilisateur, org_id: str | None) -> bool:
