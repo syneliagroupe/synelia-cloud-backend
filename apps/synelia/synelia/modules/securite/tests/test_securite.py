@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from synelia_db.modeles import SessionAuth
+from synelia_db.modeles import Organisation, SessionAuth
 from synelia_db.session import fabrique
 from synelia_kernel.dates import maintenant
 
@@ -132,19 +132,23 @@ async def test_sso(client):
     r = await client.put(
         "/v1/securite/sso",
         json={
-            "actif": True,
+            "actif": False,
             "protocole": "oidc",
             "emetteur": "https://idp.example.com",
             "clientId": "syn-app",
         },
     )
     assert r.status_code == 200
-    assert r.json()["actif"] is True
     assert r.json()["secretDefini"] is False
+
+    # Aucune fédération ne tourne : l'activer annoncerait une connexion qui n'existe pas.
+    r = await client.put("/v1/securite/sso", json={"actif": True, "protocole": "oidc"})
+    assert r.status_code == 422
+    assert (await client.get("/v1/securite/sso")).json()["actif"] is False
 
     r = await client.post("/v1/securite/sso/test")
     assert r.status_code == 200 and r.json()["succes"] is False
-    assert "courtier" in r.json()["etapes"][1]["detail"]
+    assert not r.json()["etapes"][1]["ok"]
 
 
 async def test_mfa_obligatoire_bloque_la_connexion_sans_enrolement(client):
@@ -255,20 +259,28 @@ async def test_politique_session_unique_par_utilisateur(client):
 
 
 async def test_politique_restriction_ip_refuse_hors_plage(client):
-    """`restrictionIp` : une requête hors des plages autorisées est réellement refusée."""
-    r = await client.put(
-        "/v1/securite/politiques",
-        json={
-            "mfa": {"obligatoire": False, "methodes": ["totp"]},
-            "session": {"dureeMaxMin": 720, "inactiviteMin": 60},
-            "restrictionIp": {
-                "actif": True,
-                "plages": [{"cidr": "10.0.0.0/8", "portee": "les_deux"}],
-            },
-        },
-    )
-    assert r.status_code == 200
+    """`restrictionIp` : une requête hors des plages autorisées est réellement refusée, et
+    l'auteur ne peut pas enregistrer une liste qui le mettrait lui-même dehors."""
+    politique = {
+        "mfa": {"obligatoire": False, "methodes": ["totp"]},
+        "session": {"dureeMaxMin": 720, "inactiviteMin": 60},
+    }
+    hors_plage = {"actif": True, "plages": [{"cidr": "10.0.0.0/8", "portee": "les_deux"}]}
+    for restriction in (
+        hors_plage,
+        {"actif": True, "plages": []},
+        {"actif": False, "plages": [{"cidr": "bureau", "portee": "les_deux"}]},
+    ):
+        r = await client.put(
+            "/v1/securite/politiques", json=politique | {"restrictionIp": restriction}
+        )
+        assert r.status_code == 422, r.text
 
+    # L'adresse du client change après coup : on pose la politique directement en base.
+    async with fabrique()() as s:
+        o = await s.get(Organisation, lire_acces(client.jeton)["org"])
+        o.politiques = politique | {"restrictionIp": hors_plage}
+        await s.commit()
     r = await client.get("/v1/moi")
     assert r.status_code == 403
     assert r.json()["erreur"]["code"] == "ip_non_autorisee"

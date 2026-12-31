@@ -5,13 +5,11 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from synelia_contract import modeles as m
 
-from synelia.depot import Depot
 from synelia.deps import Contexte, Page, exige
+from synelia.deps.pagination import filtrer_trier_paginer
 from synelia.modules.modeles import service
 
 router = APIRouter(prefix="/modeles", tags=["Modèles applicatifs"])
-
-depot = Depot("modele_applicatif", m.ModeleApplicatif, plateforme=True)
 
 
 @router.get("", response_model=m.ModelesGetResponse, response_model_exclude_none=True)
@@ -22,13 +20,16 @@ async def lister_modeles(
     populaire: bool | None = None,
     ctx: Contexte = Depends(exige(None)),
 ) -> Any:
-    await service._semer(ctx)
-    filtre = lambda mo: (  # noqa: E731
-        (not categorie or mo.categorie == categorie)
-        and (certifie is None or mo.certifie == certifie)
-        and (populaire is None or mo.populaire == populaire)
+    fiches = [
+        f
+        for f in await service.lister(ctx)
+        if (not categorie or f.categorie == categorie)
+        and (certifie is None or f.certifie == certifie)
+        and (populaire is None or f.populaire == populaire)
+    ]
+    return filtrer_trier_paginer(
+        fiches, page, champs_recherche=service.depot.champs_recherche, tri_defaut="nom"
     )
-    return await depot.lister(ctx, page, filtre=filtre, tri_defaut="nom")
 
 
 @router.get("/{slug}", response_model=m.ModeleApplicatif, response_model_exclude_none=True)

@@ -17,6 +17,7 @@ from synelia.modules.facturation.metrologie import mensuel
 from synelia.modules.modeles import service as modeles_service
 from synelia.modules.observabilite.mesures import series_ressource
 from synelia.modules.projets import hote_pve
+from synelia.modules.projets import installation as inst
 from synelia.modules.projets import service as s
 from synelia.travaux import demarrer_travail
 
@@ -288,6 +289,126 @@ async def _ressources(
     return ressources, emplacement
 
 
+async def _controler_modele(
+    ctx: Contexte, projet: m.Projet, corps: m.ServiceProjetCreation, modele: inst.Modele
+) -> None:
+    """Tout refus tombe avant la création de quoi que ce soit."""
+    if modele.vm_dediee and projet.cible != "vm":
+        raise erreurs.non_porte(
+            "Ce modèle demande plusieurs gigaoctets de mémoire pour lui seul : installez-le dans "
+            "un projet hébergé sur une VM dédiée."
+        )
+    if modele.image is None and _source(projet, corps.source) is None:
+        raise erreurs.validation(
+            "Ce modèle attend votre code : indiquez un dépôt Git public avec un Dockerfile, ou "
+            "une image déjà construite.",
+            {"source": "Obligatoire pour ce modèle."},
+        )
+    if modele.base:
+        await s.depot_service.exiger_nom_libre(ctx, _nom_compagne(corps), parent_id=projet.id)
+
+
+def _nom_compagne(corps: m.ServiceProjetCreation) -> str:
+    return f"{corps.nom}-db"
+
+
+async def _inscrire_base(
+    ctx: Contexte,
+    projet: m.Projet,
+    corps: m.ServiceProjetCreation,
+    ressources: m.Ressources,
+    emplacement: m.Emplacement1,
+    ident: str | None = None,
+) -> tuple[m.ServiceProjet, str]:
+    """La fiche d'une base et ses accès, sans la démarrer ; rend aussi son mot de passe."""
+    moteur, mdp, service_id = corps.moteur, _mot_de_passe(), nouvel_id()
+    version = corps.version or inst.VERSIONS.get(moteur or "")
+    port = s.MOTEUR_PORT.get(moteur or "", 5432)
+    utilisateur, nom_base = ident or s.utilisateur_base(corps.nom), ident or corps.nom
+    service = m.ServiceProjet(
+        id=service_id,
+        projetId=projet.id,
+        nom=corps.nom,
+        type="base",
+        environnement=corps.environnement,
+        statut="building",
+        ressources=ressources,
+        emplacement=emplacement,
+        derniereMaj=maintenant(),
+        coutMensuel=_cout(ressources),
+        sieges=m.Sieges(attribues=0, souscrits=0),
+        source=_source(projet, corps.source),
+        portConteneur=corps.portConteneur or (port if moteur else PORT_DEFAUT),
+        moteur=moteur,
+        version=version,
+        exposeExterne=corps.exposeExterne,
+    )
+    secrets = {"motDePasse": mdp, "utilisateur": utilisateur, "base": nom_base}
+    if moteur and version:
+        hote = s.hote_interne(service, projet)
+        # Redis n'a pas de base nommée ni de compte propre : `default` porte le mot de passe.
+        if moteur == "redis":
+            secrets |= {"utilisateur": "default", "base": ""}
+        service.base = m.Base1(
+            nom=nom_base, utilisateur=secrets["utilisateur"], hoteInterne=hote, port=port
+        )
+        secrets["uri"] = inst.uri_base(moteur, utilisateur, mdp, hote, port, nom_base)
+        secrets["recette"] = inst.recette_base(moteur, version, mdp).json()
+    await s.depot_service.creer(ctx, service, parent_id=projet.id, secrets=secrets)
+    return service, mdp
+
+
+async def _inscrire_modele(
+    ctx: Contexte,
+    projet: m.Projet,
+    corps: m.ServiceProjetCreation,
+    service: m.ServiceProjet,
+    modele: inst.Modele,
+) -> dict[str, str]:
+    """La base du modèle et ses variables. Rend les secrets du service."""
+    # Au moins un chiffre et une majuscule : Metabase l'exige.
+    mdp = f"{_mot_de_passe()}A1"
+    base, base_mdp = None, ""
+    if modele.base:
+        base, base_mdp = await _inscrire_base(
+            ctx,
+            projet,
+            m.ServiceProjetCreation(
+                nom=_nom_compagne(corps),
+                type="base",
+                environnement=corps.environnement,
+                moteur=modele.base[0],  # type: ignore[arg-type]
+                version=modele.base[1],
+            ),
+            inst.BASE_COMPAGNE,
+            service.emplacement,
+            inst.IDENT_BASE,
+        )
+    email = (ctx.principal.email if ctx.principal else None) or "admin@example.com"
+    acces = inst.Acces(
+        email=email,
+        mot_de_passe=mdp,
+        port=service.portConteneur or PORT_DEFAUT,
+        url=f"https://{s.domaine_service_vm(service.id)}"
+        if projet.cible in s.CIBLES_DOCKER
+        else None,
+        base_hote=s.hote_interne(base, projet) if base else "",
+        base_mdp=base_mdp,
+    )
+    variables = inst.variables_modele(modele, acces)
+    secrets = {
+        "recette": modele.recette.json(),
+        "variables": s.serialiser_variables(variables),
+        "base_compagne": base.id if base else "",
+    }
+    if modele.compte:
+        secrets |= {
+            "motDePasse": mdp,
+            "utilisateur": email if modele.compte == "email" else modele.compte,
+        }
+    return secrets
+
+
 @router_projets.post(
     "/{projetId}/services",
     response_model=m.TravailProvisioning,
@@ -302,82 +423,51 @@ async def creer_service_projet(
     await s.depot_service.exiger_nom_libre(ctx, corps.nom, parent_id=projetId)
     espace = await Depot("espace", m.EspaceCloud).obtenir(ctx, projet.espaceId)
     site: Literal["ABJ", "GBM"] = "ABJ" if espace.site == "ABJ" else "GBM"
-    modele = await modeles_service.obtenir(ctx, corps.modeleSlug) if corps.modeleSlug else None
-    ressources, emplacement = await _ressources(corps, modele, site)
-    port = (
-        corps.portConteneur
-        or (
-            next((pt.conteneur for pt in modele.ports if pt.protocole == "http"), None)
-            if modele
-            else None
+    fiche = await modeles_service.obtenir(ctx, corps.modeleSlug) if corps.modeleSlug else None
+    modele = inst.MODELES.get(corps.modeleSlug or "")
+    ressources, emplacement = await _ressources(corps, fiche, site)
+    if modele:
+        await _controler_modele(ctx, projet, corps, modele)
+        await s.exiger_place(ctx, projet, ressources)
+    if corps.type == "base" and not modele:
+        service, _ = await _inscrire_base(ctx, projet, corps, ressources, emplacement)
+    else:
+        if modele and modele.base:
+            ressources = inst.part_application(ressources)
+        port = (
+            next((x.conteneur for x in fiche.ports if x.protocole == "http"), None) if fiche else 0
         )
-        or (s.MOTEUR_PORT.get(corps.moteur or "") if corps.type == "base" else None)
-        or PORT_DEFAUT
-    )
-    service_id = nouvel_id()
-    service = m.ServiceProjet(
-        id=service_id,
-        projetId=projetId,
-        nom=corps.nom,
-        type=corps.type,
-        environnement=corps.environnement,
-        statut="building",
-        ressources=ressources,
-        emplacement=emplacement,
-        derniereMaj=maintenant(),
-        coutMensuel=_cout(ressources),
-        modeleSlug=corps.modeleSlug,
-        sieges=m.Sieges(attribues=0, souscrits=0),
-        source=_source(projet, corps.source),
-        portConteneur=port,
-        moteur=corps.moteur,
-        version=corps.version or (modele.version if modele else None),
-        base=m.Base1(
+        image = modele.image if modele else None
+        service = m.ServiceProjet(
+            id=nouvel_id(),
+            projetId=projetId,
             nom=corps.nom,
-            utilisateur=s.utilisateur_base(corps.nom),
-            hoteInterne=s.hote_interne(
-                m.ServiceProjet(
-                    id=service_id,
-                    projetId=projetId,
-                    nom=corps.nom,
-                    type=corps.type,
-                    environnement=corps.environnement,
-                    statut="building",
-                    ressources=ressources,
-                    emplacement=emplacement,
-                    derniereMaj=maintenant(),
-                    coutMensuel=0,
-                ),
-                projet,
-            ),
-            port=s.MOTEUR_PORT.get(corps.moteur or "", 5432),
+            type="application" if modele else corps.type,
+            environnement=corps.environnement,
+            statut="building",
+            ressources=ressources,
+            emplacement=emplacement,
+            derniereMaj=maintenant(),
+            coutMensuel=_cout(ressources),
+            modeleSlug=corps.modeleSlug,
+            sieges=m.Sieges(attribues=0, souscrits=0),
+            source=m.Source1(type="image", ref=image) if image else _source(projet, corps.source),
+            portConteneur=(port if image else corps.portConteneur or port) or PORT_DEFAUT,
+            moteur=corps.moteur,
+            version=fiche.version if fiche and image else corps.version,
+            exposeExterne=corps.exposeExterne,
+            cron=_cron(corps.cron),
+            file=_file(corps.file),
         )
-        if corps.type == "base" and corps.moteur
-        else None,
-        exposeExterne=corps.exposeExterne,
-        cron=_cron(corps.cron),
-        file=_file(corps.file),
-    )
-    secrets = {"motDePasse": _mot_de_passe()}
-    if corps.type == "base":
-        utilisateur_bd = s.utilisateur_base(corps.nom)
-        secrets.update(
-            {
-                "utilisateur": utilisateur_bd,
-                "base": corps.nom,
-                "uri": f"{corps.moteur or 'postgresql'}://{utilisateur_bd}:{secrets['motDePasse']}@{service.base.hoteInterne}:{service.base.port}/{corps.nom}"
-                if service.base
-                else "",
-            }
-        )
-    await s.depot_service.creer(ctx, service, parent_id=projetId, secrets=secrets)
+        secrets = await _inscrire_modele(ctx, projet, corps, service, modele) if modele else {}
+        await s.depot_service.creer(ctx, service, parent_id=projetId, secrets=secrets)
     if corps.variables:
-        await s.definir_variables_service(ctx, service_id, corps.variables)
+        await s.definir_variables_service(ctx, service.id, corps.variables)
     await journaliser(
         ctx,
         action="service.creation",
         cible_type="projet_service",
-        cible_id=service_id,
+        cible_id=service.id,
         cible=corps.nom,
     )
     return await demarrer_travail(
@@ -385,7 +475,7 @@ async def creer_service_projet(
         "projet_service.create",
         corps.nom,
         cible_type="projet_service",
-        cible_id=service_id,
+        cible_id=service.id,
         entree=corps.model_dump(mode="json"),
         etapes=[
             {"nom": "Construire l'image", "dureeS": 5},
@@ -421,6 +511,7 @@ async def modifier_service_projet(
     projet = await _projet(ctx, projetId)
     svc = await s.depot_service.obtenir(ctx, serviceId)
     _refuser_exposition(corps)
+    inst.verifier_changement_base(svc, corps.moteur, corps.version)
     changements: dict[str, Any] = {}
     if corps.nom and corps.nom != svc.nom:
         await s.depot_service.exiger_nom_libre(ctx, corps.nom, parent_id=projetId)
