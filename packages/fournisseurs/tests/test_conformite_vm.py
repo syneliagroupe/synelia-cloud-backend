@@ -645,3 +645,18 @@ def test_openstack_ip_publique_sans_port_echoue(monkeypatch) -> None:
     with pytest.raises(erreurs.AppError) as e:
         pil.associer_ip("fip", "srv")
     assert e.value.statut == 424
+
+
+def test_pannes_simulees_au_nom_de_la_machine() -> None:
+    p = VmSimulee()
+    spec = v.SpecVm("panne-creation-01", "ubuntu-24.04", GABARIT)
+    with pytest.raises(erreurs.AppError):
+        p.creer(spec)
+    assert p.statut(p.creer(spec).id) == v.StatutVm.en_marche  # la reprise aboutit
+
+    vm = p.creer(v.SpecVm("panne-amont-01", "ubuntu-24.04", GABARIT)).id
+    for appel in (p.console, p.journaux, lambda i: p.action(i, "arret")):
+        with pytest.raises(erreurs.AppError) as e:
+            appel(vm)
+        assert e.value.statut == 424 and e.value.integration == "hyperviseur"
+    p.supprimer(vm)  # la suppression reste possible : rien ne traîne après un test

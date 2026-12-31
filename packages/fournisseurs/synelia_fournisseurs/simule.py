@@ -3,7 +3,10 @@
 Indépendant de tout pilote réel (aucun héritage) : un pilote réel incomplet échoue, il ne
 retombe jamais sur une donnée inventée. Et il garde l'état — une VM arrêtée reste arrêtée,
 une VM supprimée devient `absente` — pour que la réconciliation à la lecture se teste sans lab.
-"""
+
+Il sait aussi tomber en panne, au nom de la machine, pour voir les échecs sans lab :
+- `panne-creation…` : la première création échoue, la reprise aboutit ;
+- `panne-amont…` : la machine se crée, puis l'hyperviseur ne répond plus pour elle (`424`)."""
 
 from __future__ import annotations
 
@@ -31,6 +34,13 @@ class VmSimulee:
         self._vms: dict[str, dict] = {}
         self._supprimees: set[str] = set()
         self._instantanes: dict[str, str] = {}  # instantané -> vm
+        self._creations_ratees: set[str] = set()
+
+    def _joindre(self, vm_id: str) -> dict:
+        vm = self._vm(vm_id)
+        if vm.get("nom", "").startswith("panne-amont"):
+            raise erreurs.amont_indisponible("hyperviseur")
+        return vm
 
     def _vm(self, vm_id: str) -> dict:
         # Une VM inconnue de ce processus a été créée par un autre (graine sur un port privé,
@@ -50,9 +60,17 @@ class VmSimulee:
         return [v.ImageOs(i["id"], i["nom"]) for i in IMAGES]
 
     def creer(self, spec: v.SpecVm) -> v.VmAmont:
+        if spec.nom.startswith("panne-creation") and spec.nom not in self._creations_ratees:
+            self._creations_ratees.add(spec.nom)
+            raise erreurs.amont_indisponible("hyperviseur", "Capacité insuffisante sur l'hôte.")
         vm_id = f"srv-{nouvel_id()[-12:]}"  # la tête d'un UUIDv7 est l'horloge : collisions
         ip = f"10.0.0.{len(self._vms) % 250 + 2}"
-        self._vms[vm_id] = {"statut": v.StatutVm.en_marche, "ip": ip, "gabarit": spec.gabarit}
+        self._vms[vm_id] = {
+            "nom": spec.nom,
+            "statut": v.StatutVm.en_marche,
+            "ip": ip,
+            "gabarit": spec.gabarit,
+        }
         return v.VmAmont(vm_id, v.StatutVm.en_marche, ip)
 
     def statut(self, vm_id: str) -> v.StatutVm:
@@ -65,7 +83,7 @@ class VmSimulee:
 
     def action(self, vm_id: str, action: v.Action) -> None:
         cible = v.StatutVm.arretee if action == "arret" else v.StatutVm.en_marche
-        self._vm(vm_id)["statut"] = cible
+        self._joindre(vm_id)["statut"] = cible
 
     def supprimer(self, vm_id: str) -> None:
         self._vms.pop(vm_id, None)  # idempotent, comme Nova et Proxmox
@@ -78,7 +96,7 @@ class VmSimulee:
         return self.instantane(vm_id, nom)  # image hors de l'hyperviseur (Glance) / simulé
 
     def cartes_reseau(self, vm_id: str, nombre: int) -> None:
-        self._vm(vm_id)["cartes"] = nombre
+        self._joindre(vm_id)["cartes"] = nombre
 
     def details_instantane(self, vm_id: str, instantane_id: str) -> tuple[float, bool]:
         gabarit = self._vm(vm_id)["gabarit"]
@@ -101,11 +119,11 @@ class VmSimulee:
         self._instantanes.pop(instantane_id, None)
 
     def console(self, vm_id: str) -> str:
-        self._vm(vm_id)
+        self._joindre(vm_id)
         return f"https://console.synelia.cloud/novnc/{vm_id}"
 
     def journaux(self, vm_id: str, lignes: int = 20) -> list[str]:
-        self._vm(vm_id)
+        self._joindre(vm_id)
         return [f"[cloud-init] ligne {i} — démarrage nominal" for i in range(1, lignes + 1)]
 
     def migrer(self, vm_id: str) -> str:
