@@ -4,6 +4,8 @@ Idempotent : ne recrée rien qui existe. Désactivable par SYNELIA_SEED_ADMIN_EM
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlalchemy import select, text
 from synelia_db.modeles import Membership, Organisation, Utilisateur
 from synelia_db.session import CLE_VERROU_AMORCAGE, fabrique
@@ -46,6 +48,8 @@ async def amorcer() -> bool:
                 statut="active",
                 tenant_plan="entreprise",
                 domaine="synelia.cloud",
+                # La démo porte un historique (facture d'août 2026) : l'organisation le précède.
+                cree_le=maintenant() - timedelta(days=365) if r.seed_demo else maintenant(),
             )
             s.add(org)
             await s.flush()

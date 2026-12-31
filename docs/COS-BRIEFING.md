@@ -20,7 +20,7 @@ Modular monolith, three CLI roles from one image:
 |---|---|---|
 | API | `synelia api` | FastAPI / uvicorn, default port **4000**, prefix `/v1` |
 | Worker | `synelia worker` | Temporal worker, queue `synelia-travaux` |
-| Scheduler | `synelia scheduler` | Idempotent Temporal Schedules (billing, ACME, reconciliation…) |
+| Planification | in `synelia worker` | Clock in `planification.py` (billing, reminders, metering, SSL). Preview: `synelia planification` |
 
 Entry points: `apps/synelia/synelia/__main__.py` (Typer), `asgi.py` / `creer_app()`, Vercel `api/index.py`.
 
@@ -148,7 +148,7 @@ Mappers live in **modules**, not in this package. Tests never hit a real cloud.
 - If `SYNELIA_TEMPORAL_ADRESSE` is set, `temporal.lancer()` starts workflow `TravailWorkflow` on queue `synelia-travaux`. Worker extra: `uv sync --extra temporal`.
 - `@executeur("type")` classes implement `etape` / `terminer` / optional compensation.
 
-Scheduler (`planification.py`) declares cron schedules that start **`TravailPlanifieWorkflow`**. The worker currently registers **`TravailWorkflow` only** — scheduled types (`facturation.cycle`, `web.ssl.renew`, …) are not wired as a distinct workflow.
+Scheduled jobs (`planification.py`): a clock inside `synelia worker`, whatever the job engine. Each due time is one `travaux` row with a deterministic id, so several workers open it once; the first pass only records a starting point and runs nothing for the past. Billing and reminders stay off until `SYNELIA_FACTURATION_AUTO=true`. No schedule for credential rotation (not implemented) nor upstream reconciliation (done on read; it deletes orphans, so not run unattended).
 
 Compose: Temporal `1.28` auto-setup on the same Postgres, UI on **8233**.
 
@@ -215,7 +215,7 @@ Set `SYNELIA_FOURNISSEUR=openstack` plus `SYNELIA_OS_AUTH_URL` and application c
 
 ### Enable Temporal
 
-Set `SYNELIA_TEMPORAL_ADRESSE`. Image already includes the extra. Run `synelia worker` and optionally `synelia scheduler`. Until `TravailPlanifieWorkflow` exists, treat scheduler as incomplete.
+Set `SYNELIA_TEMPORAL_ADRESSE`. Image already includes the extra. Run `synelia worker`, which also carries the clock. Schedules declared by the former `synelia scheduler` command target a workflow that never existed: delete them (`temporal schedule delete`).
 
 ### Auth smoke
 
@@ -236,7 +236,7 @@ Intentional or current deltas (not a commitment to fix in this PR):
 |---|---|---|
 | Contract coverage | 514 ops | **514/514 served** (`contrat_diff --strict`) |
 | Persistence | Alembic migrations | `create_all` only; Alembic unused |
-| Jobs | Temporal in prod, inline on Vercel | Local + inline work; Temporal client/worker present; **scheduler workflow name mismatch** |
+| Jobs | Temporal in prod, inline on Vercel | Local + inline work; Temporal client/worker present; schedules run by the worker clock |
 | Valkey | Shared rate limit / locks / cache | Compose + setting; limiter is memory-only |
 | Identity federation | Authlib OIDC/SAML both ways | Local argon2 + TOTP + JWT; SSO fields stored; no Authlib/python3-saml/ldap3 |
 | Observability | OTel + Prometheus → Victoria | structlog + Victoria **link** connector; no `/metrics` instrumentation |
