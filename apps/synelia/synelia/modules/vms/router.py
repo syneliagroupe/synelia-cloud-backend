@@ -15,6 +15,7 @@ from synelia_kernel.ids import nouvel_id
 from synelia.audit import journaliser
 from synelia.deps import Contexte, Page, exige, exiger_confirmation
 from synelia.modules.espaces.service import verifier_quota
+from synelia.modules.observabilite.mesures import series_ressource
 from synelia.modules.vms import service
 from synelia.modules.vms.service import depot, instantane_depot, pilote_vm, reconcilier_statut
 from synelia.travaux import demarrer_travail
@@ -22,13 +23,6 @@ from synelia.travaux import demarrer_travail
 router = APIRouter(prefix="/vms", tags=["Machines virtuelles"])
 
 _MATERIEL_DEFAUT = m.MateielVirtuel(scsiControllers=1, nics=1, usb=False, secureBoot=False)
-
-_SERIES = [
-    ("cpu", "%"),
-    ("ram", "%"),
-    ("disque", "Go"),
-    ("reseau_entrant", "Mo/s"),
-]
 
 
 def _gabarit_pour_specs(
@@ -392,25 +386,7 @@ async def obtenir_metriques_vm(
     vmId: str, fenetre: str | None = None, ctx: Contexte = Depends(exige(None))
 ) -> Any:  # noqa: N803
     vm = await _vm(ctx, vmId)
-    fen = fenetre if fenetre in ("24h", "7j", "30j") else "24h"
-    # Point instantané réel (diagnostics Nova/libvirt), pas un historique : rien ne persiste
-    # de série dans le temps côté backend, seulement le second relevé qui a servi à calculer
-    # le point. `disque` reste toujours vide — les diagnostics donnent des E/S, jamais
-    # l'occupation du disque, qu'aucune intégration ne remonte aujourd'hui pour une VM.
-    valeurs = await service.diagnostics_instantanes(ctx, vm) if vm.statut == "running" else None
-    ts = maintenant()
-    series = [
-        m.Serie(
-            metrique=metrique,
-            unite=unite,
-            fenetre=fen,
-            points=[m.PointSerie(ts=ts, valeur=valeurs[metrique])]
-            if valeurs and metrique in valeurs
-            else [],
-        )
-        for metrique, unite in _SERIES
-    ]
-    return m.VmsVmIdMetriquesGetResponse(series=series)
+    return {"series": await series_ressource(ctx, vm.id, fenetre, "vm")}
 
 
 @router.post(

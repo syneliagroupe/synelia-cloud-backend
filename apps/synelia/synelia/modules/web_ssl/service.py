@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import date, timedelta
 
+from sqlalchemy import select
 from synelia_contract import modeles as m
-from synelia_db.modeles import Travail
+from synelia_db import rls
+from synelia_db.modeles import Ressource, Travail
+from synelia_kernel.dates import depuis_iso
+from synelia_kernel.journal import journal
 from synelia_openstack import acme
 
+from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, executeur
+
+log = journal("web_ssl")
 
 depot = Depot(
     "web_certificat",
@@ -100,29 +108,72 @@ def nova_expiration(type_: str, duree_annees: int | None) -> date:
     return date.today() + timedelta(days=duree_jours(type_, duree_annees))
 
 
+async def renouveler(
+    ctx: Contexte, c: m.Certificat, duree: int, *, org_id: str | None = None
+) -> None:
+    """Renouvelle auprès de l'autorité, puis avance la fiche. `AcmeReel` est synchrone, d'où
+    `to_thread` : un appel lent gèlerait la boucle asyncio, donc l'API entière."""
+    r = await asyncio.to_thread(amont().renouveler, c.hote, 0 if c.type == "letsencrypt" else 1)
+    jours = r.get("expirationJours") or duree
+    await depot.modifier(
+        ctx,
+        c.id,
+        {
+            "etat": "actif",
+            "emisLe": date.today(),
+            "expire": date.today() + timedelta(days=jours),
+        },
+        org_id=org_id,
+    )
+
+
 @executeur("web.ssl.renew")
 class ExecuteurCertificatRenew(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         c = await depot.obtenir(ctx, travail.cible_id or "")
-        duree = travail.contexte.get("duree_jours", duree_jours(c.type, None))
-        # Sans cet appel, un renouvellement ne touchait que la fiche DB (date d'expiration
-        # avancée) : le certificat réellement en place côté ACME n'était jamais renouvelé —
-        # même classe de bug (« faux succès ») que `vm.resize` avant son fix (redimensionnement
-        # DB-only, VM Nova inchangée).
-        # `AcmeReel` (`httpx.post` synchrone) est déchargé via `asyncio.to_thread` : même garde
-        # que `vms.service`, sans quoi un appel amont lent gèlerait la boucle asyncio — donc
-        # l'API entière, tous tenants confondus.
-        r = await asyncio.to_thread(amont().renouveler, c.hote, 0 if c.type == "letsencrypt" else 1)
-        jours = r.get("expirationJours") or duree
-        await depot.modifier(
-            ctx,
-            c.id,
-            {
-                "etat": "actif",
-                "emisLe": date.today(),
-                "expire": date.today() + timedelta(days=jours),
-            },
-        )
+        await renouveler(ctx, c, travail.contexte.get("duree_jours", duree_jours(c.type, None)))
+
+
+RENOUVELLEMENT_AVANT = timedelta(days=30)
+
+
+@executeur("web.ssl.renouvellement_auto")
+class ExecuteurRenouvellementAuto(Executeur):
+    """Chaque nuit : les certificats en renouvellement automatique à moins de 30 jours de leur
+    fin. Rejouable : un certificat renouvelé sort de la fenêtre."""
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        # Sans autorité branchée, le simulé avancerait la date d'un certificat réel non renouvelé.
+        if ctx.reglages.fournisseur != "simule" and not os.environ.get(acme.ENV_URL):
+            log.warning("ssl.renouvellement_auto_ignore", raison=f"{acme.ENV_URL} absent")
+            return
+        limite = depuis_iso(travail.contexte["echeance"]).date() + RENOUVELLEMENT_AVANT
+        echecs = []
+        async with rls.sans_org(ctx.session):
+            q = select(Ressource).where(
+                Ressource.type == depot.type, Ressource.supprime_le.is_(None)
+            )
+            for r in (await ctx.session.execute(q)).scalars().all():
+                c = m.Certificat.model_validate(r.donnees)
+                if not c.renouvellementAuto or c.etat != "actif" or c.expire > limite:
+                    continue
+                try:
+                    async with ctx.session.begin_nested():
+                        await renouveler(ctx, c, duree_jours(c.type, None), org_id=r.org_id)
+                        await journaliser(
+                            ctx,
+                            action="web.ssl.renouvellement",
+                            cible_type="web_certificat",
+                            cible_id=c.id,
+                            cible=c.hote,
+                            details={"origine": "planification"},
+                            org_id=r.org_id,
+                        )
+                except Exception as exc:  # noqa: BLE001 — un hôte en échec ne prive pas les autres
+                    echecs.append(f"{c.hote} ({exc})")
+                await ctx.session.commit()
+        if echecs:
+            raise RuntimeError(f"Renouvellement échoué : {', '.join(echecs)}")
 
 
 @executeur("web.ssl.commande")

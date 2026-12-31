@@ -7,6 +7,7 @@ from synelia_contract import modeles as m
 from synelia_db.modeles import Organisation, Ressource, Travail, Utilisateur
 from synelia_fournisseurs import Gabarit, PiloteVm, SpecVm, StatutVm
 from synelia_fournisseurs import vm as v_port
+from synelia_fournisseurs.metriques import diagnostics_vers_valeurs as _diagnostics_vers_valeurs
 from synelia_fournisseurs.openstack import VmOpenStack  # noqa: F401 — cible des patchs de test
 from synelia_fournisseurs.simule import VmSimulee  # noqa: F401 — cible des patchs de test
 from synelia_kernel import erreurs
@@ -118,35 +119,6 @@ async def _groupes_securite_neutron(ctx: Contexte, groupes_locaux: list[str] | N
     return ids
 
 
-def _diagnostics_vers_valeurs(
-    avant: dict, apres: dict, delta_s: float, vcpu: int
-) -> dict[str, float]:
-    """CPU et réseau sont des compteurs cumulés côté hyperviseur (temps CPU en ns depuis le
-    démarrage, octets depuis le démarrage de l'interface) : un seul relevé `diagnostics` ne
-    donne qu'un total, jamais un pourcentage ni un débit — d'où les deux relevés espacés de
-    `delta_s` passés par l'appelant. La mémoire, elle, est déjà une jauge instantanée
-    (`memory-actual`/`memory-unused`), lue sur le second relevé seul."""
-
-    def _somme(d: dict, suffixe: str, prefixe: str = "") -> float:
-        return sum(v for k, v in d.items() if k.endswith(suffixe) and k.startswith(prefixe))
-
-    cpu_pct = 0.0
-    if delta_s > 0 and vcpu > 0:
-        delta_ns = _somme(apres, "_time", "cpu") - _somme(avant, "_time", "cpu")
-        cpu_pct = max(0.0, min(100.0, delta_ns / (delta_s * 1e9 * vcpu) * 100))
-
-    reseau_mo_s = 0.0
-    if delta_s > 0:
-        delta_rx = _somme(apres, "_rx") - _somme(avant, "_rx")
-        reseau_mo_s = max(0.0, delta_rx / delta_s / 1_000_000)
-
-    actuelle = float(apres.get("memory-actual") or 0)
-    libre = float(apres.get("memory-unused") or apres.get("memory-available") or 0)
-    ram_pct = max(0.0, min(100.0, (1 - libre / actuelle) * 100)) if actuelle else 0.0
-
-    return {"cpu": cpu_pct, "ram": ram_pct, "reseau_entrant": reseau_mo_s}
-
-
 _DELTA_DIAGNOSTICS_S = 0.6
 
 
@@ -161,16 +133,6 @@ async def diagnostics_instantanes_pour_serveur(sid: str, vcpu: int) -> dict[str,
     if apres is None:
         return None
     return _diagnostics_vers_valeurs(avant, apres, _DELTA_DIAGNOSTICS_S, vcpu)
-
-
-async def diagnostics_instantanes(ctx: Contexte, vm: m.Vm) -> dict[str, float] | None:
-    """CPU/RAM/réseau instantanés d'une VM active, dérivés de deux relevés Nova
-    `.../diagnostics` (données réelles de l'hyperviseur) espacés de `_DELTA_DIAGNOSTICS_S`.
-    `None` en simulation ou si Nova ne répond pas (VM en train de basculer d'état, par
-    exemple) : l'appelant retombe alors sur des séries vides plutôt qu'une valeur inventée —
-    même politique que le reste du module (`journaux`, `console`)."""
-    sid = await serveur_id(ctx, vm.id)
-    return await diagnostics_instantanes_pour_serveur(sid, vm.vcpu)
 
 
 # États contrôlés à la lecture : une VM dans l'un de ces statuts **doit** avoir un serveur Nova
@@ -239,7 +201,8 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
     if not sid:
         return vm
     try:
-        statut_amont = await (await pilote_vm(ctx, vm.espaceId)).statut(sid)
+        p = await pilote_vm(ctx, vm.espaceId)
+        statut_amont = await p.statut(sid)
     except Exception:  # noqa: BLE001
         # Une panne/latence Keystone-Nova transitoire (`ServiceUnavailable`…) ne doit pas faire
         # échouer toute une liste de VMs pour un incident ponctuel d'amont — même esprit que le
@@ -254,7 +217,16 @@ async def reconcilier_statut(ctx: Contexte, vm: m.Vm) -> m.Vm:
         return await _traiter_orphelin(ctx, vm)
     nouveau = _mapper_statut(statut_amont)
     if nouveau and nouveau != vm.statut:
-        return await depot.definir_statut(ctx, vm.id, nouveau)
+        vm = await depot.definir_statut(ctx, vm.id, nouveau)
+    # Proxmox ne connaît l'adresse qu'une fois l'agent invité démarré, après la création.
+    if vm.statut == "running" and not any(i.type == "privee" for i in vm.ips):
+        try:
+            ip = await p.ip_privee(sid)
+        except Exception:  # noqa: BLE001 — même tolérance que pour le statut
+            ip = None
+        if ip:
+            ips = [m.Ip(adresse=ip, type="privee"), *vm.ips]
+            vm = await depot.modifier(ctx, vm.id, {"ips": [i.model_dump() for i in ips]})
     return vm
 
 
@@ -371,7 +343,10 @@ class ExecuteurVmCreate(Executeur):
             c = dict(travail.contexte)
             c["serveur_id"] = srv.id
             await depot.definir_secrets(ctx, vm.id, {"serveur_id": srv.id})
-            c["ip_privee"] = srv.ip_privee or ip_privee(vm)
+            # Une adresse inventée n'a sa place que sur le simulé : ailleurs, « pas encore
+            # connue », et `reconcilier_statut` la relève à la lecture.
+            c["ip_privee"] = srv.ip_privee or (None if p.est_reel else ip_privee(vm))
+            c["amont_reel"] = p.est_reel
             travail.contexte = c
             return f"Serveur amont {srv.id} créé"
         return None
@@ -379,8 +354,9 @@ class ExecuteurVmCreate(Executeur):
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         vm = await depot.obtenir(ctx, travail.cible_id or "")
         entre = travail.entree or {}
-        ips = [m.Ip(adresse=travail.contexte.get("ip_privee") or ip_privee(vm), type="privee")]
-        if entre.get("ipPubliqueDemandee"):
+        adresse, reel = travail.contexte.get("ip_privee"), travail.contexte.get("amont_reel")
+        ips = [m.Ip(adresse=adresse, type="privee")] if adresse else []
+        if entre.get("ipPubliqueDemandee") and not reel:
             ips.append(m.Ip(adresse=ip_publique(vm), type="publique"))
         await depot.modifier(
             ctx, travail.cible_id or "", {"statut": "running", "ips": [i.model_dump() for i in ips]}
@@ -445,13 +421,13 @@ class ExecuteurVmCompose(Executeur):
                             "diskGo": mac["diskGo"],
                             "nics": mac.get("nics") or 1,
                             "ip_privee": srv.ip_privee
-                            or ip_privee_mac(machine_nom, mac["imageId"]),
+                            or (None if p.est_reel else ip_privee_mac(machine_nom, mac["imageId"])),
                             "backupPlanId": mac.get("backupPlanId") or None,
                         }
                     )
-            c = dict(travail.contexte)
-            c["serveurs"] = serveurs
-            travail.contexte = c
+                    # À chaque machine, pas à la fin du lot : si la suivante échoue,
+                    # `compenser` doit connaître celles qui existent déjà.
+                    travail.contexte = {**travail.contexte, "serveurs": list(serveurs)}
             return f"{len(serveurs)} serveurs amont créés"
         return None
 
@@ -470,7 +446,7 @@ class ExecuteurVmCompose(Executeur):
                 vcpu=srv["vcpu"],
                 ramGo=srv["ramGo"],
                 diskGo=srv["diskGo"],
-                ips=[m.Ip(adresse=srv["ip_privee"], type="privee")],
+                ips=[m.Ip(adresse=srv["ip_privee"], type="privee")] if srv["ip_privee"] else [],
                 statut="running",
                 hardware=m.MateielVirtuel(
                     scsiControllers=1, nics=srv["nics"], usb=False, secureBoot=False
@@ -483,11 +459,16 @@ class ExecuteurVmCompose(Executeur):
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         p = await pilote_vm(ctx, (travail.entree or {}).get("espaceId"))
+        restants, derniere = [], None
         for srv in travail.contexte.get("serveurs") or []:
             try:
                 await p.supprimer(srv["serveur_id"])
-            except Exception:  # noqa: BLE001, S110 — best effort, une machine du lot ne bloque pas les autres
-                pass
+            except Exception as exc:  # noqa: BLE001 — une machine du lot ne bloque pas les autres
+                restants.append(srv)
+                derniere = exc
+        travail.contexte = {**travail.contexte, "serveurs": restants}
+        if derniere is not None:
+            raise derniere
 
 
 def ip_privee_mac(nom: str, image_id: str) -> str:
