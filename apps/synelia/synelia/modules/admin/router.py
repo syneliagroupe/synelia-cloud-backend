@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Response, status
 from sqlalchemy import func, or_, select
 from synelia_contract import modeles as m
 from synelia_db import rls
@@ -30,6 +30,7 @@ from synelia.modules.admin.service import (
 )
 from synelia.modules.espaces.service import depot as depot_espace
 from synelia.modules.membres.router import membre_contrat
+from synelia.modules.support import service as support
 from synelia.modules.support.router import SLA, nouveau_numero
 from synelia.modules.support.service import detenteur_tickets
 from synelia.travaux import demarrer_travail, vers_contrat
@@ -1270,7 +1271,7 @@ async def lister_tickets_organisation(
     org = await ctx.session.get(Organisation, orgId)
     if org is None:
         raise erreurs.introuvable("Organisation", orgId)
-    items = await detenteur_tickets.tous(ctx, org_id=orgId)
+    items = await support.avec_notes(ctx, await detenteur_tickets.tous(ctx, org_id=orgId))
     return [t.model_dump(mode="json") for t in items]
 
 
@@ -1611,9 +1612,11 @@ async def lister_tickets_plateforme(
         if slaRisque is not None and (t.slaRestantMin is None or t.slaRestantMin > 30) == slaRisque:
             continue
         items.append(t)
-    return filtrer_trier_paginer(
+    resultat = filtrer_trier_paginer(
         items, page, champs_recherche=("sujet", "numero"), tri_defaut="createdAt"
     )
+    resultat["donnees"] = await support.avec_notes(ctx, resultat["donnees"])
+    return resultat
 
 
 @router.post(
@@ -1698,7 +1701,7 @@ async def traiter_ticket(
         cible=t.sujet,
         details=corps.model_dump(mode="json", exclude_none=True),
     )
-    return _ticket(r)
+    return (await support.avec_notes(ctx, [_ticket(r)]))[0]
 
 
 @router.post(
@@ -1710,23 +1713,34 @@ async def traiter_ticket(
 async def repondre_ticket_plateforme(
     ticketId: str,
     corps: m.AdminTicketsTicketIdMessagesPostRequest,
+    taches: BackgroundTasks,
     ctx: Contexte = Depends(exige_admin(None)),
 ) -> Any:  # noqa: N803
     r, t = await _charger_ticket(ctx, ticketId)
-    donnees = dict(r.donnees)
-    messages = list(donnees.get("messages") or [])
-    messages.append(
-        {
-            "auteur": ctx.principal.email if ctx.principal else "synelia",
-            "role": "synelia",
-            "date": iso(maintenant()),
-            "contenu": corps.contenu,
-            "pieces": corps.pieces,
-        }
+    pieces = await support.exiger_mes_pieces(ctx, corps.pieces)
+    message = m.Message(
+        auteur=ctx.principal.email if ctx.principal else "synelia",
+        role="synelia",
+        date=maintenant(),
+        contenu=corps.contenu,
+        pieces=corps.pieces,
     )
-    donnees["messages"] = messages
-    r.donnees = donnees
-    await ctx.session.flush()
+    if corps.interne:
+        await support.depot_notes.creer(ctx, message, parent_id=ticketId)
+    else:
+        r.donnees = {
+            **r.donnees,
+            "messages": [*(r.donnees.get("messages") or []), message.model_dump(mode="json")],
+        }
+        await ctx.session.flush()
+        await support.remettre_pieces(ctx, pieces, r.org_id)
+        taches.add_task(
+            support.prevenir_reponse,
+            await support.destinataires_reponse(ctx, r),
+            t.numero,
+            t.sujet,
+            f"{ctx.reglages.url_frontend}/app/support/{ticketId}",
+        )
     await journaliser(
         ctx,
         action="ticket.reponse",
@@ -1735,7 +1749,7 @@ async def repondre_ticket_plateforme(
         cible=t.sujet,
         details={"interne": corps.interne},
     )
-    return _ticket(r)
+    return (await support.avec_notes(ctx, [_ticket(r)]))[0]
 
 
 # ── travaux ──────────────────────────────────────────────────────────────────

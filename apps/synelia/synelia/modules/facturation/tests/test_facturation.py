@@ -89,10 +89,10 @@ async def test_offre_souscrite_dans_la_facture(client):
     r = await client.patch(f"/v1/organisations/{client.org_id}", json={"tenantPlan": "espace-pro"})
     assert r.status_code == 200 and r.json()["tenantPlan"] == "espace-pro"
 
-    r = await client.post("/v1/admin/facturation/cycle", json={"periode": "2026-09"})
+    r = await client.post("/v1/admin/facturation/cycle", json={"periode": "2026-10"})
     assert r.status_code == 202, r.text
 
-    r = await client.get("/v1/admin/facturation/cycles", params={"periode": "2026-09"})
+    r = await client.get("/v1/admin/facturation/cycles", params={"periode": "2026-10"})
     assert r.status_code == 200, r.text
     cycle = r.json()["donnees"][0]
     assert cycle["statut"] == "termine"
@@ -101,17 +101,25 @@ async def test_offre_souscrite_dans_la_facture(client):
 
     r = await client.get(
         "/v1/admin/facturation/factures",
-        params={"orgId": client.org_id, "periode": "2026-08"},
+        params={"orgId": client.org_id, "periode": "2026-09"},
     )
     assert r.status_code == 200, r.text
-    # La démo (`facturation.service.demo`) a déjà posé une facture fixe `facture-demo` pour
-    # cette même période : celle du cycle qu'on vient de lancer est la nouvelle, distincte.
-    factures = [f for f in r.json()["donnees"] if f["id"] != "facture-demo"]
+    factures = r.json()["donnees"]
     assert len(factures) == 1, r.text
     lignes = factures[0]["lignes"]
     assert any(ligne["libelle"].startswith("Abonnement Espace Pro") for ligne in lignes)
     assert any("consommation" in ligne["libelle"].lower() for ligne in lignes)
     assert factures[0]["sousTotal"] == sum(ligne["total"] for ligne in lignes)
+
+
+async def test_cycle_ne_refacture_pas_un_mois_deja_facture(client):
+    """La démo porte déjà une facture d'août : le cycle de septembre n'en ajoute pas."""
+    r = await client.post("/v1/admin/facturation/cycle", json={"periode": "2026-09"})
+    assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+    r = await client.get(
+        "/v1/admin/facturation/factures", params={"orgId": client.org_id, "periode": "2026-08"}
+    )
+    assert [f["id"] for f in r.json()["donnees"]] == ["facture-demo"]
 
 
 async def test_estimation(client):
