@@ -257,7 +257,13 @@ class MagnumOpenStack(MagnumSimule):
         def fini() -> bool:
             g = self._api(c, "GET", f"/clusters/{cluster_id}/nodegroups/{groupe}")
             _refuser_echec(g)
-            return g["node_count"] == n and _complet(g)
+            return g["node_count"] == n and _complet(g) and serveurs_la(g["name"])
+
+        def serveurs_la(nom: str) -> bool:
+            # Le pilote Cluster API dit parfois `UPDATE_COMPLETE` avant d'avoir créé le serveur
+            # demandé. Le pilote Heat nomme autrement ses serveurs : rien à compter, on le croit.
+            vus = [s for s in self.cluster_nodes(cluster_id) if f"-{nom}-" in s["nom"]]
+            return not vus or [s["statut"] for s in vus] == ["ACTIVE"] * n
 
         self._attendre(fini, "L'opération sur le pool")
 
@@ -287,7 +293,18 @@ class MagnumOpenStack(MagnumSimule):
         self._attendre(fini, "La suppression du pool")
 
     def supprimer_cluster(self, cluster_id: str) -> None:
-        self._c().container_infra.delete_cluster(cluster_id, ignore_missing=True)
+        """Rend la main une fois le cluster vraiment parti : ses load balancers et ses IP tiennent
+        le routeur de l'Espace, et un échec tardif de Magnum passerait inaperçu."""
+        infra = self._c().container_infra
+        infra.delete_cluster(cluster_id, ignore_missing=True)
+
+        def fini() -> bool:
+            cl = infra.find_cluster(cluster_id, ignore_missing=True)
+            if cl is not None:
+                _refuser_echec({"status": cl.status or "", "status_reason": cl.status_reason})
+            return cl is None
+
+        self._attendre(fini, "La suppression du cluster")
 
     def cluster_statut(self, cluster_id: str) -> str:
         """Statut Magnum réel du cluster (`CREATE_COMPLETE`, `CREATE_FAILED`,
@@ -319,7 +336,9 @@ class MagnumOpenStack(MagnumSimule):
             vcpu = getattr(flavor, "vcpus", None)
             if vcpu is None and isinstance(flavor, dict):
                 vcpu = flavor.get("vcpus")
-            noeuds.append({"id": s.id, "vcpu": int(vcpu or 0), "statut": str(s.status)})
+            noeuds.append(
+                {"id": s.id, "nom": s.name, "vcpu": int(vcpu or 0), "statut": str(s.status)}
+            )
         return noeuds
 
 
