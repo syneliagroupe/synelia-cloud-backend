@@ -179,12 +179,19 @@ class IdentiteOpenStack(IdentiteSimule):
         self._conn().network.delete_ip(ip_id, ignore_missing=True)
 
     def associer_ip_flottante(self, ip_id: str, serveur_id: str) -> str | None:
-        """Associe une IP flottante déjà allouée au port du serveur Nova (une seule interface
-        dans notre cas — VM d'hébergement mono-réseau)."""
+        """Associe une IP flottante déjà allouée à la carte principale du serveur. Neutron liste
+        les ports sans ordre : prendre le premier la posait parfois sur une carte secondaire,
+        qu'on ne pouvait alors plus retirer."""
+        from synelia_openstack.compute import ComputeOpenStack
+
         c = self._conn()
-        port = next(iter(c.network.ports(device_id=serveur_id)), None)
-        if port is None:
+        ports = list(c.network.ports(device_id=serveur_id))
+        if not ports:
             return None
+        ip = ComputeOpenStack().ip_privee_serveur(serveur_id)
+        port = next(
+            (p for p in ports if any(f["ip_address"] == ip for f in p.fixed_ips or [])), ports[0]
+        )
         fip = c.network.update_ip(ip_id, port_id=port.id)
         return fip.floating_ip_address
 

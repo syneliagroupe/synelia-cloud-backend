@@ -233,3 +233,28 @@ def test_redimensionnement_sans_hote_ne_passe_pas_pour_fait(
     else:
         with pytest.raises(erreurs.AppError, match="aucun hôte"):
             compute.redimensionner("srv", "g")
+
+
+def test_ip_publique_sur_la_carte_principale(monkeypatch):
+    """Neutron rend les ports sans ordre : la seconde carte ne doit pas recevoir l'adresse."""
+    from synelia_openstack import fabrique
+    from synelia_openstack.identite import IdentiteOpenStack
+
+    ports = [
+        SimpleNamespace(id="seconde", fixed_ips=[{"ip_address": "10.0.0.9"}]),
+        SimpleNamespace(id="principale", fixed_ips=[{"ip_address": "10.0.0.5"}]),
+    ]
+    adresses = {"net": [{"addr": "10.0.0.5", "version": 4}, {"addr": "10.0.0.9", "version": 4}]}
+    pose = {}
+    c = SimpleNamespace(
+        network=SimpleNamespace(
+            ports=lambda device_id: iter(ports),
+            update_ip=lambda ip, port_id: (
+                pose.update(port=port_id) or SimpleNamespace(floating_ip_address="203.0.113.9")
+            ),
+        ),
+        compute=SimpleNamespace(find_server=lambda *_, **__: SimpleNamespace(addresses=adresses)),
+    )
+    monkeypatch.setattr(fabrique, "connexion", lambda: c)
+    assert IdentiteOpenStack().associer_ip_flottante("ip", "vm") == "203.0.113.9"
+    assert pose == {"port": "principale"}

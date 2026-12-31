@@ -249,7 +249,8 @@ async def essai(app: Any) -> None:
     await c.delete(f"/groupes-securite/{g['id']}", params={"confirmation": "web"})
     await travail(c, await c.delete(f"/vms/{a['id']}", params={"confirmation": "web-01"}))
     await fermer_espace(c, esp)
-    assert not (await c.get("/ips")).json()["donnees"]
+    ips = (await c.get("/ips?parPage=200")).json()["donnees"]
+    assert not [i for i in ips if i["adresse"].startswith("203.0.113.")], ips
     dire("OK : adresses, load balancer, VPN et IPsec vérifiés.")
     serveur.should_exit = True
     await ecoute

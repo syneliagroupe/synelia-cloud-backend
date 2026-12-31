@@ -24,3 +24,13 @@ Cinder), `comp1` et `comp2` (`nestedVirt: true`). Puis en root, sur chaque nœud
 et sur `ctrl` : `./configurer.sh && ./essai.sh && ./portail.sh`.
 
 Tout ce qui dépasse 45 s se lance détaché : `setsid nohup … > journal 2>&1 < /dev/null &`.
+
+`portail.sh` accepte `bases postgresql 16 17`, `reseau` et `reprise`, et `declare` devant n'importe
+lequel pour passer par un OpenStack déclaré dans l'administration. Compter 13 minutes pour `bases`,
+7 pour `reseau`. Deux essais à la fois au plus, et `reprise` seul : il compte les copies du socle.
+
+## Limites
+
+Deux calculs de 4 Gio : `reveil.sh` surévalue mémoire et disque pour que Nova y place un palier de
+4 Gio, avec 6 Gio d'échange. C'est un réglage de labo, pas un exemple. Pas de Magnum : les clusters
+Kubernetes ne s'y essaient pas.
