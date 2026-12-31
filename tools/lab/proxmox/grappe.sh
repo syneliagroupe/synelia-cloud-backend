@@ -19,6 +19,8 @@ shift
 MOI=$(hostname -s) IP=$(ip_de "$(hostname -s)")
 NOEUDS=$MOI PAIRS=$IP
 
+# Proxmox veut une clé d'hôte RSA, que l'image d'iximiuz n'a pas.
+for n in "$MOI" "$@"; do ssh -o StrictHostKeyChecking=accept-new "root@$n" 'ssh-keygen -A'; done
 [ -e /etc/pve/corosync.conf ] || pvecm create labo --link0 "$IP"
 for n in "$@"; do
   a=$(ip_de "$n")
