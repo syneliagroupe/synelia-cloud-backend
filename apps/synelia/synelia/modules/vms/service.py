@@ -454,9 +454,9 @@ class ExecuteurVmCompose(Executeur):
                             "backupPlanId": mac.get("backupPlanId"),
                         }
                     )
-            c = dict(travail.contexte)
-            c["serveurs"] = serveurs
-            travail.contexte = c
+                    # À chaque machine, pas à la fin du lot : si la suivante échoue,
+                    # `compenser` doit connaître celles qui existent déjà.
+                    travail.contexte = {**travail.contexte, "serveurs": list(serveurs)}
             return f"{len(serveurs)} serveurs amont créés"
         return None
 
@@ -488,11 +488,16 @@ class ExecuteurVmCompose(Executeur):
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         p = await pilote_vm(ctx, (travail.entree or {}).get("espaceId"))
+        restants, derniere = [], None
         for srv in travail.contexte.get("serveurs") or []:
             try:
                 await p.supprimer(srv["serveur_id"])
-            except Exception:  # noqa: BLE001, S110 — best effort, une machine du lot ne bloque pas les autres
-                pass
+            except Exception as exc:  # noqa: BLE001 — une machine du lot ne bloque pas les autres
+                restants.append(srv)
+                derniere = exc
+        travail.contexte = {**travail.contexte, "serveurs": restants}
+        if derniere is not None:
+            raise derniere
 
 
 def ip_privee_mac(nom: str, image_id: str) -> str:
