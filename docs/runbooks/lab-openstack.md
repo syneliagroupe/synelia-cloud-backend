@@ -135,6 +135,25 @@ Depuis dev01 lui-même (pas besoin de tunnel) : `192.168.26.0/24` est directemen
 `openstack` (CLI, `~/.config/synelia/admin-openrc.sh`) fonctionnent tels quels vers ctrl1 et les VIP
 internes kolla (`192.168.26.234`), sans SSH ni tunnel.
 
+## Gabarits Nova des bases managées
+
+Un palier de base se crée sur un gabarit **public** qui a exactement ses vCPU et sa RAM, au plus
+petit disque qui contient la base. S'il n'existe pas, la demande est refusée (`422`) et la réponse
+cite les paliers disponibles. Gabarits à avoir pour vendre les six :
+
+| Palier | vCPU | RAM |
+|---|---|---|
+| s1 | 1 | 2 Go |
+| s2 | 2 | 4 Go |
+| m1 | 2 | 8 Go |
+| m2 | 4 | 16 Go |
+| l1 | 8 | 32 Go |
+| xl1 | 16 | 64 Go |
+
+`openstack flavor create --public --vcpus 2 --ram 8192 --disk 100 db.m1`. Le disque du gabarit est
+la limite de taille de la base sur ce socle : donner le même aux six, Nova refusant de passer à un
+gabarit au disque plus petit.
+
 ## Console noVNC des VM (`GET /vms/{id}/console`) — vhost public `console.synelia.dev01.ovh.smile.ci`
 
 `ComputeOpenStack.console()` (`packages/openstack/synelia_openstack/compute.py`) appelait Nova
