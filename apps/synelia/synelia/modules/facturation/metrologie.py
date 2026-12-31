@@ -4,7 +4,8 @@ Couvre les ressources réellement provisionnées côté OpenStack cette session 
 Espace Cloud (`vm`), les volumes Cinder qui leur sont attachés (`volume` — stockage distinct du
 disque racine des VM, jamais compté ailleurs), les Load Balancers Octavia (`load_balancer` —
 tarif plat, pas d'usage horaire mesurable), les VM d'hébergement Web Cloud (`web_hebergement`)
-et de projet dédié, hors du dépôt `vm`, et les Drive au siège souscrit.
+et de projet dédié, hors du dépôt `vm`, les Drive au siège souscrit et les messageries à la boîte.
+Domaines et certificats se paient à l'année, hors métrologie : `achats.py`.
 
 Relevé mais pas facturé, faute d'un prix arrêté (`nonFacture`) : le trafic sortant. Les quantités
 sont gardées pour pouvoir les chiffrer le jour où le prix existe."""
@@ -50,6 +51,11 @@ PRIX_CLASSE_GO = {"nvme": 5.4, "ssd": 3.2, "hdd": 1.1, "archive": 0.32}
 # Tarif provisoire des bases managées, en multiple du prix d'une VM de même taille : 1 = le même
 # prix, 1.3 = 30 % de plus, 0 = offertes. Facture, consommation et estimation en découlent.
 COEF_BASE = 1.0
+
+# Facturés au prix affiché à la commande ; `False` offre le produit dès la prochaine facture (la
+# messagerie, elle, dès le relevé suivant). Le stockage objet n'y est pas : la commande n'affiche
+# aucun prix.
+PRODUITS_FACTURES = {"messagerie": True, "domaine": True, "certificat": True}
 
 
 def mensuel(vcpu: float, ram_go: float, disque_go: float = 0) -> int:
@@ -194,6 +200,11 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
         # Au siège, comme à la commande : le Drive tourne sur le VPS du client, compté ci-dessus.
         for d in await Depot("web_drive", m.Drive).tous(ctx, filtre=lambda d: d.actif):
             res.append(_poste(None, None, "Web Cloud", forfait=d.prixSiege * d.sieges.souscrits))
+        if PRODUITS_FACTURES["messagerie"]:
+            for b in await Depot("web_messagerie", m.Messagerie).tous(
+                ctx, filtre=lambda b: b.actif
+            ):
+                res.append(_poste(None, None, "Web Cloud", forfait=b.prixSiege * len(b.boites)))
     # Services PaaS : ils tournent dans le cluster partagé, mais se facturent à l'Espace du projet.
     # Sur une VM dédiée, la machine se paie dès sa création et ses services n'ajoutent rien.
     projets = {p.id: p for p in await depot_projet.tous(ctx)}

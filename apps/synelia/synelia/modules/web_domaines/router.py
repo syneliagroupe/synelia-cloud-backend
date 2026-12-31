@@ -92,6 +92,7 @@ async def commander_domaine(
 ) -> Any:
     corps.nom = service.exiger_nom_valide(corps.nom)
     await service.exiger_nom_libre_global(ctx, corps.nom)
+    entree = service.entree_payante(corps, corps.nom)
     extension = service.tld_de(corps.nom)
     domaine = m.Domaine(
         id=nouvel_id(),
@@ -120,7 +121,7 @@ async def commander_domaine(
         corps.nom,
         cible_type="web_domaine",
         cible_id=domaine.id,
-        entree=corps.model_dump(mode="json"),
+        entree=entree,
         etapes=[
             *service.ETAPES_COMMANDE,
             *([service.ETAPE_ZONE_DNS] if corps.creerZoneDns else []),
@@ -288,6 +289,7 @@ async def renouveler_domaine(
 ) -> Any:  # noqa: N803
     d = await depot.obtenir(ctx, domaineId)
     await service.exiger_enregistrement_termine(ctx, domaineId)
+    entree = service.entree_payante(corps, d.nom)
     await journaliser(
         ctx,
         action="domaine.renouvellement",
@@ -302,5 +304,5 @@ async def renouveler_domaine(
         d.nom,
         cible_type="web_domaine",
         cible_id=domaineId,
-        entree=corps.model_dump(mode="json"),
+        entree=entree,
     )
