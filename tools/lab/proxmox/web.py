@@ -175,22 +175,60 @@ def bases() -> None:
         print("  base et export :", s["moteur"], flush=True)
 
 
+def invite(script: str) -> str:
+    """Un script dans la VM de l'hébergement, par l'agent, pour regarder ce que l'API ne rend pas."""
+    nom = api("GET", heb())["serveur"]["nom"]
+    vms_ = subprocess.run(["qm", "list"], capture_output=True, text=True, check=True).stdout  # noqa: S607
+    vmid = next(x.split()[0] for x in vms_.splitlines() if x.split()[1] == nom)
+    commande = ["qm", "guest", "exec", vmid, "--timeout", "60", "--", "bash", "-c"]
+    r = subprocess.run(
+        [*commande, "cd /srv/synelia && " + script], capture_output=True, text=True, check=True
+    )  # noqa: S603
+    d = json.loads(r.stdout)
+    assert d.get("exitcode") == 0, d
+    return d.get("out-data", "")
+
+
+CLIENTS = {
+    "mariadb": "mariadb -uappli -pEssai-lab-1 essai -Ne",
+    "mysql": "mysql -uappli -pEssai-lab-1 essai -Ne",
+    "postgresql": "psql -U postgres -d essai -Atc",
+}
+
+
 def imports() -> None:
-    """L'archive vient de l'export ; son identifiant est rendu dans l'étape du travail."""
+    """Une ligne exportée, effacée, puis réimportée. L'identifiant de l'archive est rendu dans
+    l'étape du travail."""
     for s in liste("/web/bases"):
-        if s["hebergementId"] != etat["heb"] or s["moteur"] == "redis":
+        moteur = s["moteur"]
+        if s["hebergementId"] != etat["heb"] or moteur == "redis":
             continue
         chemin = f"/web/bases/{s['id']}/bases/essai"
+        sql = f"docker compose exec -T bases-{moteur} {CLIENTS.get(moteur)} "
+        if moteur in CLIENTS:
+            invite(sql + "'CREATE TABLE IF NOT EXISTS t (n INT); INSERT INTO t VALUES (42)'")
         t = api("POST", chemin + "/export", json={"format": "sql"})
         detail = json.dumps(t, ensure_ascii=False)
         archive = detail.split("Archive déposée : ")[1].split('"')[0]
+        if moteur in CLIENTS:
+            invite(sql + "'DELETE FROM t'")
         api(
             "POST",
             chemin + "/import",
             json={"archiveId": archive},
             params={"confirmation": "essai"},
         )
-        print("  import :", s["moteur"], flush=True)
+        if moteur in CLIENTS:
+            assert "42" in invite(sql + "'SELECT n FROM t'"), moteur
+        print("  import :", moteur, flush=True)
+
+
+def redis() -> None:
+    """Les sites joignent Redis par le réseau de la VM."""
+    php_ = 'php -r \'$s=fsockopen("bases-redis",6379);fwrite($s,"PING\\r\\n");echo fgets($s);\''
+    rendu = invite(f"docker compose exec -T site {php_}")
+    print("  redis répond au site :", rendu.strip())
+    assert "NOAUTH" in rendu or "PONG" in rendu, rendu
 
 
 def sftp() -> None:

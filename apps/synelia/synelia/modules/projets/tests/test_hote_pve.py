@@ -75,6 +75,7 @@ async def test_hote_partage_un_reseau_par_projet(zone):
     assert zone.faux.ouverts == [("pve/101", "10.9.0.2", 80)]  # seul le répartiteur y entre
     installation, svc_a, svc_b, base = zone.faux.scripts
     assert "docker-compose-v2" in installation and "traefik" in installation
+    assert "docker-cli docker-compose" in installation  # le gabarit Debian n'a pas `-v2`
     res_a, res_b = hote_pve.reseau_projet(a), hote_pve.reseau_projet(b)
     assert res_a != res_b and f"name: {res_a}" in svc_a and f"name: {res_b}" in svc_b
     assert f"docker network connect {res_a}" in svc_a and "traefik-dynamic" in svc_a

@@ -633,7 +633,7 @@ def test_sql_bases_moteurs():
     ]
     rot = heb.commande_redis_rotation("old", "new")
     assert "CONFIG SET requirepass 'new'" in rot and "CONFIG REWRITE" in rot
-    assert "redis.conf" in rot
+    assert "redis.conf" in rot and "bind 127" not in rot  # les sites y viennent par le réseau
 
 
 def test_mongodb_ordres_et_export_import_builders():
@@ -665,6 +665,12 @@ def test_mongodb_ordres_et_export_import_builders():
     assert "base64 -w0" in heb.commande_export_base("mariadb", "b", "r00t")
     assert "createdb" in heb.commande_import_base("postgresql", "b", "r00t")
     assert "mongorestore" in heb.commande_import_base("mongodb", "b", "r00t")
+    # Import : l'ordre SQL passe au client du moteur (celui que son image contient), pas au shell.
+    imports = {k: heb.commande_import_base(k, "b", "r00t") for k in ("mariadb", "mysql")}
+    for moteur, ordre in imports.items():
+        assert f"bases-{moteur} {moteur} -uroot -e 'CREATE DATABASE" in ordre, ordre
+    # Restaurer par-dessus une base qui vit encore : le dump retire d'abord ses tables.
+    assert "--clean --if-exists" in heb.commande_export_base("postgresql", "b", "r00t")
     # Redis : export/import sans objet (pas de bases nommées) → 422 franc.
     for appel in (
         lambda: heb.commande_export_base("redis", "b", "r00t"),
