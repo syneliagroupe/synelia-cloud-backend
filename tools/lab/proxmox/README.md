@@ -40,7 +40,8 @@ qui lui manquent. `./installer.sh` sur les trois, puis, sur `pve1` :
 
     ./modules.sh                     # VRF, softdog et ZFS pour ce noyau (~3 min)
     ./grappe.sh monter pve2 pve3     # grappe, EVPN, ZFS, sauvegardes, gabarit et sa copie (~3 min)
-    ./grappe.sh essai                # réseau, isolation, internet, migration, instantanés, sauvegarde
+    ./grappe.sh essai                # réseau entre nœuds, isolation, internet
+    ./grappe.sh disque               # migration à chaud, instantanés, copies, sauvegarde
     ./grappe.sh relance              # redémarre un nœud deux fois : VM allumées, puis éteintes
     ./grappe.sh panne                # éteint le nœud d'une VM et la regarde repartir ailleurs
 

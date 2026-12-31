@@ -49,6 +49,7 @@ class FauxGrappe(FauxPve):
         self.souhaits: dict[int, str] = {}
         self.regles_ha: list[dict] = []
         self.replication: dict[str, dict] = {}
+        self.copie_en_cours = 0
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         corps = {k: x[0] for k, x in parse_qs(req.content.decode()).items()}
@@ -105,7 +106,9 @@ class FauxGrappe(FauxPve):
         if p[4:] == ["migrate"]:
             assert corps["target"] not in self.eteints
             assert ("online" in corps) == (vm["status"] == "running")
-            if vmid in self.ha:
+            if vmid in self.ha and self.copie_en_cours:
+                self.copie_en_cours -= 1  # l'échec ne se voit que dans la tâche de l'autre nœud
+            elif vmid in self.ha:
                 self.souhaits[vmid] = f"vers:{corps['target']}"
             else:
                 self.ou[vmid] = corps["target"]
@@ -409,7 +412,9 @@ def test_protection_selon_le_stockage(stockage: str) -> None:
     cibles = {j["target"] for j in faux.replication.values()}
     assert cibles == (set(NOEUDS) - {faux.ou[vmid]} if stockage == "zfs" else set())
     depart = faux.ou[vmid]
+    faux.copie_en_cours = 2 if stockage == "zfs" else 0
     assert pil.migrer(x.id) == faux.ou[vmid] != depart
+    assert not faux.copie_en_cours
     params = next(c for _, ch, c in reversed(faux.appels) if ch.endswith("/migrate"))
     assert ("with-local-disks" in params) == (stockage != "ceph")
     if stockage == "zfs":

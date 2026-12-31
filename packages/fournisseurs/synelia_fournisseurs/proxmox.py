@@ -56,6 +56,8 @@ _ATTENTE_DEMARRAGE_S = 60  # au-delà, un invité muet n'a pas d'agent : on ne l
 # Sauvegarder ou restaurer lit tout le disque (40 Go : 3 min au labo). Abandonner une restauration
 # en cours laisserait la VM éteinte.
 _ATTENTE_ARCHIVE_S = 4 * 3600
+_MIGRATION_IMMOBILE = 20  # relevés de 2 s ; la haute disponibilité en met jusqu'à 10 à partir
+_MIGRATION_DEMANDES = 20
 _ATTENTE_VERROU_S = 60  # qmeventd garde le verrou d'une VM ~30 s quand on la relance aussitôt
 _VERROU = "can't lock file"
 _ABSENT = re.compile(r"does not exist|could not find")  # PVE dit rarement 404
@@ -1201,29 +1203,44 @@ class VmProxmox(_Pve):
         vmid = vm_id.partition("/")[2]
         cible = self._placer(sauf=self._noeud_de(vm_id))
         en_marche = self.statut(vm_id) == v.StatutVm.en_marche
-        self._tache(
-            "POST",
-            self._qemu(vm_id) + "/migrate",
-            _ATTENTE_ARCHIVE_S,
-            target=cible,
-            online=1 if en_marche else None,
-            **{"with-local-disks": 1 if en_marche and not self._stockage.get("shared") else None},
-        )
+
+        def demander() -> None:
+            local = en_marche and not self._stockage.get("shared")
+            self._tache(
+                "POST",
+                self._qemu(vm_id) + "/migrate",
+                _ATTENTE_ARCHIVE_S,
+                target=cible,
+                online=1 if en_marche else None,
+                **{"with-local-disks": 1 if local else None},
+            )
+
+        demander()
         # Sous haute disponibilité, la tâche ne fait que demander : seul le nœud d'arrivée prouve.
-        fin = time.monotonic() + _ATTENTE_ARCHIVE_S
         # Arrivée, elle reste verrouillée le temps de ranger l'ancien nœud : attendre aussi cela,
         # sinon l'opération suivante (instantané, extinction) est refusée.
+        fin = time.monotonic() + _ATTENTE_ARCHIVE_S
+        immobile = demandes = 0
         while True:
             arrivee = self._position(vmid) == cible  # avant l'état, lu sinon sur l'ancien nœud
             etat = self._api("GET", self._qemu(vm_id) + "/status/current") or {}
             if arrivee and not etat.get("lock"):
-                break
-            if (etat.get("ha") or {}).get("state") == "error" or time.monotonic() > fin:
+                return cible
+            ha = (etat.get("ha") or {}).get("state")
+            # Une copie ZFS en cours tient le verrou : la migration échoue sans un mot, et la
+            # haute disponibilité ne la retente pas. La redemander, la première copie est longue.
+            immobile = 0 if arrivee or ha == "migrate" or etat.get("lock") else immobile + 1
+            if immobile >= _MIGRATION_IMMOBILE:
+                if demandes < _MIGRATION_DEMANDES:
+                    demander()
+                    immobile, demandes = 0, demandes + 1
+                    continue
+                ha = "error"
+            if ha == "error" or time.monotonic() > fin:
                 raise erreurs.amont_indisponible(
                     "proxmox", "La migration n'a pas abouti : la machine est restée sur son nœud."
                 )
             time.sleep(2)
-        return cible
 
 
 class EspaceProxmox(_Pve):

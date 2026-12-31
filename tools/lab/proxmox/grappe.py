@@ -132,8 +132,14 @@ def essai(t: Essai) -> None:
         exiger("200" in code, f"{i} joint Internet")
     exiger(not joint(a, vms[0][0], etranger[1]), "un Espace ne joint pas l'autre")
     exiger(not joint(b, etranger[0], vms[0][1]), "ni l'inverse")
+
+
+def disque(t: Essai) -> None:
+    a = t.espace("d", "10.75.0.0/24")
+    vms = [t.vm(a, f"d{i}") for i in range(2)]
+    pil = VmProxmox(a)
     boot = pil.executer(vms[0][0], "cat /proc/sys/kernel/random/boot_id")
-    cible = pil.migrer(vms[0][0])
+    cible = pil.migrer(vms[0][0])  # pendant sa première copie : elle attend
     exiger(pil._noeud_de(vms[0][0]) == cible, f"migrée à chaud vers {cible}")
     exiger(
         pil.executer(vms[0][0], "cat /proc/sys/kernel/random/boot_id") == boot, "sans redémarrer"
@@ -255,7 +261,7 @@ def panne(t: Essai) -> None:
 if __name__ == "__main__":
     t = Essai()
     try:
-        {"essai": essai, "relance": relance, "panne": panne}[
+        {"essai": essai, "disque": disque, "relance": relance, "panne": panne}[
             sys.argv[1] if len(sys.argv) > 1 else "essai"
         ](t)
     finally:
