@@ -116,6 +116,10 @@ class K8sWorkloadSimule:
         ram_mo: int | None = None,
         sonde_port: int | None = None,
         toujours_tirer: bool = False,
+        volumes: list[str] | None = None,
+        disque_go: int = 10,
+        lancement: list[str] | None = None,
+        gid: int | None = None,
     ) -> None:
         return None
 
@@ -332,6 +336,10 @@ class K8sWorkloadReel(K8sWorkloadSimule):
         ram_mo: int | None = None,
         sonde_port: int | None = None,
         toujours_tirer: bool = False,
+        volumes: list[str] | None = None,
+        disque_go: int = 10,
+        lancement: list[str] | None = None,
+        gid: int | None = None,
     ) -> None:
         from kubernetes import client as k8s_client
 
@@ -351,8 +359,20 @@ class K8sWorkloadReel(K8sWorkloadSimule):
                 **({"memory": f"{ram_mo // 2}Mi"} if ram_mo else {}),
             }
             ressources = k8s_client.V1ResourceRequirements(requests=reservations, limits=limites)
+        montages = {f"{nom}-v{i}": chemin for i, chemin in enumerate(volumes or [])}
+        self._assurer_volumes(
+            namespace, nom, list(montages), disque_go // max(len(montages), 1) or 1
+        )
         conteneur = k8s_client.V1Container(
             name=nom,
+            command=lancement or None,
+            # `sub_path` : la racine d'un volume neuf porte un `lost+found` que PostgreSQL et MySQL
+            # refusent.
+            volume_mounts=[
+                k8s_client.V1VolumeMount(name=f"v{i}", mount_path=c, sub_path="donnees")
+                for i, c in enumerate(montages.values())
+            ]
+            or None,
             image=image,
             image_pull_policy="Always" if toujours_tirer else None,
             env=[k8s_client.V1EnvVar(name=k, value=v) for k, v in (env or {}).items()],
@@ -366,12 +386,28 @@ class K8sWorkloadReel(K8sWorkloadSimule):
         )
         gabarit = k8s_client.V1PodTemplateSpec(
             metadata=k8s_client.V1ObjectMeta(labels={"app": nom}),
-            spec=k8s_client.V1PodSpec(containers=[conteneur]),
+            spec=k8s_client.V1PodSpec(
+                containers=[conteneur],
+                security_context=k8s_client.V1PodSecurityContext(fs_group=gid) if gid else None,
+                volumes=[
+                    k8s_client.V1Volume(
+                        name=f"v{i}",
+                        persistent_volume_claim=k8s_client.V1PersistentVolumeClaimVolumeSource(
+                            claim_name=pvc
+                        ),
+                    )
+                    for i, pvc in enumerate(montages)
+                ]
+                or None,
+            ),
         )
         spec = k8s_client.V1DeploymentSpec(
             replicas=replicas,
             selector=k8s_client.V1LabelSelector(match_labels={"app": nom}),
             template=gabarit,
+            # Un volume ne se monte que sur un nœud à la fois, et deux moteurs ne partagent pas
+            # leurs fichiers : l'ancien pod part avant le nouveau.
+            strategy=k8s_client.V1DeploymentStrategy(type="Recreate") if montages else None,
         )
         deployment = k8s_client.V1Deployment(
             metadata=k8s_client.V1ObjectMeta(name=nom, namespace=namespace), spec=spec
@@ -403,6 +439,29 @@ class K8sWorkloadReel(K8sWorkloadSimule):
                 core.replace_namespaced_service(nom, namespace, service)
             else:
                 raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
+
+    def _assurer_volumes(self, namespace: str, nom: str, pvcs: list[str], taille_go: int) -> None:
+        """Dans la classe de stockage par défaut du cluster. Déjà là, un volume est gardé."""
+        from kubernetes import client as k8s_client
+
+        core = k8s_client.CoreV1Api(self._api_client())
+        for pvc in pvcs:
+            corps = k8s_client.V1PersistentVolumeClaim(
+                metadata=k8s_client.V1ObjectMeta(
+                    name=pvc, namespace=namespace, labels={"app": nom}
+                ),
+                spec=k8s_client.V1PersistentVolumeClaimSpec(
+                    access_modes=["ReadWriteOnce"],
+                    resources=k8s_client.V1VolumeResourceRequirements(
+                        requests={"storage": f"{taille_go}Gi"}
+                    ),
+                ),
+            )
+            try:
+                core.create_namespaced_persistent_volume_claim(namespace, corps)
+            except k8s_client.exceptions.ApiException as exc:
+                if exc.status != 409:
+                    raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
 
     def attendre_deployment(self, namespace: str, nom: str, attente_s: float = 300.0) -> str | None:
         """Attend que la dernière version du Deployment soit prête (celle d'avant sert encore
@@ -488,6 +547,12 @@ class K8sWorkloadReel(K8sWorkloadSimule):
                     lambda svc=svc: core.read_namespaced_service(svc, namespace),
                     attente_s=attente,
                 )
+        try:
+            core.delete_collection_namespaced_persistent_volume_claim(
+                namespace, label_selector=f"app={nom}"
+            )
+        except k8s_client.exceptions.ApiException as exc:
+            raise erreurs.amont_indisponible("kubernetes", str(exc)) from exc
 
     def exposer_service(self, namespace: str, nom: str, port: int) -> str:
         """Service LoadBalancer + IP flottante (OCCM) devant le Deployment `nom` ; renvoie l'IP
