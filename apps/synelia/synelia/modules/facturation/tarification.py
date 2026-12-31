@@ -12,7 +12,6 @@ PRIX_UNITAIRES = {
     **metrologie.PRIX,
     "espace_vcpu_mois": 2100,
     "objet_go_mois": 1.5,
-    "base_go_mois": 25,
     "siege_mois": 3000,
     "certificat_an": 24000,
 }
@@ -41,12 +40,15 @@ def _prix_ressource(type_: str, specification: dict[str, Any], quantite: int) ->
     if type_ == "espace":
         vcpu = int((specification.get("quota") or {}).get("vcpu", 4))
         return vcpu * PRIX_UNITAIRES["espace_vcpu_mois"] * q
-    if type_ in ("base", "bucket"):
-        go = int(specification.get("tailleGo", 10))
-        return (
-            round(go * PRIX_UNITAIRES[f"{type_}_go_mois" if type_ == "base" else "objet_go_mois"])
-            * q
+    if type_ == "base":
+        p = metrologie.poste_base(
+            str(specification.get("palier", "m1")),
+            int(specification.get("tailleGo") or 20),
+            1 + int(specification.get("replicas") or 0),
         )
+        return (p["Calcul"] + p["Stockage"]) * q
+    if type_ == "bucket":
+        return round(int(specification.get("tailleGo", 10)) * PRIX_UNITAIRES["objet_go_mois"]) * q
     if type_ in ("certificat", "domaine"):
         return int(PRIX_UNITAIRES.get(f"{type_}_an", 0)) * q
     if type_ == "siege":

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -179,20 +180,31 @@ async def releve(c: Mesurable) -> dict[str, float]:
     return await c.pilote.releve(c.spec) if c.pilote is not None else {}
 
 
-async def relever_tous(cibles: list[Mesurable]) -> dict[str, dict[str, float]]:
+async def relever_tous(
+    cibles: list[Mesurable], lire: Callable[[Mesurable], Awaitable[Any]] | None = None
+) -> dict[str, Any]:
     """Un socle muet prive de mesure ses ressources, pas celles des autres."""
     jetons = asyncio.Semaphore(_SIMULTANES)
 
-    async def un(c: Mesurable) -> dict[str, float]:
+    async def un(c: Mesurable) -> Any:
         async with jetons:
             try:
-                return await releve(c)
+                return await (lire or releve)(c)
             except Exception:  # noqa: BLE001
                 return {}
 
     return dict(
         zip([c.id for c in cibles], await asyncio.gather(*(un(c) for c in cibles)), strict=True)
     )
+
+
+async def octets_sortants(cibles: list[Mesurable]) -> dict[str, int]:
+    """Compteur cumulé d'octets envoyés, pour les ressources dont le socle a répondu."""
+
+    async def lire(c: Mesurable) -> int | None:
+        return await c.pilote.octets_sortants(c.spec) if c.pilote is not None else None
+
+    return {k: n for k, n in (await relever_tous(cibles, lire)).items() if isinstance(n, int)}
 
 
 async def historique(c: Mesurable, fenetre: str) -> dict[str, Points]:

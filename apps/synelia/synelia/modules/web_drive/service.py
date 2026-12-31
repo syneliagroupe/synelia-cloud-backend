@@ -9,10 +9,12 @@ plus sur l'entrée partagée, sur OpenStack comme sur Proxmox), juste appelé de
 
 from __future__ import annotations
 
+import asyncio
+
 from synelia_contract import modeles as m
 from synelia_db.modeles import Travail
 from synelia_kernel import erreurs
-from synelia_kernel.ids import jeton_opaque
+from synelia_kernel.ids import jeton_opaque, nouvel_id
 
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -21,6 +23,7 @@ from synelia.modules.web_hebergement.service import (
     derouter_hote,
     hebergement_pour_domaine,
     installer_stack,
+    publier_hote,
     retirer_stack,
     router_hote,
 )
@@ -47,6 +50,26 @@ def palier(cle: str) -> dict:
     return PALIERS.get(cle, PALIERS["starter"])
 
 
+def construire_drive(domaine: str, cle_palier: str, sieges: int | None) -> m.Drive:
+    p = palier(cle_palier)
+    return m.Drive(
+        id=nouvel_id(),
+        domaine=domaine,
+        actif=False,
+        palier=cle_palier,
+        solutionOSS="nextcloud",
+        hote=f"drive.{domaine}",
+        sieges=m.Sieges(attribues=0, souscrits=sieges or p["sieges"]),
+        quota=m.Quota1(utiliseGo=0.0, totalGo=100.0),
+        partage=m.Partage(
+            externeAutorise=True, motDePasseObligatoire=False, expirationJours=30, liensActifs=0
+        ),
+        versionsFichiers=m.VersionsFichiers(actif=True, retentionJours=30),
+        corbeille=m.Corbeille(retentionJours=30, tailleGo=50.0),
+        prixSiege=p["prixSiege"],
+    )
+
+
 async def _hebergement_ou_erreur(ctx: Contexte, drive: m.Drive) -> m.Hebergement:
     hebergement = await hebergement_pour_domaine(ctx, drive.domaine)
     if hebergement is None:
@@ -66,6 +89,8 @@ class ExecuteurDriveActivate(Executeur):
         drive = await depot.obtenir(ctx, travail.cible_id or "")
         if index == 0:
             hebergement = await _hebergement_ou_erreur(ctx, drive)
+            # Noté avant d'installer : `compenser` doit savoir où nettoyer un démarrage raté.
+            travail.contexte = {**travail.contexte, "hebergement_id": hebergement.id}
             mdp = jeton_opaque(16)
             compose, routage, fichiers = construire_site_stack(
                 "nextcloud", drive.hote, "", mdp, drive.id
@@ -80,9 +105,6 @@ class ExecuteurDriveActivate(Executeur):
                     "admin_mdp": mdp,
                 },
             )
-            c = dict(travail.contexte)
-            c["hebergement_id"] = hebergement.id
-            travail.contexte = c
             return f"Nextcloud installé sur le VPS de {hebergement.domaine}"
         if index == 1:
             hid = travail.contexte.get("hebergement_id")
@@ -95,7 +117,12 @@ class ExecuteurDriveActivate(Executeur):
         return None
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
-        await depot.modifier(ctx, travail.cible_id or "", {"actif": True})
+        did = travail.cible_id or ""
+        drive = await depot.obtenir(ctx, did)
+        hid = (await depot.secrets(ctx, did)).get("hebergement_id")
+        if hid:
+            await publier_hote(ctx, hid, drive.hote)
+        await depot.modifier(ctx, did, {"actif": True})
 
     async def compenser(self, ctx: Contexte, travail: Travail, index_echoue: int) -> None:
         did = travail.cible_id or ""
@@ -125,5 +152,8 @@ class ExecuteurDriveDesactiver(Executeur):
         hid = secrets.get("hebergement_id")
         await derouter_hote(ctx, hid, did, secrets.get("lb_policy_id"))
         await retirer_stack(ctx, hid, "drive", did)
+        from synelia.modules.projets import entree_dev01
+
+        await asyncio.to_thread(entree_dev01.retirer, (await depot.obtenir(ctx, did)).hote)
         await depot_siege.supprimer_enfants(ctx, did)
         await depot.supprimer(ctx, did, logique=True)
