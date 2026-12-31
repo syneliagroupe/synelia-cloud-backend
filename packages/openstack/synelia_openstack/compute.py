@@ -479,58 +479,108 @@ class ComputeOpenStack(ComputeSimule):
                 self.supprimer_serveur(s.id)
 
     def redimensionner(self, serveur_id: str, gabarit_id: str) -> None:
-        c = self._c()
-        c.compute.resize_server(serveur_id, gabarit_id)
-        c.compute.wait_for_server(
-            c.compute.get_server(serveur_id), status="VERIFY_RESIZE", wait=600
-        )
-        c.compute.confirm_server_resize(serveur_id)
+        """Nova accepte la demande avant de chercher un hôte ; faute de place, la machine revient à
+        son état de départ sans autre signe."""
+        import time
 
-    def migrer(self, serveur_id: str) -> str:
-        """Migration à chaud réelle (Nova `live_migrate_server`) : sans ceci, `vm.migrate`
-        ne vérifiait jamais qu'un second hôte compute existait et n'appelait jamais Nova —
-        les 4 étapes du catalogue (`Choisir un hôte compatible`, `Transférer la mémoire
-        vive`, `Basculer l'exécution`, `Libérer l'hôte source`) passaient `ok` en quelques
-        secondes sans le moindre impact amont (cf. mémoire `vm-migrate-fake-success-bug`,
-        même motif que `vm-snapshot-restore-fake-success-bug`). Ce lab n'a qu'un seul
-        hyperviseur compute : `candidats` est alors vide et on échoue franchement (424)
-        plutôt que de simuler un déplacement qui n'a jamais eu lieu — c'est la vraie limite
-        de la plateforme que cette migration est censée buter dessus, pas un succès fabriqué."""
         from synelia_kernel import erreurs
 
-        c = self._c()
-        srv = c.compute.get_server(serveur_id)
-        hote_actuel = getattr(srv, "compute_host", None) or getattr(
-            srv, "hypervisor_hostname", None
-        )
-        candidats = [h.name for h in c.compute.hypervisors() if h.name != hote_actuel]
-        if not candidats:
-            raise erreurs.amont_indisponible(
-                "nova",
-                "Aucun second hôte compute compatible n'est disponible pour une migration "
-                "à chaud (le lab ne compte qu'un seul hyperviseur).",
-            )
-        cible = candidats[0]
         from synelia_openstack.erreurs import traduire
 
-        try:
-            c.compute.live_migrate_server(serveur_id, host=cible, block_migration="auto")
-            c.compute.wait_for_server(c.compute.get_server(serveur_id), status="ACTIVE", wait=600)
-        except Exception as exc:
-            from synelia_kernel import erreurs as _e
+        c = self._c()
 
-            if isinstance(exc, _e.AppError):
+        def quitter(statut: str, delai_s: int) -> str:
+            fin = time.monotonic() + delai_s
+            while (vu := str(c.compute.get_server(serveur_id).status)) == statut:
+                if time.monotonic() > fin:
+                    break
+                time.sleep(2)
+            return vu
+
+        try:
+            c.compute.resize_server(serveur_id, gabarit_id)
+            vu = quitter("RESIZE", 1800)
+            if vu == "VERIFY_RESIZE":
+                c.compute.confirm_server_resize(serveur_id)
+                quitter("VERIFY_RESIZE", 120)
+                return
+        except Exception as exc:
+            raise traduire(exc, "Machine virtuelle") from None
+        raise erreurs.amont_indisponible(
+            "nova",
+            "Le redimensionnement n'a pas abouti : aucun hôte n'a la place pour cette taille. "
+            f"La machine garde la sienne (état {vu}).",
+        )
+
+    def migrer(self, serveur_id: str) -> str:
+        """Migration à chaud ; rend l'hôte d'arrivée, choisi par l'ordonnanceur de Nova. Nova
+        accepte la demande avant de la vérifier, et la machine reste `ACTIVE` si elle échoue :
+        seul l'état de la migration dit si le déplacement a eu lieu."""
+        import time
+
+        from synelia_kernel import erreurs
+
+        from synelia_openstack.erreurs import traduire
+
+        c = self._c()
+
+        def migrations() -> list[Any]:
+            return list(c.compute.migrations(server_id=serveur_id, migration_type="live-migration"))
+
+        try:
+            if len(list(c.compute.hypervisors())) < 2:
+                raise erreurs.amont_indisponible(
+                    "nova", "Aucun autre hôte n'est disponible pour une migration à chaud."
+                )
+            deja = {m.id for m in migrations()}
+            c.compute.live_migrate_server(serveur_id, block_migration="auto")
+            fin = time.monotonic() + 600
+            while time.monotonic() < fin:
+                m = next((m for m in migrations() if m.id not in deja), None)
+                if m and m.status == "completed":
+                    return str(m.dest_compute)
+                # Sans hôte valide, Nova peut rendre la machine sans ouvrir de migration.
+                if m and m.status in ("error", "failed", "cancelled"):
+                    break
+                time.sleep(2)
+        except Exception as exc:
+            if isinstance(exc, erreurs.AppError):
                 raise
             raise traduire(exc, "Machine virtuelle") from None
-        return cible
+        raise erreurs.amont_indisponible(
+            "nova", "La migration à chaud n'a pas abouti : la machine reste sur son hôte."
+        )
 
     def instantane(
         self, serveur_id: str, nom: str, identifiants: dict[str, Any] | None = None
     ) -> str:
         """L'image appartient au projet de la connexion : avec les `identifiants` de l'Espace,
         un serveur du même Espace peut en naître."""
+        import time
+
+        from keystoneauth1.exceptions import RetriableConnectionFailure
+        from openstack.exceptions import NotFoundException
+        from synelia_kernel import erreurs
+
         c = self._connexion_pour(identifiants)
-        return c.compute.create_server_image(serveur_id, nom, wait=True).id
+        image_id = c.compute.get_server(serveur_id).create_image(c.compute, nom)
+        fin = time.monotonic() + 3600
+        statut = "queued"
+        while statut in ("queued", "saving", "importing") and time.monotonic() < fin:
+            time.sleep(3)
+            try:
+                statut = c.image.get_image(image_id).status
+            except RetriableConnectionFailure:
+                # Glance occupé à recevoir l'image peut tarder à répondre : la copie continue.
+                continue
+            except NotFoundException:  # Nova retire l'image quand la capture échoue
+                statut = "absente"
+        if statut != "active":
+            c.image.delete_image(image_id, ignore_missing=True)
+            raise erreurs.amont_indisponible(
+                "glance", f"L'instantané n'a pas abouti (image « {statut} »)."
+            )
+        return image_id
 
     def taille_image_go(self, image_id: str) -> float:
         """Taille réelle de l'image dans Glance, en Go."""

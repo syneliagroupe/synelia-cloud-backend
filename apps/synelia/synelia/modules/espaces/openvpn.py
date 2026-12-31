@@ -161,8 +161,20 @@ async def provisionner_passerelle_openvpn(
             "client_port": str(client_port),
         },
     )
+    # Le client a besoin de cette adresse pour déclarer l'autre bout d'un tunnel IPsec.
+    from synelia.modules.reseau.service import depot_ip
+
+    ip = m.IpPublique(
+        id=nouvel_id(),
+        espaceId=espace.id,
+        adresse=publique,
+        attachedTo=tunnel_id,
+        attachedLabel="Passerelle VPN",
+    )
+    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": fip["id"]})
     return {
         "vpn_tunnel_id": tunnel_id,
+        "vpn_ip_id": ip.id,
         "vpn_serveur_id": srv["id"],
         "vpn_fip_id": fip["id"],
         "vpn_endpoint": publique,
@@ -277,9 +289,9 @@ async def _attendre_script_openvpn(hote: str, cle_privee: str, delai_s: int = 42
 async def supprimer_passerelle_openvpn(
     ctx: Contexte, secrets_espace: dict[str, str], espace_id: str | None = None
 ) -> None:
-    if secrets_espace.get("vpn_ip_id") and (p := await _pilote_vpn(ctx, espace_id)):
-        from synelia.modules.reseau.service import depot_ip
+    from synelia.modules.reseau.service import depot_ip
 
+    if secrets_espace.get("vpn_ip_id") and (p := await _pilote_vpn(ctx, espace_id)):
         await p.supprimer(secrets_espace)
         for ref, depot_ in (("vpn_ip_id", depot_ip), ("vpn_tunnel_id", depot_vpn)):
             try:
@@ -301,11 +313,12 @@ async def supprimer_passerelle_openvpn(
                 await asyncio.to_thread(openvpn_dev01.retirer_udp_openvpn, int(port), fip)
         except erreurs.AppError:
             pass
-    if tid:
-        try:
-            await depot_vpn.supprimer(ctx, tid)
-        except erreurs.AppError:
-            pass
+    for id_, depot_ in ((secrets_espace.get("vpn_ip_id"), depot_ip), (tid, depot_vpn)):
+        if id_:
+            try:
+                await depot_.supprimer(ctx, id_)
+            except erreurs.AppError:
+                pass
     async with sur_socle(ctx, espace_id):
         if fid:
             await asyncio.to_thread(_identite().supprimer_ip_flottante, fid)

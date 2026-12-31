@@ -6,6 +6,7 @@ from types import SimpleNamespace as O
 
 import pytest
 from synelia_kernel import erreurs
+from synelia_openstack.network import NetworkOpenStack
 from synelia_openstack.octavia import REFUS, Etat, Membre, RegleL7, Sante, configurer
 
 A, B = Membre("vm-a", "10.0.0.11"), Membre("vm-b", "10.0.0.12", 3)
@@ -194,3 +195,22 @@ def test_un_load_balancer_qui_refuse_est_signale(statut: str):
     with pytest.raises(erreurs.AppError) as e:
         _regler(api, WEB)
     assert e.value.statut == 424 and api.ecritures == []
+
+
+@pytest.mark.parametrize("publique", ["203.0.113.9", None])
+def test_un_lb_s_annonce_a_l_adresse_ou_on_le_joint(publique: str | None) -> None:
+    lb = O(
+        id="lb",
+        provisioning_status="ACTIVE",
+        operating_status="ONLINE",
+        vip_address="10.0.0.5",
+        vip_port_id="p",
+    )
+    ips = [O(floating_ip_address=publique)] if publique else []
+    c = O(
+        load_balancer=O(get_load_balancer=lambda _: lb),
+        network=O(ips=lambda port_id: iter(ips)),
+    )
+    reseau = NetworkOpenStack()
+    reseau._c = lambda: c
+    assert (reseau.details_lb("lb") or {})["vip"] == (publique or "10.0.0.5")

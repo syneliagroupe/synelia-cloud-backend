@@ -1,6 +1,6 @@
-"""Sauvegardes et reprise sur ce Proxmox, par l'API : un plan exécuté par l'horloge, une machine
+"""Sauvegardes et reprise sur le socle du labo, par l'API : un plan exécuté par l'horloge, une machine
 restaurée depuis sa copie, un exercice de reprise, puis l'expiration des copies.
-`portail.sh reprise`, en root sur l'hôte Proxmox."""
+`portail.sh reprise`, en root sur l'hôte Proxmox ou sur `ctrl`."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ import asyncio
 from datetime import timedelta
 from typing import Any
 
-from portail import fermer_espace, ouvrir_espace, principal, travail
-from reseau import dans, dire, machine, sh
+from invites import archives, dire, jusqu_a, machine, machines
+from invites import dans_nom as dans
+from portail import SITE, fermer_espace, ouvrir_espace, principal, travail
 from synelia import planification
 from synelia.travaux import local
 from synelia_db.session import fabrique
@@ -32,16 +33,10 @@ async def points(c: Any) -> list[dict]:
     return (await c.get("/sauvegarde/points?parPage=200")).json()["donnees"]
 
 
-async def archives() -> list[str]:
-    return (await sh("ls /var/lib/vz/dump | grep -E '\\.(zst|vma|gz|lzo)$'")).splitlines()
-
-
 async def exercer(c: Any, plan: dict) -> dict:
-    avant = await sh("qm list 2>/dev/null | awk '{print $1, $2, $3}'")
+    avant = machines()
     await travail(c, await c.post(f"/pra/{plan['id']}/bascule", json={"type": "test"}))
-    assert await sh("qm list 2>/dev/null | awk '{print $1, $2, $3}'") == avant, (
-        "une machine d'essai reste"
-    )
+    assert machines() == avant, "une machine d'essai reste"
     lu = (await c.get(f"/pra/{plan['id']}")).json()
     dire("exercice :", lu["statut"], lu["exercices"][0])
     return lu
@@ -49,7 +44,7 @@ async def exercer(c: Any, plan: dict) -> dict:
 
 async def essai(app: Any) -> None:
     await passer(maintenant())  # la toute première passe ne pose qu'un point de départ
-    deja = await archives()
+    deja = archives()
     c, esp = await ouvrir_espace(app)
     # Pas « web-01 » : la graine en a déjà une, et un plan de reprise désigne ses machines par nom.
     vm = await machine(c, esp, "lab-01")
@@ -70,13 +65,13 @@ async def essai(app: Any) -> None:
     echeance = depuis_iso(plan["prochaineExecution"])
     await passer(echeance + timedelta(minutes=5))
     [p1] = await points(c)
-    dire("copie planifiée :", p1, await archives())
-    assert p1["resourceId"] == vm["id"] and len(await archives()) == len(deja) + 1
+    dire("copie planifiée :", p1, archives())
+    assert p1["resourceId"] == vm["id"] and len(archives()) == len(deja) + 1
 
     pra = {
         "nom": "reprise",
-        "siteSource": "GBM",
-        "siteRepli": "ABJ",
+        "siteSource": SITE,
+        "siteRepli": "ABJ" if SITE == "GBM" else "GBM",
         "rpoCibleMin": 1440,
         "rtoCibleMin": 60,
         "groupes": [{"ordre": 1, "nom": "Web", "ressources": ["lab-01"], "dependances": []}],
@@ -93,14 +88,14 @@ async def essai(app: Any) -> None:
     await dans("lab-01", "echo apres >/srv/w/etat && sync")
     corps_r = {"pointId": p1["id"], "cible": "origine", "granularite": "complete"}
     await travail(c, await c.post("/sauvegarde/restaurations", json=corps_r))
-    for _ in range(60):
-        if (
-            await sh(
-                "qm list 2>/dev/null | awk '$2 ~ /^lab-01/ {print $1}' | xargs -I_ qm agent _ ping 2>&1"
-            )
-        ) == "":
-            break
-        await asyncio.sleep(3)
+
+    async def repond() -> bool:
+        try:
+            return bool(await dans("lab-01", "echo oui"))
+        except AssertionError:
+            return False
+
+    await jusqu_a("la machine restaurée répond", repond, 240)
     etat = await dans("lab-01", "cat /srv/w/etat")
     dire("après restauration, le fichier contient :", etat)
     assert etat == "avant"
@@ -110,18 +105,18 @@ async def essai(app: Any) -> None:
     # À J+9 tout est échu. La dernière copie est gardée, et la passe en ajoute une.
     await passer((maintenant() + timedelta(days=9)).replace(hour=5, minute=5))
     restants = await points(c)
-    dire("copies après expiration :", len(restants), await archives())
+    dire("copies après expiration :", len(restants), archives())
     assert restants and p1["id"] not in [p["id"] for p in restants]
-    assert len(await archives()) == len(deja) + len(restants)
+    assert len(archives()) == len(deja) + len(restants)
 
     for p in restants:
         await travail(
             c, await c.delete(f"/sauvegarde/points/{p['id']}", params={"confirmation": "lab-01"})
         )
-    dire("archives à la fin :", await archives())
+    dire("archives à la fin :", archives())
     await travail(c, await c.delete(f"/vms/{vm['id']}", params={"confirmation": "lab-01"}))
     await fermer_espace(c, esp)
-    dire("terminé :", await sh("qm list 2>/dev/null"))
+    dire("terminé :", machines())
 
 
 if __name__ == "__main__":
