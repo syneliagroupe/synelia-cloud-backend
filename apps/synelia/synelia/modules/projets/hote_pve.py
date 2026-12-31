@@ -20,6 +20,7 @@ ponytail: deux premiers services lancés au même instant peuvent créer deux h�
 from __future__ import annotations
 
 import hmac
+import json
 import re
 from secrets import token_urlsafe
 from typing import Any
@@ -27,6 +28,7 @@ from typing import Any
 from synelia_contract import modeles as m
 from synelia_fournisseurs import Gabarit, PiloteHote, PiloteLb, PiloteVm, SpecLb
 from synelia_kernel import erreurs
+from synelia_kernel.config import reglages
 from synelia_kernel.ids import nouvel_id, slug_court
 
 from synelia.depot import Depot
@@ -150,18 +152,21 @@ async def assurer_entree(ctx: Contexte) -> dict[str, str]:
             "Plus aucune adresse libre dans les plages du socle pour l'entrée PaaS.",
             "plages_epuisees",
         )
+    depot_ip = Depot("ip_publique", m.IpPublique, plateforme=True)
+    if ancienne := zone.get("paas_ip_id"):  # une création précédente a échoué
+        if await depot_ip.trouver(ctx, ancienne) is not None:
+            await depot_ip.supprimer(ctx, ancienne)
     ip = m.IpPublique(
         id=nouvel_id(),
         espaceId=_zone_id(ctx) or "",
         adresse=adresse.partition("/")[0],
         attachedLabel="Entrée PaaS",
     )
-    await Depot("ip_publique", m.IpPublique, plateforme=True).creer(
-        ctx, ip, secrets={"ip_flottante_id": adresse}
-    )
+    await depot_ip.creer(ctx, ip, secrets={"ip_flottante_id": adresse})
     jeton = token_urlsafe(32)
     zone = {**zone, "paas_jeton": jeton}
     await _ecrire_zone(ctx, {"paas_jeton": jeton, "paas_ip_id": ip.id})
+    await ctx.session.commit()  # rend le verrou de `adresse_libre` avant la création, longue
     res = await p.creer(_spec_entree(ctx, {**zone, "paas_vip": adresse}, _LOT_SFTP))
     maj = {
         "paas_sftp_ouverts": str(_LOT_SFTP),
@@ -286,6 +291,23 @@ async def fermer_hebergement(ctx: Contexte, hebergement_id: str, *, sftp_seul: b
     await _ecrire_zone(ctx, maj)
 
 
+async def adresse_entree(ctx: Contexte) -> str | None:
+    return ((await _zone(ctx)).get("paas_vip") or "").partition("/")[0] or None
+
+
+async def poser_certificat(
+    ctx: Contexte, certificat_id: str, noms: list[str], chaine: str, cle: str
+) -> None:
+    """Certificat émis par `web_ssl` : l'entrée le lit à sa prochaine relecture (5 s) et le sert
+    à la place de celui qu'elle demande elle-même."""
+    valeur = json.dumps({"noms": noms, "chaine": chaine, "cle": cle})
+    await _ecrire_zone(ctx, {f"paas_cert_{certificat_id}": valeur})
+
+
+async def retirer_certificat(ctx: Contexte, certificat_id: str) -> None:
+    await _ecrire_zone(ctx, {f"paas_cert_{certificat_id}": ""})
+
+
 async def supprimer_hote_projet(ctx: Contexte, projet: m.Projet) -> None:
     """VM dédiée : supprimée. Hôte partagé : seul le réseau Docker du projet part."""
     if projet.cible == "vm_partagee":
@@ -309,6 +331,8 @@ async def configuration_traefik(ctx: Contexte, autorisation: str | None) -> dict
     routers: dict[str, Any] = {}
     services: dict[str, Any] = {}
     tcp: dict[str, Any] = {"routers": {}, "services": {}}
+    certificats = [json.loads(v) for k, v in zone.items() if k.startswith("paas_cert_") and v]
+    poses = {n for c in certificats for n in c["noms"]}
     for cle, valeur in zone.items():
         if cle.startswith("sftp_route_") and valeur:
             port, ip = valeur.split(" ", 1)
@@ -333,11 +357,37 @@ async def configuration_traefik(ctx: Contexte, autorisation: str | None) -> dict
             routers[f"{nom}-tls"] = {
                 **routers[nom],
                 "entryPoints": ["tcp-443"],
-                "tls": {"certResolver": "le"},
+                "tls": {}
+                if hote in poses or f"*.{hote.partition('.')[2]}" in poses
+                else {"certResolver": "le"},
             }
     conf: dict[str, Any] = {}
     if routers:
-        conf["http"] = {"routers": routers, "services": services}
+        # Défis HTTP des certificats que le portail commande : c'est lui qui répond.
+        r = reglages()
+        routers["acme"] = {
+            "entryPoints": ["tcp-80"],
+            "rule": "PathPrefix(`/.well-known/acme-challenge/`)",
+            "priority": 100_000,
+            "middlewares": ["acme"],
+            "service": "acme",
+        }
+        services["acme"] = {
+            "loadBalancer": {"servers": [{"url": r.url_publique}], "passHostHeader": False}
+        }
+        reecriture = {
+            "regex": "^/.well-known/acme-challenge/",
+            "replacement": f"{r.prefixe_api}/interne/acme/",
+        }
+        conf["http"] = {
+            "routers": routers,
+            "services": services,
+            "middlewares": {"acme": {"replacePathRegex": reecriture}},
+        }
+    if certificats:
+        conf["tls"] = {
+            "certificates": [{"certFile": c["chaine"], "keyFile": c["cle"]} for c in certificats]
+        }
     if tcp["routers"]:
         conf["tcp"] = tcp
     return conf
