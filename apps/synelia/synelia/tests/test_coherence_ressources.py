@@ -172,6 +172,7 @@ async def test_un_groupe_suit_ses_machines(client_org, espace):
     for cibles, n in (([], 0), ([vm], 1)):  # retiré puis remis
         await c.put(f"/v1/groupes-securite/{gid}/attachements", json={"cibles": cibles})
         assert await attaches() == n
+    assert (await c.get(f"/v1/groupes-securite/{gid}")).json()["machines"] == [vm]
     r = await c.put(f"/v1/groupes-securite/{gid}/attachements", json={"cibles": [ailleurs]})
     assert r.status_code == 422
 

@@ -315,8 +315,13 @@ async def reconcilier_reseau(ctx: Contexte, reseau: m.Reseau) -> m.Reseau:
 async def reconcilier_groupe(ctx: Contexte, groupe: m.GroupeSecurite) -> m.GroupeSecurite:
     """404 si Neutron ne connaît plus ce groupe. Les règles restent pilotées par
     l'application (chaque mutation les pose déjà côté Neutron de façon synchrone)."""
-    groupe = groupe.model_copy(update={"defaultPolicy": POLITIQUE})  # fiches d'avant
     secrets = await depot_groupe.secrets(ctx, groupe.id)
+    groupe = groupe.model_copy(
+        update={
+            "defaultPolicy": POLITIQUE,  # fiches d'avant
+            "machines": sorted(_attachees(secrets)),
+        }
+    )
     gid = secrets.get("groupe_id")
     if not gid:
         return groupe
