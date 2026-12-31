@@ -11,7 +11,7 @@ from synelia_db import rls
 from synelia_kernel import erreurs
 
 from synelia.audit import journaliser
-from synelia.deps.contexte import Contexte, contexte
+from synelia.deps.contexte import LECTURES, Contexte, contexte, exiger_acces_temporaire
 
 
 async def _refuser(ctx: Contexte, action: str, message: str) -> None:
@@ -44,6 +44,9 @@ def exige(
         if action is None:
             return ctx
         if p.est_admin_plateforme and p.org_id:
+            if not lecture and ctx.request.method in LECTURES:
+                # Lire un mot de passe ou un kubeconfig, c'est déjà pouvoir écrire.
+                await exiger_acces_temporaire(ctx.session, p, p.org_id, ecriture=True)
             return ctx
         if not rbac.autorise(p.role, action, lecture=lecture):
             await _refuser(ctx, action, rbac.message_refus(action))

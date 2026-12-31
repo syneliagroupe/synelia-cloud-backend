@@ -1,31 +1,35 @@
-"""Le réseau d'un Espace sur ce Proxmox, par l'API et vérifié par du trafic : adresses réservées
+"""Le réseau d'un Espace sur le socle du labo, par l'API et vérifié par du trafic : adresses réservées
 en même temps, load balancer (poids, règles, mesures), accès VPN et révocation, tunnel IPsec entre
-deux Espaces. `portail.sh reseau`, en root sur l'hôte Proxmox (qui joue aussi le client)."""
+deux Espaces. `portail.sh reseau`, en root sur l'hôte Proxmox ou sur
+`ctrl`, qui joue aussi le client."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import subprocess
-import time
 from collections import Counter
 from typing import Any
 
 import uvicorn
 
 # Le répartiteur relit sa configuration sur le portail : il lui faut une adresse joignable.
-IP_HOTE = os.environ["PVE_URL"].split("//")[1].split(":")[0]
+IP_HOTE = os.environ.get("PVE_URL", "https://172.16.0.10").split("//")[1].split(":")[0]
 os.environ["SYNELIA_URL_PUBLIQUE"] = f"http://{IP_HOTE}:4000"
 
-from portail import fermer_espace, ouvrir_espace, principal, travail  # noqa: E402
+from invites import dans_nom as dans  # noqa: E402
+from invites import dire, jusqu_a, machine  # noqa: E402
+from portail import (  # noqa: E402
+    CODE,
+    PROXMOX,
+    SITE,
+    fermer_espace,
+    ouvrir_espace,
+    principal,
+    travail,
+)
 
-DEBUT = time.monotonic()
 CLE = "cle-de-labo-sans-valeur"
-
-
-def dire(quoi: str, *details: object) -> None:
-    print(f"[{time.monotonic() - DEBUT:5.0f} s] {quoi}", *details, flush=True)
 
 
 def _sh(commande: str) -> str:
@@ -37,50 +41,8 @@ async def sh(commande: str) -> str:
     return await asyncio.to_thread(_sh, commande)
 
 
-async def dans(nom: str, commande: str) -> str:
-    """Dans la VM dont le nom commence par `nom`, par l'agent invité."""
-    vmid = (await sh(f"qm list | awk '$2 ~ /^{nom}/ {{print $1}}' | tail -1")).strip()
-    r = await asyncio.to_thread(
-        subprocess.run,
-        ["qm", "guest", "exec", vmid, "--timeout", "60", "--", "bash", "-c", commande],
-        capture_output=True,
-        text=True,
-    )
-    assert r.returncode == 0, f"{nom} ({vmid}) : {r.stderr}"
-    x = json.loads(r.stdout)
-    return (x.get("out-data", "") + x.get("err-data", "")).strip()
-
-
-async def jusqu_a(quoi: str, condition: Any, delai_s: int = 60) -> Any:
-    fin = time.monotonic() + delai_s
-    while True:
-        if vu := await condition():
-            return vu
-        assert time.monotonic() < fin, f"{quoi} : toujours pas après {delai_s} s"
-        await asyncio.sleep(2)
-
-
-async def machine(c: Any, esp: dict, nom: str) -> dict:
-    corps = {"espaceId": esp["id"], "nom": nom, "imageId": os.environ["PVE_MODELE_LINUX"]}
-    await travail(c, await c.post("/vms", json={**corps, "vcpu": 1, "ramGo": 1, "diskGo": 10}))
-    vms = (await c.get(f"/vms?parPage=200&espaceId={esp['id']}")).json()["donnees"]
-    x = next(v for v in vms if v["nom"] == nom)
-
-    async def adressee() -> dict | None:
-        v = (await c.get(f"/vms/{x['id']}")).json()
-        return v if v["ips"] else None
-
-    x = await jusqu_a(f"adresse de {nom}", adressee, 120)
-    await dans(
-        nom,
-        f"mkdir -p /srv/w && echo {nom} >/srv/w/index.html && "
-        "systemd-run --unit=web python3 -m http.server 80 -d /srv/w",
-    )
-    return {"id": x["id"], "ip": x["ips"][0]["adresse"], "nom": nom}
-
-
 async def adresses(c: Any, esp: dict) -> None:
-    corps = {"espaceId": esp["id"], "site": "GBM"}
+    corps = {"espaceId": esp["id"], "site": SITE}
     rs = await asyncio.gather(*(c.post("/ips", json=corps) for _ in range(5)))
     recues = [r.json().get("adresse") for r in rs]
     dire("cinq réservations simultanées :", recues)
@@ -106,6 +68,8 @@ async def load_balancer(c: Any, esp: dict, a: dict, b: dict) -> None:
     await travail(c, r)
     lb = (await c.get("/load-balancers")).json()["donnees"][0]
     url, vip = f"/load-balancers/{lb['id']}", lb["vip"]
+
+    assert vip.startswith("203.0.113."), f"adresse publique attendue, vu {vip}"
 
     async def lire(chemin: str = "/", options: str = "") -> str:
         return await sh(f"curl -s -m 5 -w ' %{{http_code}}' {options} http://{vip}{chemin}")
@@ -140,10 +104,11 @@ async def load_balancer(c: Any, esp: dict, a: dict, b: dict) -> None:
         await lire()
     s = {x["metrique"]: x["points"] for x in (await c.get(f"{url}/metriques")).json()["series"]}
     dire("mesures :", {k: p[-1]["valeur"] if p else None for k, p in s.items()})
-    assert s["rps"][-1]["valeur"] > 1 and s["latence_p95"]
+    # Octavia ne compte que les connexions : le reste est annoncé absent, pas à zéro.
+    assert not PROXMOX or (s["rps"][-1]["valeur"] > 1 and s["latence_p95"])
     dire("fiche :", (await c.get(url)).json()["metriques"])
 
-    # Un écouteur de plus : Traefik redémarre avec lui.
+    # Un écouteur de plus : sur Proxmox, Traefik redémarre avec lui.
     ecouteurs = [{"protocole": "http", "port": 80}, {"protocole": "http", "port": 8080}]
     r = await c.patch(url, json={**corps, "listeners": ecouteurs})
     assert r.status_code == 200, r.text
@@ -163,9 +128,10 @@ async def acces_vpn(c: Any, esp: dict, web: dict) -> None:
     dire("passerelle :", t["type"], t["statut"])
     assert t["statut"] == "up"
     await sh("command -v openvpn || (apt-get update -q; apt-get install -y -q openvpn)")
+    pont = "ip link set poste0 master vmbr1" if PROXMOX else "ovs-vsctl add-port br-ex poste0"
     await sh(
         "ip netns add poste; ip link add poste0 type veth peer name poste1; "
-        "ip link set poste0 master vmbr1 up; ip link set poste1 netns poste; "
+        f"{pont}; ip link set poste0 up; ip link set poste1 netns poste; "
         "ip -n poste addr add 203.0.113.250/24 dev poste1; ip -n poste link set poste1 up; "
         "ip -n poste link set lo up; mkdir -p /run/vpn-labo; chmod 700 /run/vpn-labo"
     )
@@ -196,7 +162,10 @@ async def acces_vpn(c: Any, esp: dict, web: dict) -> None:
     assert r.status_code == 204, r.text
     assert await connecter("alice") == "" and await connecter("bob") == web["nom"]
     dire("alice révoquée : refusée ; bob passe toujours")
-    await sh("ip netns pids poste | xargs -r kill; ip netns del poste")
+    await sh(
+        "ip netns pids poste | xargs -r kill; ip netns del poste"
+        + ("" if PROXMOX else "; ovs-vsctl --if-exists del-port poste0")
+    )
 
 
 async def site_a_site(c: Any, esp: dict, web: dict) -> None:
@@ -242,14 +211,14 @@ async def site_a_site(c: Any, esp: dict, web: dict) -> None:
     )
     dire(f"depuis le site ({prive}) →", page, "; ESP du noyau :", xfrm.split("\n"))
     assert page == web["nom"]
-    r = await c.post(f"/vpn/{ids['lab-pve']}/renegociation")
+    r = await c.post(f"/vpn/{ids[CODE]}/renegociation")
     assert r.status_code == 200, r.text
     await jusqu_a("remonté après renégociation", montes, 60)
-    r = await c.delete(f"/vpn/{ids['lab-pve']}", params={"confirmation": "vers-lab-site"})
+    r = await c.delete(f"/vpn/{ids[CODE]}", params={"confirmation": "vers-lab-site"})
     assert r.status_code == 204, r.text
     assert not await dans(vpn, f"curl -s -m 5 --interface {prive} http://{web['ip']}/")
     dire("tunnel supprimé : le site ne passe plus")
-    r = await c.delete(f"/vpn/{ids['lab-site']}", params={"confirmation": "vers-lab-pve"})
+    r = await c.delete(f"/vpn/{ids['lab-site']}", params={"confirmation": f"vers-{CODE}"})
     assert r.status_code == 204, r.text
     await travail(c, await c.delete(f"/espaces/{autre['id']}", params={"confirmation": "lab-site"}))
 
@@ -280,8 +249,9 @@ async def essai(app: Any) -> None:
     await c.delete(f"/groupes-securite/{g['id']}", params={"confirmation": "web"})
     await travail(c, await c.delete(f"/vms/{a['id']}", params={"confirmation": "web-01"}))
     await fermer_espace(c, esp)
-    assert not (await c.get("/ips")).json()["donnees"]
-    dire("OK : adresses, load balancer, VPN et IPsec vérifiés sur ce Proxmox.")
+    ips = (await c.get("/ips?parPage=200")).json()["donnees"]
+    assert not [i for i in ips if i["adresse"].startswith("203.0.113.")], ips
+    dire("OK : adresses, load balancer, VPN et IPsec vérifiés.")
     serveur.should_exit = True
     await ecoute
 

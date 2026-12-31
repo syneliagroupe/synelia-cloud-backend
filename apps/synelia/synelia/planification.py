@@ -110,6 +110,13 @@ PLANIFICATIONS = [
         retention=timedelta(days=1),
     ),
     Planification(
+        "supervision-socles",
+        "supervision.socles",
+        "Relevé des serveurs et des copies entre serveurs",
+        pas_min=5,
+        retention=timedelta(days=1),
+    ),
+    Planification(
         "sauvegardes-planifiees",
         "backup.planifier",
         "Lancement des sauvegardes échues",
@@ -245,6 +252,7 @@ async def horloge(arret: asyncio.Event, intervalle_s: float = 60) -> None:
 async def apercu(quand: datetime) -> list[str]:
     """Ce que l'horloge ferait à partir de `quand`, montants compris. N'écrit rien, n'envoie rien."""
     from synelia.modules.facturation import cycle
+    from synelia.modules.facturation.service import net_a_payer
     from synelia.travaux.worker_ctx import contexte_travail
 
     res: list[str] = []
@@ -271,13 +279,15 @@ async def apercu(quand: datetime) -> list[str]:
             f"Factures du prochain cycle ({cycle.mois_precedent(periode)}), usage à ce jour :"
         )
         for org, facture in await cycle.a_emettre(ctx, periode):
-            res.append(f"  {org.nom} : {facture['total']} XOF TTC, échéance {facture['echeance']}")
+            res.append(
+                f"  {org.nom} : {facture['total']} XOF TTC, net à payer {net_a_payer(facture)}, échéance {facture['echeance']}"
+            )
         res.append("Trafic sortant des VM, relevé sans être facturé :")
         for org, usage in await cycle.non_facture(ctx, periode):
             res.append(f"  {org.nom} : {usage['traficSortantGo']} Go")
         jour = prochaines["facturation.relances"].date()
         res.append(f"Relances du {jour} :")
         for f, palier in await cycle.relances_dues(ctx, jour):
-            res.append(f"  {f['numero']} : {f['total']} {f['devise']}, J+{palier}")
+            res.append(f"  {f['numero']} : {net_a_payer(f)} {f['devise']}, J+{palier}")
         await session.rollback()
     return res

@@ -19,7 +19,7 @@ from synelia.depot import Depot
 from synelia.deps import Page, exige_admin
 from synelia.deps.contexte import Contexte
 from synelia.deps.pagination import filtrer_trier_paginer
-from synelia.modules.facturation.service import CycleFacturation
+from synelia.modules.facturation.service import CycleFacturation, net_a_payer
 from synelia.modules.modeles import service as modeles
 from synelia.travaux import demarrer_travail
 
@@ -416,7 +416,7 @@ async def lancer_relances(
         facture = trouvees[0]
         sujet = f"{objet} : facture {facture.numero}"
         texte = (
-            f"Votre facture {facture.numero} de {facture.total} {facture.devise}, "
+            f"Votre facture {facture.numero} de {net_a_payer(facture)} {facture.devise}, "
             f"à échéance le {facture.echeance}, reste à régler."
         )
         membres = await admin_service.membres_a_prevenir(

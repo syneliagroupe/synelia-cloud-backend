@@ -16,7 +16,7 @@ from synelia_openstack import fournisseur
 from synelia_openstack.fabrique import connexion, connexion_avec
 from synelia_openstack.identite import IdentiteOpenStack, IdentiteSimule
 
-from synelia.cibles import pilote_espace
+from synelia.cibles import pilote_espace, sur_son_socle
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 from synelia.travaux import Executeur, demarrer_travail, executeur
@@ -112,7 +112,6 @@ async def _rebrancher_infra_openstack_espace(
         a.creer_projet,
         domaine_id,
         f"espace-{espace.code}",
-        "RegionOne" if espace.site == "ABJ" else "GBM",
     )
     await asyncio.to_thread(
         a.poser_quotas, projet_id, espace.quota.vcpu, espace.quota.ramGo, espace.quota.stockageTo
@@ -189,6 +188,11 @@ async def _rafraichir_application_credential_secrets(
         return False
     log.info("espace.application_credential_regenere", espace_id=espace_id, projet_id=projet_id)
     return True
+
+
+@sur_son_socle
+async def poser_quotas(ctx: Contexte, espace_id: str, projet_id: str, q: m.Quota) -> None:
+    await asyncio.to_thread(amont().poser_quotas, projet_id, q.vcpu, q.ramGo, q.stockageTo)
 
 
 async def usage(ctx: Contexte, espace_id: str) -> dict[str, float]:
@@ -767,7 +771,6 @@ async def assurer_secrets_openstack_espace(
         a.creer_projet,
         domaine_id,
         f"espace-{e.code}",
-        "RegionOne" if e.site == "ABJ" else "GBM",
     )
     await asyncio.to_thread(
         a.poser_quotas, projet_id, e.quota.vcpu, e.quota.ramGo, e.quota.stockageTo

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import and_, func, or_, select, update
 from synelia_contract import modeles as m
@@ -23,10 +24,8 @@ from synelia_kernel import courriel, erreurs
 from synelia_kernel.dates import dans, depuis_iso, maintenant
 from synelia_kernel.ids import jeton_opaque
 from synelia_kernel.journal import journal
-from synelia_openstack import fournisseur
-from synelia_openstack.compute import ComputeOpenStack, ComputeSimule
 
-from synelia import push
+from synelia import cibles, push
 from synelia.cibles import depot_backend, depot_placement, socle_repond
 from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
@@ -41,10 +40,6 @@ BACKEND_REEL_ID = "backend-abj"  # seul backend réellement adossé au lab OpenS
 # les chiffres étaient inventés — un datacenter fantôme avec des nombres précis est plus
 # trompeur qu'un site absent. Le site physique GBM (Grand-Bassam) reste un choix valide
 # ailleurs dans le produit (sélection d'Espace, DRP) : seul ce backend fictif est retiré.
-
-
-def amont() -> ComputeSimule:
-    return fournisseur(ComputeSimule, ComputeOpenStack)
 
 
 depot_fenetre = Depot(
@@ -72,6 +67,13 @@ depot_campagne_migration = Depot(
 depot_incident = Depot(
     "incident", m.Incident, plateforme=True, libelle="Incident", champ_nom="titre"
 )
+depot_alerte_socle = Depot(
+    "alerte_socle",
+    m.EvenementSupervision,
+    plateforme=True,
+    champ_nom="ressource",
+    champ_statut="gravite",
+)
 depot_statut_service = Depot(
     "statut_service", m.StatutService, plateforme=True, libelle="Service", champ_nom="nom"
 )
@@ -94,32 +96,37 @@ async def lignes_type(ctx: Contexte, type_: str, org_id: str | None = None) -> l
     return list((await ctx.session.execute(q)).scalars().all())
 
 
+async def semer_socle_par_defaut(ctx: Contexte) -> None:
+    """Inscrit l'OpenStack du processus sur une base neuve, dès le démarrage : sans cette ligne,
+    un Espace créé avant qu'un exploitant ouvre /admin n'aurait ni socle ni fonctions connues.
+    En production sans OpenStack il n'y a rien à inscrire : les socles se déclarent."""
+    reel = cibles.openstack_vise()
+    if (ctx.reglages.env == "production" and not reel) or await depot_backend.tous(ctx):
+        return
+    # Un vrai OpenStack annonce zéro jusqu'au premier relevé, jamais une capacité inventée.
+    hotes, vcpu, ram, stockage = (0, 0, 0, 0) if reel else (24, 1024, 8192, 1024)
+    await depot_backend.creer(
+        ctx,
+        m.Backend(
+            id=BACKEND_REEL_ID,
+            code="openstack-abj",
+            type="openstack",
+            site="ABJ",
+            hosts=hotes,
+            statut="en_ligne",
+            usage=m.Usage(vcpuPct=0, ramPct=0, stockagePct=0),
+            capacite=m.Quota(vcpu=vcpu, ramGo=ram, stockageTo=stockage),
+            souverain=True,
+        ),
+    )
+
+
 async def amacer_backends(ctx: Contexte, *, tolerer_panne: bool = False) -> list[m.Backend]:
-    """Les socles avec leur occupation mesurée. Crée `backend-abj` si la table est vide, puis
-    rafraîchit sa capacité depuis la statistique Nova réelle (`None` en simulation : la capacité
-    enregistrée reste). `tolerer_panne` garde la dernière capacité connue quand OpenStack ne
-    répond pas, pour les écrans qui doivent justement s'afficher pendant une panne."""
+    """Les socles avec leur occupation mesurée, et leur capacité relevée par Nova (simulé : la
+    capacité enregistrée reste). `tolerer_panne` garde la dernière capacité connue quand
+    OpenStack ne répond pas, pour les écrans qui doivent justement s'afficher pendant une panne."""
+    await semer_socle_par_defaut(ctx)
     existants = await depot_backend.tous(ctx)
-    if not existants:
-        base = [
-            ("backend-abj", "openstack-abj", "ABJ", 24, "en_ligne", 1024, 8192, 1024),
-        ]
-        for id_, code, site, hosts, statut, vcpu, ram, stockage in base:
-            await depot_backend.creer(
-                ctx,
-                m.Backend(
-                    id=id_,
-                    code=code,
-                    type="openstack",
-                    site=site,
-                    hosts=hosts,
-                    statut=statut,
-                    usage=m.Usage(vcpuPct=0, ramPct=0, stockagePct=0),
-                    capacite=m.Quota(vcpu=vcpu, ramGo=ram, stockageTo=stockage),
-                    souverain=True,
-                ),
-            )
-        existants = await depot_backend.tous(ctx)
 
     # Nettoyage d'une base déjà amorcée avant le 2026-09-09 : `backend-gbm` a pu y être créé
     # par un amorçage antérieur, avant le retrait ci-dessus — on le supprime pour de bon plutôt
@@ -129,24 +136,21 @@ async def amacer_backends(ctx: Contexte, *, tolerer_panne: bool = False) -> list
         await depot_backend.supprimer(ctx, "backend-gbm")
         existants = [b for b in existants if b.id != "backend-gbm"]
 
-    # `amont().capacite_plateforme` (openstacksdk, synchrone) est déchargé via
-    # `asyncio.to_thread` : même garde que `vms.service`, sans quoi un appel amont lent
-    # gèlerait la boucle asyncio — donc l'API entière, tous tenants confondus.
-    try:
-        reel = await asyncio.to_thread(amont().capacite_plateforme)
-    except Exception:
-        if not tolerer_panne:
-            raise
-        reel = None
-    if reel is not None:
-        actuel = next((b for b in existants if b.id == BACKEND_REEL_ID), None)
-        cap = m.Quota(vcpu=reel["vcpu"], ramGo=reel["ramGo"], stockageTo=reel["stockageTo"])
-        if actuel is not None and (actuel.hosts != reel["hosts"] or actuel.capacite != cap):
-            await depot_backend.modifier(
-                ctx,
-                BACKEND_REEL_ID,
-                {"hosts": reel["hosts"], "capacite": cap.model_dump(mode="json")},
-            )
+    async def relever(b: m.Backend) -> dict[str, object]:
+        # Un socle injoignable garde sa dernière capacité connue : l'écran doit s'afficher pour
+        # qu'on répare sa connexion.
+        try:
+            return await asyncio.wait_for(cibles.capacite_openstack(ctx, b), timeout=10)
+        except Exception:
+            if not tolerer_panne and await cibles.openstack_du_socle(ctx, b) is None:
+                raise
+            return {}
+
+    for b in [b for b in existants if b.type == "openstack"]:
+        releve = await relever(b)
+        capacite = b.capacite.model_dump(mode="json")
+        if releve and releve != {"hosts": b.hosts, "capacite": capacite}:
+            await depot_backend.modifier(ctx, b.id, releve)
             existants = await depot_backend.tous(ctx)
     return await avec_occupation(ctx, existants)
 
@@ -246,6 +250,80 @@ async def sonder_socles(ctx: Contexte) -> list[tuple[m.Backend, bool | None]]:
     return list(
         zip(socles, await asyncio.gather(*(socle_repond(ctx, b) for b in socles)), strict=True)
     )
+
+
+async def alertes_socles(ctx: Contexte) -> list[m.EvenementSupervision]:
+    """Les alertes en cours : `ExecuteurSocles` les ouvre et les ferme."""
+    return sorted(await depot_alerte_socle.tous(ctx), key=lambda a: a.ts, reverse=True)
+
+
+async def relever_incidents(ctx: Contexte, b: m.Backend) -> None:
+    """Ouvre et ferme les alertes d'un socle Proxmox, et prévient l'équipe à chaque changement. Un
+    socle injoignable garde ses alertes ouvertes : le silence n'est pas un retour à la normale."""
+    from synelia_fournisseurs.proxmox import SocleProxmox
+
+    connues = {r.id: r for r in await depot_alerte_socle.lignes(ctx, parent_id=b.id)}
+
+    def ident(sujet: str) -> str:
+        return str(uuid5(NAMESPACE_URL, f"synelia:alerte-socle:{b.id}:{sujet}"))
+
+    try:
+        socle = SocleProxmox(cibles.config_proxmox(await depot_backend.secrets(ctx, b.id)))
+        vus = await asyncio.wait_for(asyncio.to_thread(socle.incidents), timeout=60)
+        fermees = list(connues.keys() - {ident(k) for k in vus})
+    except Exception as exc:  # noqa: BLE001 — quelle que soit la cause, plus rien n'est surveillé
+        log.warning("admin.socle_non_releve", backend=b.id, erreur=str(exc))
+        vus = {
+            "injoignable": "Le portail ne joint plus ce socle : ses copies ne sont plus suivies."
+        }
+        fermees = []
+    nouvelles = {k: texte for k, texte in vus.items() if ident(k) not in connues}
+    for k, texte in nouvelles.items():
+        await depot_alerte_socle.creer(
+            ctx,
+            m.EvenementSupervision(
+                id=ident(k),
+                ts=maintenant(),
+                gravite="critique",
+                ressource=b.code,
+                message=texte,
+                site=b.site,
+            ),
+            parent_id=b.id,
+        )
+    finies = [connues[i].donnees["message"] for i in fermees]
+    for i in fermees:
+        await depot_alerte_socle.supprimer(ctx, i)
+    await ctx.session.commit()
+    q = select(Utilisateur).where(Utilisateur.equipe.is_not(None), Utilisateur.statut == "actif")
+    for sujet, textes in (
+        (f"Alerte sur le socle {b.code}", list(nouvelles.values())),
+        (f"Retour à la normale sur le socle {b.code}", finies),
+    ):
+        if textes:
+            log.warning("admin.alerte_socle", backend=b.id, sujet=sujet, details=textes)
+            equipe = [
+                u
+                for u in (await ctx.session.execute(q)).scalars()
+                if (u.equipe or {}).get("role") in ("super_admin", "platform_operator")
+            ]
+            await envoyer_courriels(equipe, sujet, textes)
+            await push.notifier(
+                ctx.session, sujet, textes[0], utilisateur_ids=[u.id for u in equipe]
+            )
+
+
+@executeur("supervision.socles")
+class ExecuteurSocles(Executeur):
+    async def etape(self, ctx: Contexte, travail: Travail, index: int, nom: str) -> str | None:
+        return None
+
+    async def terminer(self, ctx: Contexte, travail: Travail) -> None:
+        if ctx.reglages.simuler_socles:
+            return
+        for b in await depot_backend.tous(ctx):
+            if b.type == "proxmox" and (await depot_backend.secrets(ctx, b.id)).get("url"):
+                await relever_incidents(ctx, b)
 
 
 async def etat_par_site(ctx: Contexte) -> dict[str, str]:

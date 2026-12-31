@@ -103,6 +103,8 @@ def contexte_pour(ctx: Contexte, org_id: str) -> Contexte:
 async def impayes(ctx: Contexte, org_id: str | None = None) -> list[m.Impaye]:
     """Factures émises/impayées en retard d'échéance, de toute la plateforme ou d'une seule
     organisation (les factures se lisent à portée plateforme : le filtre porte sur `orgId`)."""
+    from synelia.modules.facturation.service import net_a_payer
+
     aujourdhui = date.today()
     q = (
         select(Ressource.parent_id, func.count())
@@ -126,7 +128,7 @@ async def impayes(ctx: Contexte, org_id: str | None = None) -> list[m.Impaye]:
                 org=noms.get(f.orgId, f.orgId),
                 orgId=f.orgId,
                 facture=f.numero,
-                montant=f.total,
+                montant=net_a_payer(f),
                 echeance=f.echeance,
                 relances=relances.get(f.id, 0),
                 retardJours=retard,

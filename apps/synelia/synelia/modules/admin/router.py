@@ -27,6 +27,7 @@ from synelia.modules.admin.service import (
     depot_lead,
     depot_statut_service,
 )
+from synelia.modules.audit.service import details_lus
 from synelia.modules.espaces.service import depot as depot_espace
 from synelia.modules.membres.router import membre_contrat
 from synelia.modules.support import service as support
@@ -47,7 +48,7 @@ def _resultat(r: str | None) -> str:
 async def _vers_evenement(
     ctx: Contexte, a: Audit, org_nom: str | None, noms: dict[str, str]
 ) -> dict[str, Any]:
-    det = a.details or {}
+    det = details_lus(a)
     acteur = a.acteur or "systeme"
     if acteur.startswith("cle:"):
         type_acteur = "api"
@@ -176,7 +177,7 @@ async def declarer_backend(
     if any(b.code == corps.code for b in await depot_backend.tous(ctx)):
         raise erreurs.nom_deja_pris(corps.code)
     b = m.Backend(
-        id=f"backend-{nouvel_id()[:8]}",
+        id=f"backend-{nouvel_id()[-12:]}",
         code=corps.code,
         type=corps.type,
         site=corps.site,
@@ -201,6 +202,10 @@ async def tester_backend(
 ) -> Any:  # noqa: N803
     b = await depot_backend.obtenir(ctx, backendId)
     resultat = await cibles.tester_backend(ctx, b)
+    if (absentes := resultat.pop("absentes", None)) is not None:
+        await depot_backend.definir_secrets(ctx, b.id, {"absentes": " ".join(absentes)})
+    if b.type == "openstack" and (releve := await cibles.capacite_openstack(ctx, b)):
+        await depot_backend.modifier(ctx, b.id, releve)
     # Un Proxmox naît sans capacité : le premier test réussi la relève. Une capacité déjà
     # saisie (grappe de plusieurs nœuds) n'est jamais écrasée.
     if b.type == "proxmox" and not b.capacite.vcpu:
@@ -1291,6 +1296,13 @@ async def _refuser_demenagement(ctx: Contexte, placements: list) -> None:
 
     for p in placements:
         actuel = await backend_de_l_espace(ctx, p.espaceId)
+        if p.espaceId == ctx.reglages.vps_zone_espace_id and await cibles.openstack_du_socle(
+            ctx, await depot_backend.trouver(ctx, p.backendId)
+        ):
+            raise erreurs.non_porte(
+                "La zone web partagée vit sur l'OpenStack de la plateforme ou sur Proxmox VE, "
+                "pas sur un OpenStack déclaré avec sa propre connexion."
+            )
         ancien = actuel.id if actuel else service.BACKEND_REEL_ID
         vms = select(func.count()).where(
             Ressource.type == "vm",
@@ -1357,7 +1369,7 @@ async def obtenir_sante_plateforme(ctx: Contexte = Depends(exige_admin("capacity
         "backends": backends,
         "filesProvisioning": {"enAttente": en_attente, "enCours": en_cours, "enEchec24h": en_echec},
         "integrations": await service.sante_integrations(ctx),
-        "alertes": [],
+        "alertes": await service.alertes_socles(ctx),
         "accesRefuses24h": await service.acces_refuses_24h(ctx),
         "ticketsSlaRisque": await service.tickets_sla_risque(ctx),
     }

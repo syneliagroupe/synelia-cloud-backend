@@ -3,12 +3,17 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from synelia_contract import modeles as m
 from synelia_db import rls
+from synelia_db.modeles import Organisation
 from synelia_db.session import fabrique
+from synelia_kernel import erreurs
 from synelia_kernel.config import reglages
+from synelia_kernel.ids import nouvel_id
 
-from synelia.cibles import cible_espace, depot_backend
+from synelia.cibles import cible_espace, depot_backend, depot_placement, exiger_plage_libre
+from synelia.depot import Depot
 from synelia.deps.contexte import Contexte
 
 
@@ -175,6 +180,40 @@ async def test_socle_declare_affecte_et_plages(client_org):
     espaces = (await c.get("/v1/espaces", qui="org")).json()["donnees"]
     e = next(x for x in espaces if x["code"] == "sur-pve")
     assert e["backendType"] == "proxmox" and e["isolation"] == "applicative"
+
+    # Deux réseaux d'un même Proxmox ne se recouvrent pas : refus immédiat, avec une plage libre.
+    async with fabrique()() as sess:
+        ctx = _ctx(sess)
+        ctx.reglages = ctx.reglages.model_copy(update={"simuler_socles": False})
+        for cidr in ("10.40.0.0/24", "10.0.0.0/8"):
+            with pytest.raises(erreurs.AppError) as exc:
+                await exiger_plage_libre(ctx, e["id"], cidr, neuf=False)
+            assert exc.value.statut == 422 and "Essayez 10." in str(exc.value)
+        await exiger_plage_libre(ctx, e["id"], "10.42.0.0/24", neuf=False)
+        await exiger_plage_libre(ctx, e["id"], "10.40.0.0/24", neuf=True)
+
+    # Plage proposée : stable, libre, hors de ce que l'organisation et le socle occupent déjà.
+    url = f"/v1/espaces/plage-libre?backendId={b['id']}"
+    r = await c.get(url, qui="org")
+    assert r.status_code == 200, r.text
+    proposee = r.json()["cidr"]
+    assert proposee.endswith("/22")
+    async with fabrique()() as sess:
+        ctx = _ctx(sess)
+        ctx.reglages = ctx.reglages.model_copy(update={"simuler_socles": False})
+        await exiger_plage_libre(ctx, e["id"], proposee, neuf=False)
+    # Un autre client du même Proxmox prend cette plage : une autre est proposée.
+    async with fabrique()() as sess, rls.sans_org(sess):
+        ctx, autre = _ctx(sess), nouvel_id()
+        sess.add(Organisation(id=autre, nom="Voisin"))
+        await sess.flush()
+        voisin = m.EspaceCloud.model_validate({**e, "id": nouvel_id(), "cidr": proposee})
+        await Depot("espace", m.EspaceCloud).creer(ctx, voisin, org_id=autre)
+        placement = m.Placement(id=nouvel_id(), espaceId=voisin.id, backendId=b["id"], percent=100)
+        await depot_placement.creer(ctx, placement)
+        await sess.commit()
+    assert (await c.get(url, qui="org")).json()["cidr"] != proposee
+    assert (await c.get(f"{url}x", qui="org")).status_code == 422
 
     # IP publique sur Proxmox : tirée des plages du socle, la passerelle (.1) jamais donnée.
     await pont_public("vmbr1")

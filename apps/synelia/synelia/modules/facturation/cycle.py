@@ -23,12 +23,14 @@ from synelia_kernel.journal import journal
 from synelia import push
 from synelia.audit import journaliser
 from synelia.deps.contexte import Contexte
-from synelia.modules.facturation import metrologie
+from synelia.modules.facturation import achats, metrologie
 from synelia.modules.facturation.service import (
     CycleFacturation,
     depot_cycle,
     mois_precedent,
+    net_a_payer,
     offre_souscrite,
+    solde_credit,
 )
 from synelia.travaux import Executeur, executeur
 
@@ -67,10 +69,9 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
     """La facture du mois `periode`, sans numéro ni écriture en base."""
     from synelia.modules.organisations.service import contexte_pour  # évite un cycle d'imports
 
-    # Vu depuis une autre organisation : la consommation doit être celle de `org`.
-    cons = await metrologie.consommation(
-        contexte_pour(ctx, org.id), periode, depuis=org.cree_le.date()
-    )
+    # Vu depuis une autre organisation : la consommation et le prépayé doivent être ceux de `org`.
+    ctx_org = contexte_pour(ctx, org.id)
+    cons = await metrologie.consommation(ctx_org, periode, depuis=org.cree_le.date())
     offre = await offre_souscrite(ctx, org.id)
     lignes = []
     if offre is not None:
@@ -99,7 +100,11 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
         for famille, montant in montants.items()
         if montant
     ]
+    lignes += await achats.lignes(ctx_org, periode)
     sous_total = sum(ligne["total"] for ligne in lignes)
+    total = argent.ttc(sous_total)
+    # Déduite du TTC et non du HT : la TVA reste due sur tout ce qui est facturé.
+    deduite = max(0, min(total, await solde_credit(ctx_org)))
     facture_id = _uuid(f"facture:{org.id}:{periode}")
     return {
         "id": facture_id,
@@ -108,9 +113,11 @@ async def construire_facture(ctx: Contexte, org: Organisation, periode: str) -> 
         "lignes": lignes,
         "sousTotal": sous_total,
         "tvaPct": float(argent.TVA_CI_PCT),
-        "total": argent.ttc(sous_total),
+        "total": total,
+        **({"avanceDeduite": deduite} if deduite else {}),
         "devise": "XOF",
-        "statut": "emise",
+        # Couverte par l'avance : rien à payer, donc ni échéance manquée ni relance.
+        **({"statut": "payee", "moyen": "prepaye"} if deduite == total else {"statut": "emise"}),
         "pdfUrl": f"/v1/facturation/factures/{facture_id}/pdf",
         "echeance": (maintenant().date() + DELAI_PAIEMENT).isoformat(),
     }
@@ -164,9 +171,12 @@ async def non_facture(ctx: Contexte, periode: str) -> list[tuple[Organisation, d
 
 async def _emettre(ctx: Contexte, org: Organisation, mois: str) -> dict[str, Any] | None:
     """Émet la facture du mois, ou `None` si elle existe déjà ou s'il n'y a rien à facturer."""
+    from synelia.modules.facturation import avance  # évite un cycle d'imports
+
     await _verrouiller(ctx)
     if org.id in await _factures_du_mois(ctx, mois):
         return None
+    await avance.verrouiller(ctx, org.id)
     facture = await construire_facture(ctx, org, mois)
     if facture["total"] <= 0:
         return None
@@ -177,11 +187,28 @@ async def _emettre(ctx: Contexte, org: Organisation, mois: str) -> dict[str, Any
             org_id=org.id,
             type="facture",
             nom=facture["numero"],
-            statut="emise",
+            statut=facture["statut"],
             donnees=facture,
         )
     )
+    if facture.get("avanceDeduite"):
+        await avance.deduire(ctx, facture)
     return facture
+
+
+def _annonce(facture: dict[str, Any]) -> str:
+    """Le corps du message d'émission : ce qui est dû, avance comprise."""
+    debut = (
+        f"Votre facture {facture['numero']} pour la période {facture['periode']} est disponible, "
+        f"d'un montant de {facture['total']} {facture['devise']}. "
+    )
+    if deduite := facture.get("avanceDeduite"):
+        debut += f"Avance déduite : {deduite} {facture['devise']}. "
+    if not net_a_payer(facture):
+        return debut + "Vous n'avez rien à payer."
+    if deduite:
+        debut += f"Net à payer : {net_a_payer(facture)} {facture['devise']}. "
+    return debut + f"Échéance : {facture['echeance']}."
 
 
 async def _prevenir(
@@ -259,9 +286,7 @@ class ExecuteurCycleFacturation(Executeur):
                     org.id,
                     facture,
                     f"Facture {facture['numero']} émise",
-                    f"Votre facture {facture['numero']} pour la période {mois} est disponible, "
-                    f"d'un montant de {facture['total']} {facture['devise']}. "
-                    f"Échéance : {facture['echeance']}.",
+                    _annonce(facture),
                 )
 
         # Totaux du mois entier, pas de cette passe : rejouer le cycle ne les remet pas à zéro.
@@ -356,6 +381,6 @@ class ExecuteurRelances(Executeur):
                     f["orgId"],
                     f,
                     f"Rappel : facture {f['numero']}",
-                    f"Votre facture {f['numero']} de {f['total']} {f['devise']} est arrivée à "
+                    f"Votre facture {f['numero']} de {net_a_payer(f)} {f['devise']} est arrivée à "
                     f"échéance le {f['echeance'][:10]} et reste à régler.",
                 )

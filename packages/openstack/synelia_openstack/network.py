@@ -199,21 +199,23 @@ class NetworkOpenStack(NetworkSimule):
             return None
 
     def details_lb(self, lb_id: str) -> dict[str, Any] | None:
-        """Load balancer Octavia réel (statuts de provisioning/exploitation + VIP) —
+        """Load balancer Octavia réel (statuts, et l'adresse où le joindre : publique s'il en a une) —
         `None` s'il a disparu hors bande. Même en `ERROR`/`OFFLINE` (état courant du
         lab), c'est une information réelle : l'appelant la reflète au lieu d'une
         fiche DB figée."""
+        c = self._c()
         try:
-            lb = self._c().load_balancer.get_load_balancer(lb_id)
+            lb = c.load_balancer.get_load_balancer(lb_id)
         except Exception as exc:  # noqa: BLE001 — seul le 404 vaut fantôme, le reste remonte
             if "NotFound" in type(exc).__name__:
                 return None
             raise
+        publique = next(c.network.ips(port_id=lb.vip_port_id), None) if lb.vip_port_id else None
         return {
             "id": lb.id,
             "provisioning": lb.provisioning_status,
             "exploitation": lb.operating_status,
-            "vip": lb.vip_address,
+            "vip": publique.floating_ip_address if publique else lb.vip_address,
         }
 
     def creer_reseau(self, nom: str, cidr: str, **kw: Any) -> dict[str, Any]:

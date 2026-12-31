@@ -575,12 +575,10 @@ async def installe(ctx: Contexte, sid: str) -> m.SiteWeb | m.Drive | None:
     return await installation.enfant(ctx, await depot_service.secrets(ctx, sid))
 
 
-async def refuser_si_installe(ctx: Contexte, s: m.ServiceManage) -> None:
-    """Changer de version ne modifie que la ligne : faux pour une application réelle."""
-    if await installe(ctx, s.id):
-        raise erreurs.non_porte(
-            "La version de cette application ne se change pas encore depuis le portail."
-        )
+async def refuser_si_installe(ctx: Contexte, sid: str, raison: str) -> None:
+    """Ces actions ne modifient que la ligne en base : un faux succès pour une application réelle."""
+    if await installe(ctx, sid):
+        raise erreurs.non_porte(f"Ce service est une application installée. {raison}.")
 
 
 def _cles_configuration(slug: str) -> set[str]:
@@ -653,10 +651,14 @@ class ExecuteurServiceSubscribe(Executeur):
 
     async def terminer(self, ctx: Contexte, travail: Travail) -> None:
         sid = travail.cible_id or ""
+        s = await depot_service.obtenir(ctx, sid)
         if travail.contexte.get("installation"):
+            app = await installe(ctx, sid)
+            version = await installation.version(ctx, s.catalogSlug, app) if app else None
+            if version:
+                await depot_service.modifier(ctx, sid, {"version": version})
             await depot_service.definir_statut(ctx, sid, "operationnel")
             return
-        s = await depot_service.obtenir(ctx, sid)
         id8 = (sid or "")[:8]
         await depot_service.definir_statut(
             ctx, sid, "operationnel", urlNative=await _url_native(s.catalogSlug, id8)

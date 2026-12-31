@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
@@ -76,6 +75,7 @@ async def creer_espace(
     )
     await depot.creer(ctx, espace)
     await cibles.placer_espace(ctx, espace.id, ctx.org_id, corps.backendId, corps.site)
+    await cibles.exiger_plage_libre(ctx, espace.id, corps.cidr, neuf=True)
     await service.exiger_adresse_passerelle(ctx, espace.id)
     await avance.retenir(ctx, offre, espace.id)
     await journaliser(
@@ -89,6 +89,15 @@ async def creer_espace(
         cible_id=espace.id,
         entree=corps.model_dump(mode="json"),
     )
+
+
+@router.get("/plage-libre", response_model=m.PlageLibre)
+async def proposer_plage_libre(
+    backendId: str | None = None,  # noqa: N803
+    site: str | None = None,
+    ctx: Contexte = Depends(exige("espace.create", lecture=True)),
+) -> Any:
+    return m.PlageLibre(cidr=await cibles.proposer_plage(ctx, backendId, site))
 
 
 async def _espace(ctx: Contexte, espace_id: str) -> m.EspaceCloud:
@@ -206,9 +215,7 @@ async def modifier_quota_espace(
         # l'ancienne limite (constaté en direct — `openstack quota show` inchangé après un
         # PUT réussi), ce qui laisse le client croire à une augmentation qui n'existe pas
         # réellement côté amont.
-        await asyncio.to_thread(
-            service.amont().poser_quotas, projet_id, corps.vcpu, corps.ramGo, corps.stockageTo
-        )
+        await service.poser_quotas(ctx, espaceId, projet_id, corps)
     await depot.modifier(ctx, espaceId, {"quota": corps.model_dump()})
     await journaliser(
         ctx,

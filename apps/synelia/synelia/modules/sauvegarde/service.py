@@ -25,7 +25,7 @@ from synelia.deps.contexte import Contexte
 from synelia.modules.projets import copies_base
 from synelia.modules.projets.service import depot_service
 from synelia.modules.stockage.service import (
-    amont_cinder,
+    bloc,
     depot_volume,
     identifiants_espace,
     volume_id_reel,
@@ -154,9 +154,16 @@ async def cibles(
 
 async def avec_couverture(ctx: Contexte, plans: list[m.PlanSauvegarde]) -> list[m.PlanSauvegarde]:
     """`ressourcesProtegees` compté sur le parc actuel : figé dans le plan, il ignorerait les
-    machines rattachées, créées ou supprimées depuis."""
+    machines rattachées, créées ou supprimées depuis. Une base de projet ne choisit pas sa
+    destination : on dit où ira sa prochaine copie."""
+    lieu = [m.Destination(type="objet" if copies_base.stockage_objet() else "local")]
     return [
-        p.model_copy(update={"ressourcesProtegees": len(await cibles(ctx, p.scope, p.id))})
+        p.model_copy(
+            update={
+                "ressourcesProtegees": len(await cibles(ctx, p.scope, p.id)),
+                **({"destinations": lieu} if p.scope.type == "service" else {}),
+            }
+        )
         for p in plans
     ]
 
@@ -174,6 +181,11 @@ async def valider_plan(ctx: Contexte, corps: m.PlanSauvegardeCreation) -> None:
             "La journalisation continue n'existe pas pour une machine : la fréquence la plus "
             "courte est « horaire ».",
             champs={"frequence": "non prise en charge"},
+        )
+    if corps.scope.type != "service" and any(d.type == "objet" for d in corps.destinations):
+        raise erreurs.validation(
+            "Seules les copies d'une base de projet vont dans le stockage objet.",
+            champs={"destinations": "non prise en charge"},
         )
     if corps.scope.type == "service":
         service = await depot_service.trouver(ctx, corps.scope.valeur)
@@ -281,8 +293,15 @@ async def _copier(
     }
     if isinstance(cible, m.ServiceProjet):
         copie["dump"] = await copies_base.copier(ctx, cible)
-        copie |= {"nature": "complete", "taille_go": copie["dump"].pop("taille_go")}
+        copie |= {"nature": "complete", "taille_go": copie["dump"]["octets"] / 1024**3}
         await noter(copie)
+        if copies_base.stockage_objet():
+            try:
+                copie["dump"] = await copies_base.envoyer(ctx, cible, copie["dump"])
+            except Exception as exc:  # noqa: BLE001 — la copie existe, elle est restée sur l'hôte
+                cause = exc.message if isinstance(exc, erreurs.AppError) else str(exc)
+                copie["avertissement"] = f"copie gardée sur l'hébergement du projet : {cause}"
+            await noter(copie)
         return
     nom = f"backup-{plan.nom}-{nouvel_id()[-8:]}"
     separables = await _instantanes_de_volume(ctx, cible.espaceId)
@@ -309,7 +328,7 @@ async def _copier(
         await noter(copie)
     for vol in volumes:
         snap = await asyncio.to_thread(
-            amont_cinder().creer_snapshot,
+            (await bloc(ctx, vol.espaceId)).creer_snapshot,
             await volume_id_reel(ctx, vol.id),
             nom,
             identifiants=await identifiants_espace(ctx, vol.espaceId),
@@ -331,10 +350,11 @@ async def copie_presente(ctx: Contexte, copie: dict[str, Any]) -> bool:
     elif not copie.get("snapshot_ids"):
         return False
     for snap, vol in zip(copie["snapshot_ids"], copie["volume_ids"], strict=True):
+        espace_id = await _espace_du_volume(ctx, vol)
         statut = await asyncio.to_thread(
-            amont_cinder().statut_snapshot,
+            (await bloc(ctx, espace_id)).statut_snapshot,
             snap,
-            identifiants=await _identifiants(ctx, await _espace_du_volume(ctx, vol)),
+            identifiants=await _identifiants(ctx, espace_id),
         )
         if statut != "available":
             return False
@@ -363,9 +383,11 @@ async def _supprimer_copie(ctx: Contexte, copie: dict[str, Any]) -> None:
     for snap, vol in zip(
         copie.get("snapshot_ids") or [], copie.get("volume_ids") or [], strict=True
     ):
-        identifiants = await _identifiants(ctx, await _espace_du_volume(ctx, vol))
+        espace_id = await _espace_du_volume(ctx, vol)
+        cinder = await bloc(ctx, espace_id)
+        identifiants = await _identifiants(ctx, espace_id)
         await supprimer(
-            asyncio.to_thread(amont_cinder().supprimer_snapshot, snap, identifiants=identifiants)
+            asyncio.to_thread(cinder.supprimer_snapshot, snap, identifiants=identifiants)
         )
 
 
@@ -403,7 +425,7 @@ def _point(plan: m.PlanSauvegarde, copie: dict[str, Any]) -> m.PointRestauration
         immuableJusquau=expiration if plan.immutable else None,
         verifie=True,  # l'étape « Contrôler la présence » vient de la retrouver
         # Où est la copie, pas où le plan la souhaite : rien n'est envoyé vers un autre site.
-        destination="local",
+        destination="objet" if (copie.get("dump") or {}).get("objet") else "local",
         expiration=expiration,
     )
 
@@ -454,6 +476,8 @@ class ExecuteurSauvegarde(Executeur):
                     continue  # reprise après un arrêt du worker
                 try:
                     await _copier(ctx, plan, cible, noter)
+                    if reserve := copies[cible.id].get("avertissement"):
+                        echecs.append(f"{cible.nom} : {reserve}")
                 except Exception as exc:  # noqa: BLE001 — une machine en échec ne prive pas les autres
                     cause = exc.message if isinstance(exc, erreurs.AppError) else str(exc)
                     echecs.append(f"{cible.nom} : {cause}")
@@ -552,7 +576,7 @@ async def _remplacer_volume(
     vol = await depot_volume.obtenir(ctx, volume_id)
     identifiants = await identifiants_espace(ctx, vol.espaceId)
     ancien = await volume_id_reel(ctx, vol.id)
-    cinder = amont_cinder()
+    cinder = await bloc(ctx, vol.espaceId)
     neuf = (
         await asyncio.to_thread(
             cinder.restaurer_snapshot, snapshot_id, vol.nom, identifiants=identifiants
@@ -700,7 +724,7 @@ async def conformite(ctx: Contexte) -> list[dict[str, Any]]:
     for plan, ressource_id, ressource_nom, type_ressource in couples:
         pts_plan = [p for p in pts if p.planId == plan.id and p.resourceId == ressource_id]
         # Ce qui existe, pas ce que le plan déclare ; l'original est la première des trois copies.
-        supports = len({p.destination for p in pts_plan})
+        supports = len({"local", *(p.destination for p in pts_plan)})
         hors_site = any(p.destination == "autre_site" for p in pts_plan)
         copies = len(pts_plan) + 1
         regle = m.Regle321(copies=copies >= 3, supports=supports >= 2, horsSite=hors_site)

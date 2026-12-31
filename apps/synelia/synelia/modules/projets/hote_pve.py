@@ -112,7 +112,7 @@ async def _ecrire_hote(ctx: Contexte, projet: m.Projet, maj: dict[str, str]) -> 
 INSTALLER_DOCKER = """if ! docker compose version >/dev/null 2>&1; then
   cloud-init status --wait >/dev/null 2>&1 || true
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -q
+  for _ in $(seq 60); do apt-get update -q && break; sleep 5; done
   compose="docker-cli docker-compose"
   if apt-cache show docker-compose-v2 >/dev/null 2>&1; then compose=docker-compose-v2; fi
   # Debian laisse les conteneurs ouvrir un milliard de descripteurs : sshd ou MySQL les parcourent
@@ -210,7 +210,7 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
     """(pilote, hote_id, ip privée) de l'hôte Docker du projet, créé et configuré au besoin.
     L'hôte est inscrit avant sa configuration : un échec laisse de quoi le supprimer."""
     from synelia.cibles import purger_essai_precedent
-    from synelia.modules.projets.service import besoin_projet
+    from synelia.modules.projets.service import besoin_projet, taille_hote
 
     p = await pilote_zone(ctx, PiloteHote)
     if p is None:
@@ -233,7 +233,7 @@ async def assurer_hote(ctx: Contexte, projet: m.Projet, compose_traefik: str):
         sec = {
             "pve_hote_id": h["hote_id"],
             "pve_ip_privee": h["ip_privee"],
-            "hote_ram_go": str(gabarit.ram_go),
+            **taille_hote(gabarit.vcpu, gabarit.ram_go, gabarit.disque_go),
         }
         await _ecrire_hote(ctx, projet, sec)
         await ctx.session.commit()  # la configuration est longue : l'hôte doit lui survivre
@@ -291,6 +291,7 @@ async def publier_route(ctx: Contexte, route_id: str, hote: str, ip: str) -> Non
     if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", hote) or ".." in hote:
         raise erreurs.conflit(f"Nom d'hôte invalide : « {hote} ».", code="hote_invalide")
     cle = f"paas_route_{route_id}"
+    await _ecrire_zone(ctx, {})  # verrou : un même nom ne se prend pas deux fois
     for k, v in (await _zone(ctx)).items():
         if not v or k == cle or not k.startswith("paas_route_"):
             continue
@@ -307,6 +308,8 @@ async def retirer_route(ctx: Contexte, service_id: str) -> None:
 async def ouvrir_sftp(ctx: Contexte, hebergement_id: str, ip: str) -> tuple[str, int]:
     """(hôte public, port) du SFTP d'un hébergement : un port TCP de l'entrée lui est réservé."""
     zone = await assurer_entree(ctx)
+    await _ecrire_zone(ctx, {})  # verrou : deux hébergements ne prennent pas le même port
+    zone = {**zone, **await _zone(ctx)}
     cle = f"sftp_route_{hebergement_id}"
     if zone.get(cle):
         port = int(zone[cle].split(" ")[0])

@@ -12745,6 +12745,75 @@
         }
       }
     },
+    "/espaces/plage-libre": {
+      "get": {
+        "tags": [
+          "Espaces Cloud"
+        ],
+        "operationId": "proposerPlageLibre",
+        "summary": "Proposer une plage d’adresses pour un nouvel Espace",
+        "description": "Libre sur le socle visé et sans recouvrement avec les réseaux de l’organisation. Elle n’est pas réservée : la création la vérifie de nouveau.",
+        "x-rbac": "espace.create",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "site",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ABJ",
+                "GBM"
+              ]
+            }
+          },
+          {
+            "name": "backendId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlageLibre"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/facturation/consommation": {
       "get": {
         "tags": [
@@ -22491,8 +22560,8 @@
           "Organisations"
         ],
         "operationId": "emprunterIdentiteOrganisation",
-        "summary": "Ouvrir une session de support dans le contexte d’une organisation",
-        "description": "Session en lecture seule par défaut, bornée dans le temps et intégralement journalisée : chaque écran consulté apparaît dans l’audit de l’organisation.",
+        "summary": "Ouvrir un accès temporaire à une organisation",
+        "description": "L’équipe Synelia doit l’ouvrir avant de lire ou modifier les données d’une organisation dont elle n’est pas membre, sinon `403 acces_temporaire_requis`. Lecture seule sauf `ecriture` (`403 acces_temporaire_lecture`), 30 minutes par défaut, 8 heures au plus (`dureeMin`). L’ouverture est inscrite à l’audit de l’organisation et ses administrateurs en sont prévenus. Les routes `/admin`, `/organisations` et `/moi` n’en demandent pas.",
         "x-rbac": "org.manage",
         "parameters": [
           {
@@ -40693,6 +40762,88 @@
         }
       }
     },
+    "/web/sites/{siteId}/identifiants-admin": {
+      "get": {
+        "tags": [
+          "Web Cloud — applications web"
+        ],
+        "operationId": "obtenirIdentifiantsAdminSiteWeb",
+        "summary": "Identifiants administrateur de l’application",
+        "description": "Compte créé à l’installation (PrestaShop, Dolibarr, Moodle). `404` quand l’application demande de créer ce compte à la première visite (WordPress, Ghost…) ; `409` tant que l’installation n’est pas finie.",
+        "x-rbac": "service.admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "siteId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du site web installé.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "site-boutique"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succès.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "utilisateur": {
+                      "type": "string",
+                      "example": "admin"
+                    },
+                    "motDePasse": {
+                      "type": "string",
+                      "description": "Mot de passe initial généré à l’installation."
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "Page de connexion de l’application.",
+                      "format": "uri"
+                    }
+                  },
+                  "required": [
+                    "utilisateur",
+                    "motDePasse",
+                    "url"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
     "/web/sites/{siteId}/mise-a-jour": {
       "post": {
         "tags": [
@@ -46400,6 +46551,10 @@
             "format": "date-time",
             "description": "Date de dépôt du secret."
           },
+          "region": {
+            "type": "string",
+            "description": "OpenStack : région visée. Absente, `RegionOne`."
+          },
           "noeud": {
             "type": "string",
             "description": "Proxmox : nœud d’accueil."
@@ -46443,8 +46598,13 @@
             "description": "Accepté en écriture, chiffré, jamais renvoyé.",
             "writeOnly": true
           },
+          "region": {
+            "type": "string",
+            "description": "OpenStack : région visée. Absente, `RegionOne`."
+          },
           "noeud": {
-            "type": "string"
+            "type": "string",
+            "description": "Proxmox : nœud d’accueil."
           },
           "stockage": {
             "type": "string"
@@ -49012,6 +49172,11 @@
             "type": "integer",
             "format": "int64",
             "description": "Montant en FCFA."
+          },
+          "avanceDeduite": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Part du total TTC déjà couverte par le prépayé à l’émission. Net à payer : `total` moins ce montant."
           },
           "devise": {
             "type": "string",
@@ -52880,6 +53045,18 @@
           "attribuees"
         ]
       },
+      "PlageLibre": {
+        "type": "object",
+        "properties": {
+          "cidr": {
+            "type": "string",
+            "description": "Un `/22` de `10.0.0.0/8`."
+          }
+        },
+        "required": [
+          "cidr"
+        ]
+      },
       "PlanPra": {
         "type": "object",
         "properties": {
@@ -53163,7 +53340,8 @@
                   "enum": [
                     "local",
                     "autre_site",
-                    "immuable"
+                    "immuable",
+                    "objet"
                   ]
                 },
                 "bucketId": {
@@ -53286,7 +53464,8 @@
                   "enum": [
                     "local",
                     "autre_site",
-                    "immuable"
+                    "immuable",
+                    "objet"
                   ]
                 },
                 "bucketId": {
@@ -53744,6 +53923,11 @@
             ],
             "description": "Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut), `vm` (une VM Docker dédiée, ses services en conteneurs Docker Compose) ou `vm_partagee` : conteneurs Docker Compose sur l’hôte Docker partagé de la plateforme (réseau Docker propre au projet) ; moins cher, noyau partagé. Fixée à la création.",
             "default": "k8s"
+          },
+          "coutMachine": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Prix mensuel hors taxes de la machine dédiée (cible `vm`), services compris : leur `coutMensuel` vaut 0. Absent tant que la machine n’existe pas ; elle naît avec le premier service."
           },
           "variables": {
             "type": "array",

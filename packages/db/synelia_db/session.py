@@ -82,6 +82,8 @@ async def initialiser_schema() -> None:
     r = reglages()
     eng = engine()
     async with eng.begin() as conn:
+        if r.est_postgres:
+            await rls.verifier_role(conn)
         if r.est_sqlite:
             await conn.execute(text("PRAGMA journal_mode=WAL"))
             await conn.execute(text("PRAGMA foreign_keys=ON"))

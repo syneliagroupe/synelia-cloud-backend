@@ -100,6 +100,12 @@ async def test_reprendre_orphelins_ignore_une_pause_humaine(client):
         en_pause = await session.get(Travail, "orphelin-en-pause")
         assert en_pause.statut == "running"
 
+    # Interrompu, il doit rester lisible : dans la liste d'exploitation comme sur sa fiche.
+    r = await client.get("/v1/admin/travaux")
+    assert r.status_code == 200, r.text
+    lu = next(t for t in r.json()["donnees"] if t["id"] == "orphelin-sans-attente")
+    assert lu["erreur"]["correlationId"] == "orphelin-sans-attente"
+
 
 async def test_reclamer_est_atomique_meme_avec_deux_appels_concurrents(client):
     async with fabrique()() as session:

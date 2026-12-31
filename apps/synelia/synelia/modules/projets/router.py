@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Response, status
 from synelia_contract import modeles as m
@@ -9,7 +9,7 @@ from synelia_kernel import erreurs
 from synelia_kernel.dates import maintenant
 from synelia_kernel.ids import jeton_opaque, nouvel_id
 
-from synelia import cron
+from synelia import cibles, cron
 from synelia.audit import journaliser
 from synelia.depot import Depot
 from synelia.deps import Contexte, CtxMachine, Page, exige, exiger_confirmation
@@ -48,7 +48,10 @@ def _mot_de_passe() -> str:
     return jeton_opaque(16)
 
 
-def _cout(ressources: m.Ressources) -> int:
+def _cout(projet: m.Projet, ressources: m.Ressources) -> int:
+    """Sur une VM dédiée, c'est la machine qui se paie : ses services n'ajoutent rien."""
+    if projet.cible == "vm":
+        return 0
     return mensuel(ressources.cpu, ressources.ramMo / 1024, ressources.diskGo)
 
 
@@ -66,16 +69,29 @@ def _sans_secrets(p: m.Projet) -> m.Projet:
     )
 
 
+async def _a_lire(ctx: Contexte, p: m.Projet) -> m.Projet:
+    """Sans ses secrets, avec le prix de sa machine dédiée : ses services, eux, sont à 0."""
+    machine = await s.machine_projet(ctx, p)
+    return _sans_secrets(p).model_copy(
+        update={"coutMachine": mensuel(*machine) if machine else None}
+    )
+
+
 @router_projets.get("/synthese", response_model=m.SyntheseProjets, response_model_exclude_none=True)
 async def obtenir_synthese_projets(ctx: Contexte = Depends(exige(None))) -> Any:
     projets = await s.depot_projet.tous(ctx)
     services = []
+    cout = 0
     for p in projets:
-        services += await s.depot_service.tous(ctx, parent_id=p.id)
+        du_projet = await s.depot_service.tous(ctx, parent_id=p.id)
+        services += du_projet
+        if p.cible != "vm":
+            cout += sum(x.coutMensuel or 0 for x in du_projet)
+        elif machine := await s.machine_projet(ctx, p):
+            cout += mensuel(*machine)
     domaines = await s.depot_domaine.tous(ctx)
     en_echec = len([x for x in services if x.statut == "failed"])
     a_verifier = len([d for d in domaines if d.certificat.etat != "actif"])
-    cout = sum(x.coutMensuel or 0 for x in services)
     return m.SyntheseProjets(
         projets=len(projets),
         services=len(services),
@@ -105,7 +121,7 @@ async def lister_projets(
     )
     # Masqués avant la recherche et le tri : leur résultat ne doit rien dire des valeurs.
     return filtrer_trier_paginer(
-        [_sans_secrets(p) for p in projets],
+        [await _a_lire(ctx, p) for p in projets],
         page,
         champs_recherche=s.depot_projet.champs_recherche,
         tri_defaut="nom",
@@ -159,7 +175,7 @@ async def creer_projet(
 async def obtenir_projet(
     projetId: str, ctx: Contexte = Depends(exige("org.dashboard.view", lecture=True))
 ) -> Any:  # noqa: N803
-    return _sans_secrets(await s.depot_projet.obtenir(ctx, projetId))
+    return await _a_lire(ctx, await s.depot_projet.obtenir(ctx, projetId))
 
 
 @router_projets.patch("/{projetId}", response_model=m.Projet, response_model_exclude_none=True)
@@ -186,7 +202,7 @@ async def modifier_projet(
     await journaliser(
         ctx, action="projet.modification", cible_type="projet", cible_id=projetId, cible=p.nom
     )
-    return _sans_secrets(await s.depot_projet.obtenir(ctx, projetId))
+    return await _a_lire(ctx, await s.depot_projet.obtenir(ctx, projetId))
 
 
 @router_projets.delete(
@@ -268,27 +284,29 @@ def _refuser_exposition(corps: m.ServiceProjetCreation) -> None:
         )
 
 
-async def _ressources(
-    corps: m.ServiceProjetCreation, modele: m.ModeleApplicatif | None, site: Literal["ABJ", "GBM"]
-) -> tuple[m.Ressources, m.Emplacement1]:
+def _ressources(corps: m.ServiceProjetCreation, modele: m.ModeleApplicatif | None) -> m.Ressources:
     if corps.ressources and corps.ressources.cpu:
-        ressources = m.Ressources(
+        return m.Ressources(
             cpu=corps.ressources.cpu,
             ramMo=corps.ressources.ramMo or 512,
             diskGo=corps.ressources.diskGo or 10,
         )
-    elif modele:
-        ressources = m.Ressources(
+    if modele:
+        return m.Ressources(
             cpu=modele.ressources.cpu,
             ramMo=modele.ressources.ramMo,
             diskGo=modele.ressources.diskGo,
         )
-    else:
-        ressources = m.Ressources(cpu=0.5, ramMo=512, diskGo=10)
-    emplacement = m.Emplacement1(
-        site=site, backend="openstack-abj" if site == "ABJ" else "openstack-gbm"
-    )
-    return ressources, emplacement
+    return m.Ressources(cpu=0.5, ramMo=512, diskGo=10)
+
+
+async def _emplacement(ctx: Contexte, projet: m.Projet) -> m.Emplacement1:
+    """Où le projet s'exécute vraiment : la zone applicative partagée, pas l'Espace auquel il est
+    rattaché, qui peut être sur un autre site ou un autre socle."""
+    zone = ctx.reglages.vps_zone_espace_id if projet.cible == "vm" else None
+    b = await cibles.backend_de_l_espace(ctx, zone) if zone else None
+    b = b or await cibles.depot_backend.trouver(ctx, cibles.BACKEND_PAR_DEFAUT)
+    return m.Emplacement1(site=b.site if b else "ABJ", backend=b.code if b else "openstack-abj")
 
 
 async def _controler_modele(
@@ -337,7 +355,7 @@ async def _inscrire_base(
         ressources=ressources,
         emplacement=emplacement,
         derniereMaj=maintenant(),
-        coutMensuel=_cout(ressources),
+        coutMensuel=_cout(projet, ressources),
         sieges=m.Sieges(attribues=0, souscrits=0),
         source=_source(projet, corps.source),
         portConteneur=corps.portConteneur or (port if moteur else PORT_DEFAUT),
@@ -427,11 +445,9 @@ async def creer_service_projet(
             "Une tâche planifiée demande une expression cron.", champs={"cron.expression": "requis"}
         )
     await s.depot_service.exiger_nom_libre(ctx, corps.nom, parent_id=projetId)
-    espace = await Depot("espace", m.EspaceCloud).obtenir(ctx, projet.espaceId)
-    site: Literal["ABJ", "GBM"] = "ABJ" if espace.site == "ABJ" else "GBM"
     fiche = await modeles_service.obtenir(ctx, corps.modeleSlug) if corps.modeleSlug else None
     modele = inst.MODELES.get(corps.modeleSlug or "")
-    ressources, emplacement = await _ressources(corps, fiche, site)
+    ressources, emplacement = _ressources(corps, fiche), await _emplacement(ctx, projet)
     if modele:
         await _controler_modele(ctx, projet, corps, modele)
         await s.exiger_place(ctx, projet, ressources)
@@ -454,7 +470,7 @@ async def creer_service_projet(
             ressources=ressources,
             emplacement=emplacement,
             derniereMaj=maintenant(),
-            coutMensuel=_cout(ressources),
+            coutMensuel=_cout(projet, ressources),
             modeleSlug=corps.modeleSlug,
             sieges=m.Sieges(attribues=0, souscrits=0),
             source=m.Source1(type="image", ref=image) if image else _source(projet, corps.source),
@@ -535,7 +551,7 @@ async def modifier_service_projet(
             diskGo=corps.ressources.diskGo or svc.ressources.diskGo,
         )
         changements["ressources"] = ressources
-        changements["coutMensuel"] = _cout(ressources)
+        changements["coutMensuel"] = _cout(projet, ressources)
     if corps.source is not None:
         source = _source(projet, corps.source)
         if source and source != svc.source:

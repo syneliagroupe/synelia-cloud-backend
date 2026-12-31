@@ -898,6 +898,9 @@ class ConnexionBackend(BaseModel):
         ),
     ] = None
     definiLe: Annotated[AwareDatetime | None, Field(description="Date de dépôt du secret.")] = None
+    region: Annotated[
+        str | None, Field(description="OpenStack : région visée. Absente, `RegionOne`.")
+    ] = None
     noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
     stockage: str | None = None
     stockageSauvegarde: Annotated[
@@ -921,7 +924,10 @@ class ConnexionBackendSaisie(BaseModel):
     url: str
     jetonId: str
     jetonSecret: Annotated[str, Field(description="Accepté en écriture, chiffré, jamais renvoyé.")]
-    noeud: str | None = None
+    region: Annotated[
+        str | None, Field(description="OpenStack : région visée. Absente, `RegionOne`.")
+    ] = None
+    noeud: Annotated[str | None, Field(description="Proxmox : nœud d’accueil.")] = None
     stockage: str | None = None
     stockageSauvegarde: Annotated[
         str | None,
@@ -1711,6 +1717,12 @@ class Facture(BaseModel):
     sousTotal: Annotated[int, Field(description="Montant en FCFA.")]
     tvaPct: float
     total: Annotated[int, Field(description="Montant en FCFA.")]
+    avanceDeduite: Annotated[
+        int | None,
+        Field(
+            description="Part du total TTC déjà couverte par le prépayé à l’émission. Net à payer : `total` moins ce montant."
+        ),
+    ] = None
     devise: Literal["XOF", "EUR", "USD"]
     statut: Literal["brouillon", "emise", "payee", "impayee", "annulee"]
     moyen: Literal["carte", "virement", "orange_money", "mtn_momo", "wave", "prepaye"] | None = None
@@ -2802,6 +2814,10 @@ class PlageIp(BaseModel):
     attribuees: int
 
 
+class PlageLibre(BaseModel):
+    cidr: Annotated[str, Field(description="Un `/22` de `10.0.0.0/8`.")]
+
+
 class Groupe(BaseModel):
     ordre: int
     nom: str
@@ -2861,7 +2877,7 @@ class Scope1(BaseModel):
 
 
 class Destination(BaseModel):
-    type: Literal["local", "autre_site", "immuable"]
+    type: Literal["local", "autre_site", "immuable", "objet"]
     bucketId: str | None = None
 
 
@@ -3055,6 +3071,12 @@ class Projet(BaseModel):
             description="Cible de calcul du projet : `k8s` (namespace sur le cluster PaaS partagé, par défaut), `vm` (une VM Docker dédiée, ses services en conteneurs Docker Compose) ou `vm_partagee` : conteneurs Docker Compose sur l’hôte Docker partagé de la plateforme (réseau Docker propre au projet) ; moins cher, noyau partagé. Fixée à la création."
         ),
     ] = "k8s"
+    coutMachine: Annotated[
+        int | None,
+        Field(
+            description="Prix mensuel hors taxes de la machine dédiée (cible `vm`), services compris : leur `coutMensuel` vaut 0. Absent tant que la machine n’existe pas ; elle naît avec le premier service."
+        ),
+    ] = None
     variables: Annotated[
         list[Variable1],
         Field(
@@ -6302,6 +6324,12 @@ class WebSitesSiteIdPatchRequest(BaseModel):
     racine: str | None = None
     securite: Securite1 | None = None
     statut: Literal["en_ligne", "maintenance"] | None = None
+
+
+class WebSitesSiteIdIdentifiantsAdminGetResponse(BaseModel):
+    utilisateur: Annotated[str, Field(examples=["admin"])]
+    motDePasse: Annotated[str, Field(description="Mot de passe initial généré à l’installation.")]
+    url: Annotated[AnyUrl, Field(description="Page de connexion de l’application.")]
 
 
 class WebSitesSiteIdMiseAJourPostRequest(BaseModel):

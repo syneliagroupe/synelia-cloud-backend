@@ -4,6 +4,7 @@ import datetime
 import re
 
 from synelia_kernel import courriel
+from synelia_testing import ouvrir_acces
 
 MAINTENANT = datetime.datetime.now(datetime.UTC).isoformat()
 
@@ -492,6 +493,7 @@ async def test_ticket_interne_ou_pour_un_client(client):
 
     r = await client.post("/v1/admin/tickets", json={**corps, "orgId": cliente})
     assert r.status_code == 201 and r.json()["orgId"] == cliente, r.text
+    await ouvrir_acces(client, cliente)
     vus = (await client.get("/v1/support/tickets", headers=vue_cliente)).json()["donnees"]
     assert [t["id"] for t in vus] == [r.json()["id"]]
 

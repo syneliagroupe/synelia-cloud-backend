@@ -3,8 +3,9 @@
 Couvre les ressources réellement provisionnées côté OpenStack cette session : les VM d'un
 Espace Cloud (`vm`), les volumes Cinder qui leur sont attachés (`volume` — stockage distinct du
 disque racine des VM, jamais compté ailleurs), les Load Balancers Octavia (`load_balancer` —
-tarif plat, pas d'usage horaire mesurable), et les VM d'hébergement Web Cloud (VPS/Drive :
-`web_hebergement`/`web_drive`) qui ont leur propre VM Nova hors du dépôt `vm`.
+tarif plat, pas d'usage horaire mesurable), les VM d'hébergement Web Cloud (`web_hebergement`)
+et de projet dédié, hors du dépôt `vm`, les Drive au siège souscrit et les messageries à la boîte.
+Domaines et certificats se paient à l'année, hors métrologie : `achats.py`.
 
 Relevé mais pas facturé, faute d'un prix arrêté (`nonFacture`) : le trafic sortant. Les quantités
 sont gardées pour pouvoir les chiffrer le jour où le prix existe."""
@@ -33,8 +34,7 @@ from synelia.travaux import Executeur, executeur
 log = journal("metrologie")
 
 # Grille unique (FCFA HT / mois) : gabarits VM du catalogue, projets, simulateur, métrologie et
-# facture en dérivent. Les gabarits de `synelia_openstack.compute.GABARITS` s'en déduisent à
-# ~2 % près (1 vCPU + 2 Go + 20 Go ≈ 9 400 pour S1 Small, 9 000 au catalogue).
+# facture en dérivent : le catalogue annonce ce que la facture demande.
 PRIX = {
     "vcpu_mois": 6500,
     "ram_go_mois": 1400,
@@ -52,6 +52,11 @@ PRIX_CLASSE_GO = {"nvme": 5.4, "ssd": 3.2, "hdd": 1.1, "archive": 0.32}
 # prix, 1.3 = 30 % de plus, 0 = offertes. Facture, consommation et estimation en découlent.
 COEF_BASE = 1.0
 
+# Facturés au prix affiché à la commande ; `False` offre le produit dès la prochaine facture (la
+# messagerie, elle, dès le relevé suivant). Le stockage objet n'y est pas : la commande n'affiche
+# aucun prix.
+PRODUITS_FACTURES = {"messagerie": True, "domaine": True, "certificat": True}
+
 
 def mensuel(vcpu: float, ram_go: float, disque_go: float = 0) -> int:
     """Prix mensuel HT d'une enveloppe de calcul : l'unique formule vCPU + RAM + disque."""
@@ -62,15 +67,8 @@ def mensuel(vcpu: float, ram_go: float, disque_go: float = 0) -> int:
     )
 
 
-# Un `Hebergement`/`Drive` ne porte pas son propre vcpu/ramGo : comme `web_hebergement.service.
-# construire_hebergement`, la taille de la VM Nova dépend du palier commercial. Le disque
-# d'un Drive vient en revanche de son propre quota réel (`Drive.quota.totalGo`).
-SPECS_PALIER_WEB: dict[str, tuple[int, int, int]] = {
-    "starter": (1, 2, 40),
-    "pro": (2, 4, 80),
-    "business": (4, 8, 160),
-    "enterprise": (8, 16, 320),
-}
+def prix_gabarit(g: dict[str, Any]) -> int:
+    return mensuel(g["vcpu"], g["ramGo"], g["diskGo"])
 
 
 def _poste(
@@ -119,7 +117,7 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
     (Calcul / Stockage / Réseau) : l'unique source de la consommation et de la ventilation."""
     # Imports tardifs : `projets.router` importe cette grille.
     from synelia.modules.kubernetes.service import depot_cluster, depot_pool, taille_pool
-    from synelia.modules.projets.service import depot_projet, depot_service
+    from synelia.modules.projets.service import depot_projet, depot_service, machine_projet
 
     def dans(eid: str | None) -> bool:
         return espace_id is None or eid == espace_id
@@ -186,7 +184,7 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
                 )
             )
 
-    # Web Cloud (VPS, Drive) : pas de VM dans un Espace Cloud.
+    # Web Cloud : pas de VM dans un Espace Cloud.
     if espace_id is None:
         for h in await Depot("web_hebergement", m.Hebergement).tous(ctx):
             res.append(
@@ -199,14 +197,24 @@ async def postes(ctx: Contexte, espace_id: str | None = None) -> list[dict[str, 
                     go=h.serveur.diskGo,
                 )
             )
-        for d in await Depot("web_drive", m.Drive).tous(ctx):
-            dv, dr, _dd = SPECS_PALIER_WEB.get(d.palier, (2, 4, 80))
-            res.append(_poste(None, None, "Web Cloud", vcpu=dv, ram=dr, go=d.quota.totalGo))
+        # Au siège, comme à la commande : le Drive tourne sur le VPS du client, compté ci-dessus.
+        for d in await Depot("web_drive", m.Drive).tous(ctx, filtre=lambda d: d.actif):
+            res.append(_poste(None, None, "Web Cloud", forfait=d.prixSiege * d.sieges.souscrits))
+        if PRODUITS_FACTURES["messagerie"]:
+            for b in await Depot("web_messagerie", m.Messagerie).tous(
+                ctx, filtre=lambda b: b.actif
+            ):
+                res.append(_poste(None, None, "Web Cloud", forfait=b.prixSiege * len(b.boites)))
     # Services PaaS : ils tournent dans le cluster partagé, mais se facturent à l'Espace du projet.
+    # Sur une VM dédiée, la machine se paie dès sa création et ses services n'ajoutent rien.
     projets = {p.id: p for p in await depot_projet.tous(ctx)}
+    for p in projets.values():
+        if dans(p.espaceId) and (machine := await machine_projet(ctx, p)):
+            vcpu, ram, disque = machine
+            res.append(_poste(p.espaceId, None, p.nom, vcpu=vcpu, ram=ram, go=disque))
     for s in await depot_service.tous(ctx, filtre=lambda s: s.statut in ("running", "degraded")):
         p = projets.get(s.projetId)
-        if p is None or not dans(p.espaceId):
+        if p is None or p.cible == "vm" or not dans(p.espaceId):
             continue
         res.append(
             _poste(

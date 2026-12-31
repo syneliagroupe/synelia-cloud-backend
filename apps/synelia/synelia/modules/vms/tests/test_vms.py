@@ -486,10 +486,6 @@ def test_migrer_sans_second_hote_echoue_franchement():
     class _ConnexionUnSeulHote:
         class compute:
             @staticmethod
-            def get_server(serveur_id):
-                return SimpleNamespace(compute_host="seul-hote", hypervisor_hostname=None)
-
-            @staticmethod
             def hypervisors():
                 return [SimpleNamespace(name="seul-hote")]
 
@@ -597,6 +593,27 @@ async def test_lot_refus(client, monkeypatch):
     assert (await lot({"nom": "a", "role": "web"}, reseauId=r.json()["id"])).status_code == 202
     assert demandes[0].reseau_id.startswith("net-")
     assert (await lot({"nom": "a"})).status_code == 409  # le nom est pris
+
+
+async def test_supprimer_une_vm_supprime_ses_instantanes(client, monkeypatch):
+    """Constaté sur un vrai OpenStack : l'image Glance survivait à la machine, introuvable."""
+    from synelia.modules.vms import service as vms_service
+
+    supprimees = []
+    corriger_amont(
+        monkeypatch,
+        vms_service,
+        "VmSimulee",
+        "VmOpenStack",
+        "supprimer_instantane",
+        lambda self, vm, i: supprimees.append(i),
+    )
+    vid = await _creer_vm(client, await _espace_demo(client), "ephemere")
+    r = await client.post(f"/v1/vms/{vid}/instantanes", json={"nom": "s"})
+    assert r.status_code == 202, r.text
+    r = await client.delete(f"/v1/vms/{vid}", params={"confirmation": "ephemere"})
+    assert r.status_code == 202, r.text
+    assert len(supprimees) == 1
 
 
 async def test_instantanes_vm(client):

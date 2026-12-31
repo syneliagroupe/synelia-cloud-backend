@@ -89,6 +89,11 @@ class FauxPve:
             return ok()
         if p[0] == "access":
             return ok()
+        if p == ["cluster", "sdn", "zones", "synelia"]:
+            return ok({"zone": "synelia", "type": "simple", "dhcp": "dnsmasq"})
+        if p == ["cluster", "resources"]:
+            assert req.url.params["type"] == "vm"
+            return ok([{"vmid": i, "node": "pve", "type": "qemu"} for i in self.vms])
         if p[:2] == ["cluster", "sdn"]:
             if p[2:] == []:
                 return tache()
@@ -343,6 +348,24 @@ def test_cycle_de_vie(pil: v.PiloteVm) -> None:
     pil.supprimer(vm.id)
     assert pil.statut(vm.id) == v.StatutVm.absente
     pil.supprimer(vm.id)  # idempotent
+
+
+def test_proxmox_rallume_au_retour_du_noeud_sauf_si_eteinte() -> None:
+    pil, faux = _proxmox()
+    vm = pil.creer(v.SpecVm("web", pil.images()[0].id, pil.gabarits()[0]))
+
+    def onboot() -> str:
+        return next(c["onboot"] for _, _, c in reversed(faux.appels) if "onboot" in c)
+
+    assert onboot() == "1"
+    ref = pil.instantane(vm.id, "avant")
+    pil.action(vm.id, "arret")
+    assert onboot() == "0"
+    pil.action(vm.id, "demarrage")
+    assert onboot() == "1"
+    pil.action(vm.id, "arret")
+    pil.restaurer(vm.id, ref)  # la restauration rallume
+    assert onboot() == "1"
 
 
 def test_essayer_copie_ne_laisse_rien(pil: v.PiloteVm) -> None:

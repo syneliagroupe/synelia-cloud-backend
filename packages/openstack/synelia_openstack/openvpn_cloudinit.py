@@ -3,6 +3,11 @@
 import shlex
 from ipaddress import ip_network
 
+# Au premier démarrage, les mises à jour automatiques de l'invité tiennent les verrous d'apt.
+# `DPkg::Lock::Timeout` attend celui de l'installation, mais rien n'attend celui des listes.
+APT_MAJ = "for _ in $(seq 60); do apt-get update -q && break; sleep 5; done"
+APT_INSTALLER = "apt-get -o DPkg::Lock::Timeout=300 install -y -q"
+
 
 def _route(cidr: str) -> str:
     """« réseau masque » : OpenVPN refuse la notation `/24` et le client ignorerait la route."""
@@ -14,8 +19,8 @@ def _scripts(cidr_espace: str) -> tuple[str, str]:
     script_setup = f"""#!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y openvpn easy-rsa iptables-persistent
+{APT_MAJ}
+{APT_INSTALLER} openvpn easy-rsa iptables-persistent
 make-cadir /etc/openvpn/easy-rsa
 cd /etc/openvpn/easy-rsa
 ./easyrsa init-pki

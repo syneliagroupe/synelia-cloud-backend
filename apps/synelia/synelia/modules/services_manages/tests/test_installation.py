@@ -38,7 +38,7 @@ def vps(monkeypatch):
             self.commandes.append(commande)
             if self.panne and self.panne in commande:
                 raise erreurs.amont_indisponible("hébergement (SSH)", "panne voulue")
-            return ""
+            return "7.2.1\n" if "docker compose exec" in commande else ""
 
     v = Vps()
 
@@ -114,9 +114,26 @@ async def test_commande_installe_puis_retire(client_org, vps, slug):
     else:
         assert r.status_code == 404
 
-    # Changer la version ne toucherait que la ligne : refusé.
-    r = await client_org.post(f"/v1/services/{s['id']}/mise-a-jour", json={})
-    assert r.status_code == 422
+    # La version affichée est celle du conteneur, et aucune autre n'est proposée.
+    assert s["version"].endswith(" 7.2.1")
+    versions = (await client_org.get(f"/v1/services/{s['id']}/versions")).json()
+    assert [v["statut"] for v in versions] == ["courante"]
+
+    # Ce qui ne toucherait que la ligne en base est refusé ; le nom, lui, n'est qu'une ligne.
+    base = f"/v1/services/{s['id']}"
+    for methode, chemin, corps in (
+        ("POST", "/mise-a-jour", {}),
+        ("POST", "/versions/rollback", {"confirmation": slug}),
+        ("PUT", "/configuration", {"valeurs": {}}),
+        ("PUT", "/sso", {"actif": True}),
+        ("POST", "/sieges", {"userId": "u1"}),
+        ("POST", "/export", {"perimetre": ["donnees"]}),
+        ("PATCH", "", {"palier": "business"}),
+    ):
+        r = await client_org.request(methode, base + chemin, json=corps)
+        assert r.status_code == 422, (methode, chemin, r.text)
+        assert r.json()["erreur"]["code"] == "non_porte", (methode, chemin, r.text)
+    assert (await client_org.patch(base, json={"nom": slug})).status_code == 200
 
     r = await client_org.delete(f"/v1/services/{s['id']}", params={"confirmation": slug})
     assert r.status_code == 202 and r.json()["statut"] == "done", r.text
@@ -126,8 +143,10 @@ async def test_commande_installe_puis_retire(client_org, vps, slug):
 
 
 @pytest.mark.parametrize("slug", ["prestashop", "drive-pro"])
-@pytest.mark.parametrize("panne", ["docker compose up", "curl"])
+@pytest.mark.parametrize("panne", ["docker compose up", "curl", "127.0.0.1/admin-"])
 async def test_installation_ratee_est_defaite_puis_relancee(client_org, vps, slug, panne):
+    if slug != "prestashop" and "admin-" in panne:
+        pytest.skip("seul PrestaShop a un dossier d'administration à lui")
     await _heberger(client_org)
     vps.panne = panne
     r = await _commander(client_org, slug)
@@ -154,6 +173,13 @@ async def test_commande_sans_hebergement_refusee(client_org, vps):
     assert vps.commandes == []
 
 
+async def test_sieges_au_dela_du_palier_refuses(client_org, vps):
+    await _heberger(client_org)
+    r = await _commander(client_org, "drive-pro", sieges=11)
+    assert r.status_code == 402, r.text
+    assert (await client_org.get("/v1/web/drive")).json()["donnees"] == []
+
+
 async def test_option_non_appliquee_refusee(client_org, vps):
     await _heberger(client_org)
     r = await _commander(client_org, "wordpress", sso=True)
@@ -177,3 +203,14 @@ async def test_demo_simulee_sans_hebergement(client_org, monkeypatch):
     monkeypatch.setattr(reglages(), "simuler_socles", True)
     r = await _commander(client_org, "wordpress", domaine=None)
     assert r.status_code == 202 and r.json()["statut"] == "done", r.text
+
+
+async def test_site_pose_depuis_le_web_cloud_attend_que_l_application_reponde(client_org, vps):
+    await _heberger(client_org)
+    hid = (await client_org.get("/v1/web/hebergements")).json()["donnees"][0]["id"]
+    corps = {"hebergementId": hid, "site": {"hote": f"moodle.{DOMAINE}", "type": "php"}}
+    vps.panne = "curl"
+    r = await client_org.post("/v1/web/sites", json=corps)
+    assert r.json()["statut"] == "rolled_back", r.json()
+    vps.panne = None
+    assert (await client_org.post("/v1/web/sites", json=corps)).json()["statut"] == "done"

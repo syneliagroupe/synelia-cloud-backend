@@ -128,6 +128,8 @@ async def appliquer_session_unique(session, s: SessionAuth) -> None:
             SessionAuth.utilisateur_id == s.utilisateur_id,
             SessionAuth.org_id == s.org_id,
             SessionAuth.famille != s.famille,
+            # Un accès temporaire n'est pas une connexion : il se ferme à son heure.
+            SessionAuth.emprunt.is_(False),
         )
 
 
@@ -151,12 +153,13 @@ async def ouvrir_session(
     emprunt: bool = False,
     duree_s: int | None = None,
     famille: str | None = None,
+    role: str | None = None,
 ) -> dict[str, Any]:
     """Crée la ligne de session et renvoie la `Session` du contrat (ou le défi MFA)."""
     r = reglages()
     apps = await appartenances(session, u)
     org = choisir_organisation(apps, u, org_id)
-    role = role_dans(apps, org, u)
+    role = role or role_dans(apps, org, u)
     politiques_session: dict[str, Any] = {}
     if org:
         o = await session.get(Organisation, org)
