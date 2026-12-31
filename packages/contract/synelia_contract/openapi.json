@@ -35407,6 +35407,11 @@
                   "palier": {
                     "type": "string"
                   },
+                  "sieges": {
+                    "type": "integer",
+                    "format": "int32",
+                    "description": "Sièges souscrits. Jamais sous le nombre de sièges attribués, ni au-delà du palier."
+                  },
                   "partage": {
                     "type": "object",
                     "properties": {
@@ -35465,11 +35470,17 @@
           "401": {
             "$ref": "#/components/responses/NonAuthentifie"
           },
+          "402": {
+            "$ref": "#/components/responses/Quota"
+          },
           "403": {
             "$ref": "#/components/responses/Interdit"
           },
           "404": {
             "$ref": "#/components/responses/Introuvable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflit"
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
@@ -35815,6 +35826,67 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalidee"
+          },
+          "429": {
+            "$ref": "#/components/responses/TropDeRequetes"
+          },
+          "500": {
+            "$ref": "#/components/responses/Serveur"
+          }
+        }
+      }
+    },
+    "/web/drive/{driveId}/sieges/{siegeId}": {
+      "delete": {
+        "tags": [
+          "Web Cloud — drive"
+        ],
+        "operationId": "retirerSiegeDrive",
+        "summary": "Retirer un siège de drive",
+        "description": "Libère le siège, qui peut être réattribué. Aucun compte Nextcloud n’est supprimé : le portail n’en crée pas.",
+        "x-rbac": "seat.assign",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Organisation"
+          },
+          {
+            "$ref": "#/components/parameters/Langue"
+          },
+          {
+            "name": "driveId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du drive.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "drive-dba-africa"
+          },
+          {
+            "name": "siegeId",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant du siège.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Supprimé. Aucun corps."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/Interdit"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
           },
           "429": {
             "$ref": "#/components/responses/TropDeRequetes"

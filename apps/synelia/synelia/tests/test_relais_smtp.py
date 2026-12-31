@@ -5,6 +5,7 @@ toujours simulé ici, conformément à la convention de la suite rapide."""
 
 from __future__ import annotations
 
+from datetime import timedelta
 from types import SimpleNamespace
 
 from synelia import relais_smtp as rs
@@ -50,7 +51,7 @@ async def test_cache_et_authentification(client):
     assert inconnu.success is False and inconnu.handled is False
 
 
-async def test_quota_relais_depasse(client):
+async def test_quota_relais_depasse(client, monkeypatch):
     creds = await _activer_relais(client, quota_jour=2)
     await rs._rafraichir_cache()
     cred = rs._CACHE[creds["identifiant"]]
@@ -61,6 +62,12 @@ async def test_quota_relais_depasse(client):
 
     assert (ok1, ok2, ok3) == (True, True, False)
     assert motif3 == "quota_depasse"
+
+    # Le lendemain, le compteur repart de zéro.
+    demain = rs.maintenant() + timedelta(days=1)
+    monkeypatch.setattr(rs, "maintenant", lambda: demain)
+    ok4, _ = await rs._verifier_et_incrementer_quota(cred)
+    assert ok4 is True
 
 
 async def test_quota_cle_depasse_independant_du_relais(client):
