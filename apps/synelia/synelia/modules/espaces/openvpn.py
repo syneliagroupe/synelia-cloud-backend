@@ -294,7 +294,7 @@ async def sur_passerelle(ctx: Contexte, tunnel_id: str, script: str) -> str | No
         tunnel = await depot_vpn.obtenir(ctx, tunnel_id)
         if p := await _pilote_vpn(ctx, tunnel.espaceId):
             return await p.executer(secrets["vpn_serveur_id"], script)
-    if not secrets.get("ssh_prive") or reglages().fournisseur != "openstack":
+    if not secrets.get("ssh_prive"):
         return None
     return await asyncio.to_thread(
         _ssh().executer, secrets["endpoint"], secrets["ssh_prive"], script, "root"
