@@ -231,11 +231,11 @@ def panne(t: Essai) -> None:
     time.sleep(90)
     mort = int(pil.executer(perdue, "tail -n1 /srv/temoin"))
     subprocess.run(  # noqa: S603, S607 — l'arrêt brutal, comme une coupure de courant
-        # iximiuz rallume la machine aussitôt : sans ces services, elle reste morte pour la grappe.
+        # iximiuz rallume la machine aussitôt : sans corosync, elle reste morte pour la grappe.
         [
             "ssh",
             f"root@{noeud}",
-            "systemctl disable -q corosync pve-cluster && sync && echo o >/proc/sysrq-trigger",
+            "systemctl mask -q corosync && sync && echo o >/proc/sysrq-trigger",
         ],
         timeout=15,
         check=False,
@@ -266,7 +266,12 @@ def panne(t: Essai) -> None:
     t.vm(a, "apres")
     dire("une VM se crée encore, à deux nœuds")
     subprocess.run(  # noqa: S603, S607 — le retour du nœud
-        ["ssh", f"root@{noeud}", "systemctl enable -q --now pve-cluster corosync"], check=True
+        [
+            "ssh",
+            f"root@{noeud}",
+            "systemctl unmask -q corosync && systemctl start corosync && systemctl restart pve-cluster",
+        ],
+        check=True,
     )
     fin = time.monotonic() + 180
     while SocleProxmox(BASE).incidents():

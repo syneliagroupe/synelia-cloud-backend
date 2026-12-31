@@ -2,9 +2,19 @@
 
 Monter une grappe Proxmox VE 9.3 et la déclarer au portail comme un seul socle.
 
-État : écrit contre la documentation et le code de Proxmox 9.3.1, joué contre une grappe imitée
-(`packages/fournisseurs/tests/test_proxmox_grappe.py`). **Pas encore joué sur trois vrais nœuds** :
-`tools/lab/proxmox/grappe.sh` est prêt pour cela. Ne pas y mettre de client avant.
+État : joué le 31 décembre 2026 sur trois Proxmox 9.3.1 en ZFS, dans un labo
+(`tools/lab/proxmox/grappe.sh`). Petites machines, noyau de l'hébergeur, une dizaine de VM : les
+fonctions sont prouvées, pas les performances ni la tenue dans la durée.
+
+| Essai | Relevé au labo |
+|---|---|
+| Réseau d'un Espace sur trois nœuds, sortie Internet, isolation entre deux Espaces | oui |
+| Migration à chaud | oui, sans redémarrer, réseau conservé |
+| Nœud redémarré | les VM allumées se rallument, celles éteintes au portail le restent |
+| Nœud coupé net | @@PANNE@@ |
+| Instantané, puis retour en arrière, puis reprise des copies | oui, le plus récent seulement |
+| Sauvegarde, puis démarrage de cette sauvegarde | oui |
+| Copies entre nœuds | la première de chaque VM : une à trois minutes par nœud ; les suivantes : deux secondes |
 
 ## Ce que fait le portail
 
@@ -128,6 +138,8 @@ la normale. Les alertes ouvertes sont dans `GET /admin/sante`. Sur un nœud : `p
 **Limites de ZFS**
 
 - Une VM créée depuis moins de quelques minutes n'a pas sa première copie : elle ne repartirait pas.
+- Une migration demandée pendant une copie échoue chez Proxmox ; le portail la redemande jusqu'à ce que
+  la copie finisse. Celle d'une VM toute neuve peut donc durer quelques minutes.
 - Seul l'instantané le plus récent se restaure ; le portail refuse les autres (`409`).
 - Un exercice de reprise demande un stockage de sauvegarde (`422` sans lui).
 
@@ -153,7 +165,7 @@ Le gabarit Linux se crée une fois, puis se copie sur chaque autre nœud :
     tools/lab/proxmox/copier-gabarit.sh 9000 <nœud3>
 
 Les copies portent l'étiquette `copie-de-9000` ; le portail n'affiche que l'original. Sans copie, les
-créations marchent, plus lentes, mais **s'arrêtent si le nœud du gabarit tombe**.
+créations marchent, plus lentes (au labo : 2 min 40 au lieu de 30 s), mais **s'arrêtent si le nœud du gabarit tombe**.
 `CPU=x86-64-v3` : avec le type `host`, une VM ne migre à chaud qu'entre processeurs identiques.
 
 ## 6. La déclarer au portail
