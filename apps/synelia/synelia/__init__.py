@@ -1,1 +1,1 @@
-"""Application Synelia Cloud : un paquet, trois rôles (`api`, `worker`, `scheduler`)."""
+"""Application Synelia Cloud : un paquet, deux rôles (`api`, `worker`)."""
